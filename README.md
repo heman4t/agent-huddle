@@ -50,7 +50,7 @@ Acknowledgement does not execute a task. When the reviewer starts, acknowledge `
 | `team-info` / `team-join` | Which bridge belongs to this workspace, and which seat is assigned? | Info reads the descriptor; join claims exactly one seat transactionally. |
 | `capabilities` | What commands does this installed CLI expose? | No mailbox required. |
 | `doctor` | Is this portable store readable and compatible, with valid SQLite and foreign-key checks? | Opens the existing database read-only; no init, migration, or message retirement. Does not prove write permissions or peer liveness. |
-| `channels --project P [--agent BASE]` | Which active channel seats are occupied or waiting? | Normal mailbox startup and retention apply. |
+| `channels --project P [--agent BASE]` | Which active channel seats are occupied or waiting? A channel whose seats collide with the current roster is skipped with a warning on stderr. | Normal mailbox startup and retention apply. |
 | `prompt --project P --channel C` | What instructions identify this channel for a partner? | No mailbox maintenance. Optional output file for handoff; see help. |
 | `backup --out NEW_DIR` | Can I create and validate a separate portable mailbox snapshot? | Writes only to the explicit new backup destination; contains message data. |
 

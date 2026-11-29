@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .channels import ChannelStore, ProtocolError, channel_seats, parse_seat, prompt, roster
+from .channels import CHANNEL, ChannelStore, ProtocolError, channel_seats, parse_seat, prompt, roster
 
 TRANSITIONS = {
     "queued": frozenset(("received", "failed")),
@@ -241,6 +241,13 @@ class Mailbox(ChannelStore):
             message = self.get(project, message_id)
             if message.recipient != agent:
                 raise ProtocolError("only recipient may acknowledge")
+            agents = self.routes[project]
+            if (parse_seat(agents, agent)[1] is None and message.sender not in agents and any(
+                    message.sender.startswith(a + "-") and CHANNEL.fullmatch(message.sender[len(a) + 1:])
+                    for a in agents)):
+                # Base-to-base mail never has a seat sender: a roster edit renamed this
+                # seat into a base, which must not act on the seat's mail without a session.
+                raise ProtocolError("message was addressed to a channel seat; a base agent cannot acknowledge it")
             if not message.body:
                 raise ProtocolError("message retired after retention; cannot acknowledge")
             if state == message.state:
@@ -473,7 +480,12 @@ def main() -> int:
         elif args.command in ("join", "leave"):
             emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
         elif args.command == "channels":
-            emit(mailbox.channels(args.project, args.agent, args.channel))
+            skipped = []
+            rows = mailbox.channels(args.project, args.agent, args.channel, skipped=skipped)
+            for name in skipped:
+                print(json.dumps({"warning": f"skipped channel {name}: a seat collides with a configured base agent"}),
+                      file=sys.stderr)
+            emit(rows)
         elif args.command == "inbox":
             emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])
         elif args.command == "show":
