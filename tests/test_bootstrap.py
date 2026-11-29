@@ -1,4 +1,4 @@
-"""Offline handoff contract. Build the 0.2.0 wheel before running these tests."""
+"""Offline handoff contract. Build the 0.3.0 wheel before running these tests."""
 import hashlib
 import importlib.util
 import io
@@ -16,7 +16,7 @@ from unittest.mock import patch
 import venv
 
 SOURCE = Path(__file__).resolve().parents[1]
-WHEEL = "agent_huddle-0.2.0-py3-none-any.whl"
+WHEEL = "agent_huddle-0.3.0-py3-none-any.whl"
 
 
 class BootstrapTests(unittest.TestCase):
@@ -214,7 +214,7 @@ class BootstrapTests(unittest.TestCase):
         # The environment was built under another name; its console script must still start.
         script = Path(ctx["python"]).with_name("agent-huddle.exe" if os.name == "nt" else "agent-huddle")
         self.assertEqual(json.loads(subprocess.run([str(script), "capabilities"], check=True, capture_output=True,
-                                                   text=True, timeout=30).stdout)["package_version"], "0.2.0")
+                                                   text=True, timeout=30).stdout)["package_version"], "0.3.0")
         self.assertTrue(self.call()["environment_reused"])
 
     @unittest.skipIf(os.name == "nt", "a recorded holder is always treated as running on Windows")

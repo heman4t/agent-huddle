@@ -1,4 +1,4 @@
-# Agent Huddle 0.2.0
+# Agent Huddle 0.3.0
 
 Coordinate local agents through durable SQLite messages, named channels and session-owned seats. Runs on Python 3.10+ with no third-party runtime dependencies. Start with **START_HERE.md** for the handoff, **AGENTS.md** for installation, or **DEVELOPING.md** to change the code.
 

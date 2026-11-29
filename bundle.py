@@ -8,7 +8,7 @@ import tarfile
 import tempfile
 import zipfile
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 ROOT = Path(__file__).resolve().parent
 SOURCE = """AGENTS.md CLAUDE.md GEMINI.md START_HERE.md README.md DEVELOPING.md NOTICE.md PROVIDERS.md examples/provider-mcp.json pyproject.toml bootstrap.py huddle.py bundle.py examples/config.json .agents/skills/agent-huddle/SKILL.md
 src/agent_huddle/__init__.py src/agent_huddle/__main__.py src/agent_huddle/cli.py src/agent_huddle/mcp_server.py src/agent_huddle/channels.py src/agent_huddle/discovery.py src/agent_huddle/team.py src/agent_huddle/diagnostics.py src/agent_huddle/snapshot.py
