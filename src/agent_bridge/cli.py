@@ -222,9 +222,10 @@ class Mailbox(ChannelStore):
 
     def inbox(self, project: str, agent: str) -> list[Message]:
         validate_route(self.routes, project, agent)
+        # An empty body marks a retired tombstone, which is no longer actionable work.
         return [Message(*row) for row in self.db.execute(
             f"""SELECT {MESSAGE_COLUMNS} FROM messages WHERE project = ? AND recipient = ?
-               AND state NOT IN ('completed', 'failed') ORDER BY created_at, message_id""",
+               AND state NOT IN ('completed', 'failed') AND body != '' ORDER BY created_at, message_id""",
             (project, agent),
         )]
 

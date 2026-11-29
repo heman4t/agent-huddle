@@ -160,6 +160,17 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM acknowledgments WHERE message_id='m1'").fetchone(), (0,))
         self.assertNotIn(b"retire-me", database.read_bytes())
 
+    def test_inbox_skips_a_retired_unclaimed_tombstone_but_lists_fresh_mail(self):
+        from agent_bridge.mcp_server import build
+        server = build(self.settings)
+        self.call(server, "bridge_join")
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:  # retention leaves an empty body behind
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", [
+                ("proj", "stale", "author-work", "reviewer-work", None, "", 0, 1, "queued", 0),
+                ("proj", "fresh", "author-work", "reviewer-work", None, "new body", 1, 9999999999, "queued", 1)])
+        inbox = self.call(server, "bridge_inbox")
+        self.assertEqual(([m["message_id"] for m in inbox["messages"]], inbox["has_more"]), (["fresh"], False))
+
     def test_errors_do_not_reveal_message_ids_of_other_seats(self):
         import argparse
         from agent_bridge.cli import Mailbox, load_configuration

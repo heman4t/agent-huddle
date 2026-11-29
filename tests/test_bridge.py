@@ -134,6 +134,17 @@ class BridgeTests(unittest.TestCase):
                               "claude", "--id", "ignored", "--body", "hello", ok=False)
         self.assertIn("retired", json.loads(result.stderr)["error"])
 
+    def test_inbox_skips_a_retired_unclaimed_tombstone_but_lists_fresh_mail(self):
+        for ident in ("stale", "fresh"):
+            self.send(ident)
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET expires_at = ? WHERE message_id = 'stale'", (time.time() - 86401,))
+        rows = self.run_cli("inbox", "--project", "demo", "--agent", "claude")
+        self.assertEqual([(r["message_id"], r["state"], r["body"]) for r in rows], [("fresh", "queued", "hello")])
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT state, body FROM messages WHERE message_id='stale'").fetchone(),
+                             ("queued", ""))
+
     def test_non_ascii_output_survives_a_non_utf8_stdout(self):
         body = "नमस्ते review 🙂"
         for encoding, ident in (("cp1252", "escaped"), ("utf-8", "readable")):

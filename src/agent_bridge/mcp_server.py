@@ -199,7 +199,7 @@ def build(env):
             raise ProtocolError("limit must be 1–50 and offset 0–1000000")
         with _mail(bound, read_only=True) as box:
             rows = box.db.execute("""SELECT message_id,sender,state,created_at,expires_at FROM messages
-                WHERE project=? AND recipient=? AND state NOT IN ('completed','failed')
+                WHERE project=? AND recipient=? AND state NOT IN ('completed','failed') AND body!=''
                 ORDER BY created_at,message_id LIMIT ? OFFSET ?""",
                 (bound.project, bound.identity, limit + 1, offset)).fetchall()
         return {"messages": [dict(zip(("message_id","sender","state","created_at","expires_at"), r))
