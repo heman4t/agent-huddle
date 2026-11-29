@@ -62,7 +62,10 @@ def _read(team_file: Path) -> dict:
         data = inp.read(_MAX_DESCRIPTOR + 1)
     if len(data) > _MAX_DESCRIPTOR:
         raise ProtocolError("workspace descriptor exceeds 64 KiB")
-    obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+    try:
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+    except RecursionError as error:
+        raise ProtocolError("workspace descriptor is nested too deeply") from error
     if not isinstance(obj, dict) or set(obj) != _KEYS or type(obj["version"]) != int or obj["version"] != 1:
         raise ProtocolError("invalid workspace team descriptor: expected version 1 and its exact fields")
     return obj

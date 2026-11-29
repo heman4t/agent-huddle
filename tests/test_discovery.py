@@ -147,6 +147,12 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'duplicate'):
             self.discover()
 
+    def test_deeply_nested_descriptor_is_a_protocol_error(self):
+        self.marker.parent.mkdir()
+        self.marker.write_text('[' * 30000 + ']' * 30000)
+        with self.assertRaisesRegex(ValueError, 'nested'):
+            self.discover()
+
 
 if __name__ == '__main__':
     unittest.main()
