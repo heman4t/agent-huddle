@@ -1,4 +1,4 @@
-"""Offline handoff contract. Build the 0.3.0 wheel before running these tests."""
+"""Offline handoff contract. Build the 0.4.0 wheel before running these tests."""
 import hashlib
 import importlib.util
 import io
@@ -16,7 +16,7 @@ from unittest.mock import patch
 import venv
 
 SOURCE = Path(__file__).resolve().parents[1]
-WHEEL = "agent_huddle-0.3.0-py3-none-any.whl"
+WHEEL = "agent_huddle-0.4.0-py3-none-any.whl"
 
 
 class BootstrapTests(unittest.TestCase):
@@ -214,7 +214,7 @@ class BootstrapTests(unittest.TestCase):
         # The environment was built under another name; its console script must still start.
         script = Path(ctx["python"]).with_name("agent-huddle.exe" if os.name == "nt" else "agent-huddle")
         self.assertEqual(json.loads(subprocess.run([str(script), "capabilities"], check=True, capture_output=True,
-                                                   text=True, timeout=30).stdout)["package_version"], "0.3.0")
+                                                   text=True, timeout=30).stdout)["package_version"], "0.4.0")
         self.assertTrue(self.call()["environment_reused"])
 
     @unittest.skipIf(os.name == "nt", "a recorded holder is always treated as running on Windows")
@@ -247,6 +247,35 @@ class BootstrapTests(unittest.TestCase):
         normalised = agents.read_bytes()
         bootstrap.publish_workspace_file(self.work, "AGENTS.md", bootstrap.GUIDANCE, guidance=True)
         self.assertEqual(agents.read_bytes(), normalised)
+
+    def test_rebinding_replaces_only_a_launcher_an_earlier_install_generated(self):
+        # Upgrading, or a new --install-dir, changes the interpreter path the launcher embeds.
+        repo = self.work / "upgraded"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        bootstrap = self.module()
+        launch = repo / ".agent-huddle" / "join.py"
+        self.call("--bind-workspace", str(repo))
+        current = launch.read_bytes()
+        old = str(self.work / "old runtime" / "envs" / ("0.3.0-" + "0" * 64) /
+                  ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+        launch.write_bytes(bootstrap.launcher_bytes(old))
+        self.call("--bind-workspace", str(repo))
+        self.assertEqual(launch.read_bytes(), current)
+        if os.name != "nt":
+            self.assertEqual(launch.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(path.name for path in launch.parent.iterdir()), ["join.py", "team.json"])
+        # Anything other than an exact generated launcher is the user's and still stops the run,
+        # including the generated text pointed at an interpreter outside the installer's layout.
+        generated, literal = bootstrap.launcher_bytes(old), repr(old).encode()
+        for edited in (generated + b"# local edit\n",
+                       generated.replace(literal, b'"' + old.encode() + b'"'),
+                       generated.replace(literal, b"__import__('os').getcwd()"),
+                       bootstrap.launcher_bytes(str(self.work / "my-wrapper" / "bin" / "python"))):
+            with self.subTest(edited=edited[-80:]):
+                launch.write_bytes(edited)
+                self.assertIn("collision", self.call("--bind-workspace", str(repo), ok=False)["error"])
+                self.assertEqual(launch.read_bytes(), edited)
 
     def test_workspace_setup_refuses_existing_foreign_launcher_before_binding(self):
         repo = self.work / "foreign"

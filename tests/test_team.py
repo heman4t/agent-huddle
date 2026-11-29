@@ -53,6 +53,17 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(self.join()["selection"], "waiting")
         self.assertEqual(self.join()["identity"], "builder-alpha")
 
+    def test_occupied_channels_are_named_without_their_holder_sessions(self):
+        self.bind()
+        self.join("reviewer", "r1", "alpha")
+        self.join(session="holder-SECRET-4c2e", channel="alpha")
+        with self.assertRaisesRegex(ValueError, r'no vacant channel.*occupied channels: \["alpha"\]') as caught:
+            self.join(session="late")
+        self.assertNotIn("SECRET", str(caught.exception))
+        self.join("reviewer", "r2", "beta")  # a vacant builder seat is still picked beside the occupied one
+        seat = self.join(session="late")
+        self.assertEqual((seat["identity"], seat["selection"]), ("builder-beta", "waiting"))
+
     def test_concurrent_sessions_compete_for_only_one_seat(self):
         self.bind()
         self.join("reviewer", "r", "active")

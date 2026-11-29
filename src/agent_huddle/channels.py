@@ -98,7 +98,8 @@ class ChannelStore:
             channel_seats(agents, channel)
         # One read snapshot; synthesize missing roster seats only for a live channel.
         # Completed/retired history alone must not keep a channel open forever.
-        held = {}
+        # A holder's session is the seat's only credential, so the listing never reads it.
+        held = set()
         open_mail = {}
         channel_activity = {}
         activity = {}
@@ -119,10 +120,10 @@ class ChannelStore:
         if own_snapshot:
             self.db.execute("BEGIN")
         try:
-            for identity, session, at in self.db.execute(
-                "SELECT identity, session, joined_at FROM seats WHERE project=?", (project,)
+            for identity, at in self.db.execute(
+                "SELECT identity, joined_at FROM seats WHERE project=?", (project,)
             ):
-                held[identity] = session
+                held.add(identity)
                 note(identity, at)
             sql = """SELECT sender,recipient,state,expires_at,updated_at FROM messages
                       WHERE project=? AND state NOT IN ('completed','failed')
@@ -147,7 +148,7 @@ class ChannelStore:
             for base, identity in seats.items():
                 if agent is None or agent == base:
                     rows.append({"identity": identity, "agent": base, "channel": name,
-                                 "session": held.get(identity), "open": open_mail.get(identity, 0),
+                                 "held": identity in held, "open": open_mail.get(identity, 0),
                                  "last_activity": activity.get(identity, at)})
         return rows
 

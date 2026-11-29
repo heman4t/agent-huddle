@@ -68,10 +68,10 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
         else:
             seats = [r for r in store.channels(project, role, None)
                      if allowed_channels is None or r["channel"] in allowed_channels]
-            choices = [r["channel"] for r in seats if r["session"] is None]
+            choices = [r["channel"] for r in seats if not r["held"]]
             if len(choices) != 1:
                 if not choices:
-                    occupied = [r["channel"] for r in seats if r["session"] is not None]
+                    occupied = [r["channel"] for r in seats if r["held"]]
                     raise ProtocolError("no vacant channel found for this role; occupied channels: "
                                         + json.dumps(occupied) + "; obtain an assigned --channel")
                 raise ProtocolError("multiple vacant channels: " + json.dumps(choices) + "; select --channel explicitly")

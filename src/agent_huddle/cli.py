@@ -7,10 +7,12 @@ import json
 import math
 import os
 import re
+import select
 import sqlite3
 import sys
 import time
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -232,6 +234,13 @@ class Mailbox(ChannelStore):
             (project, agent),
         )]
 
+    def inbox_notices(self, project: str, agent: str) -> list[dict]:
+        """The inbox, minus every body: safe to announce from a prompt hook."""
+        now = time.time()
+        return [{"id": m.message_id, "sender": m.sender, "state": m.state,
+                 "age_seconds": max(0, math.floor(now - m.created_at)), "expired": now >= m.expires_at}
+                for m in self.inbox(project, agent)]
+
     def notices(self, project: str, agent: str) -> list[Notice]:
         validate_route(self.routes, project, agent)
         return [Notice(*row) for row in self.db.execute(
@@ -305,6 +314,41 @@ def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
         time.sleep(min(0.25, remaining))
 
 
+def read_bounded(stream, limit: int) -> bytes:
+    """Read to end of input or limit bytes, waiting on a descriptor an ancestor left non-blocking."""
+    chunks, size = [], 0
+    while size < limit:
+        try:
+            chunk = stream.read(limit - size)
+        except BlockingIOError:
+            chunk = None
+        if chunk is None:  # Nothing available yet: wait until it is readable or closed.
+            select.select([stream], [], [])
+            continue
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
+
+
+def read_body(path: str) -> str:
+    # One byte past the limit proves an oversized body without reading a stream to its end.
+    if path == "-":
+        if sys.stdin is None:  # Descriptor 0 was closed when this process started.
+            raise ProtocolError("standard input is closed; pass a --body-file path instead of -")
+        data = read_bounded(sys.stdin.buffer, 65537)
+    else:
+        with open(path, "rb") as handle:
+            data = read_bounded(handle, 65537)
+    if len(data) > 65536:
+        raise ProtocolError("body must contain text and be at most 65536 bytes")
+    try:
+        return data.decode("utf-8")  # Verbatim: retries compare bodies exactly, trailing newline included.
+    except UnicodeDecodeError:
+        raise ProtocolError("body file must be valid UTF-8") from None
+
+
 def configuration_routes(value: object) -> dict[str, frozenset[str]]:
     """Validate the entire allowlist before opening or modifying any mailbox."""
     if not isinstance(value, dict) or set(value) != {"version", "projects"}:
@@ -370,11 +414,13 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--sender", required=True)
     send.add_argument("--recipient", required=True)
     send.add_argument("--id", default=None)
-    send.add_argument("--body", required=True)
+    body = send.add_mutually_exclusive_group(required=True)
+    body.add_argument("--body")
+    body.add_argument("--body-file", help="read the body verbatim as UTF-8 from PATH, or '-' for standard input")
     send.add_argument("--session", help="holding session for a channel seat")
     send.add_argument("--reply-to")
     send.add_argument("--ttl", type=float, default=3600)
-    for name in ("inbox", "show", "ack", "watch"):
+    for name in ("inbox", "show", "ack", "watch", "notices"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=True)
         sub.add_argument("--agent", required=True)
@@ -386,6 +432,8 @@ def parser() -> argparse.ArgumentParser:
         if name == "watch":
             sub.add_argument("--seconds", type=float, default=1200)
             sub.add_argument("--once", action="store_true")
+        if name == "notices":
+            sub.add_argument("--text", action="store_true", help="one plain line for a prompt hook; nothing without mail")
     for name in ("join", "leave", "channels", "prompt"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=True)
@@ -480,6 +528,9 @@ def main() -> int:
     if args.command == "prompt":
         emit(prompt(args.root, args.project, roster(routes, args.project), args.channel, args.agent, args.out))
         return 0
+    # An unreadable, oversized or non-UTF-8 body never opens the mailbox; send itself rejects a blank one.
+    if args.command == "send" and args.body_file is not None:
+        args.body = read_body(args.body_file)
     mailbox = Mailbox(args.root, routes)
     try:
         if args.command == "init":
@@ -500,6 +551,16 @@ def main() -> int:
             emit(rows)
         elif args.command == "inbox":
             emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])
+        elif args.command == "notices":
+            notices = mailbox.inbox_notices(args.project, args.agent)
+            if not args.text:
+                emit({"project": args.project, "agent": args.agent, "count": len(notices), "notices": notices})
+            elif notices:  # Only our own words and validated identifiers: no sender-supplied text.
+                counts = Counter(notice["state"] for notice in notices)
+                states = ", ".join(f"{counts[state]} {state}" for state in TRANSITIONS if counts[state])
+                one = len(notices) == 1
+                print(f"agent-huddle: {len(notices)} open message{'' if one else 's'} for {args.agent} ({states});"
+                      f" read {'it' if one else 'them'} with the inbox command", flush=True)
         elif args.command == "show":
             emit(mailbox.show(args.project, args.agent, args.id).payload())
         elif args.command == "ack":

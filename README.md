@@ -1,4 +1,4 @@
-# Agent Huddle 0.3.0
+# Agent Huddle 0.4.0
 
 Coordinate local agents through durable SQLite messages, named channels and session-owned seats. Runs on Python 3.10+ with no third-party runtime dependencies. Start with **START_HERE.md** for the handoff, **AGENTS.md** for installation, or **DEVELOPING.md** to change the code.
 
@@ -33,6 +33,8 @@ agent-huddle --root ./mailbox channels --project demo --agent reviewer
 agent-huddle --root ./mailbox send --project demo --sender builder-release --session builder-01 --recipient reviewer-release --id review-001 --body "Please review the requested change."
 ```
 
+For a long or multi-line body, `send` takes `--body-file PATH` instead of `--body` (`-` reads standard input). The file's UTF-8 text is the body verbatim, with no stripping or newline conversion, so a trailing newline is part of the body and a retry must send the same bytes. A file over 65,536 bytes or with invalid UTF-8 is refused before the mailbox is opened.
+
 In the separate reviewer's session, using the same physical mailbox:
 
 ```sh
@@ -50,9 +52,10 @@ Acknowledgement does not execute a task. When the reviewer starts, acknowledge `
 | `team-info` / `team-join` | Which huddle belongs to this workspace, and which seat is assigned? | Info reads the descriptor; join claims exactly one seat transactionally. |
 | `capabilities` | What commands does this installed CLI expose? | No mailbox required. |
 | `doctor` | Is this portable store readable and compatible, with valid SQLite and foreign-key checks? | Opens the existing database read-only; no init, migration, or message retirement. On a WAL-mode store, SQLite itself creates any missing `mailbox.sqlite3-wal`/`-shm` sidecars in the mailbox directory; the receipt lists them as `sidecars_created`. Does not prove write permissions or peer liveness. Ordinary commands also refuse an incompatible existing layout before writing. |
-| `channels --project P [--agent BASE]` | Which active channel seats are occupied or waiting? A channel whose seats collide with the current roster is skipped with a warning on stderr. | Normal mailbox startup and retention apply. |
+| `channels --project P [--agent BASE]` | Which active channel seats are occupied or waiting? Each row reports `held` as true or false and never prints a holder's session, which is that seat's only credential. A channel whose seats collide with the current roster is skipped with a warning on stderr. | Normal mailbox startup and retention apply. |
 | `prompt --project P --channel C` | What instructions identify this channel for a partner? | No mailbox maintenance. Optional output file for handoff; see help. |
 | `backup --out NEW_DIR` | Can I create and validate a separate portable mailbox snapshot? | Writes the snapshot only to the explicit new backup destination; contains message data. Reading a WAL-mode source can make SQLite create its `-wal`/`-shm` sidecars in the mailbox directory; the receipt lists them as `source_sidecars_created`. |
+| `notices --project P --agent A [--text]` | Is mail waiting for this seat? The same messages as `inbox`, never a body; `--text` gives one line for a prompt hook. | Normal mailbox startup and retention apply; never claims or acknowledges. |
 
 For an existing 0.2 mailbox:
 
@@ -71,6 +74,56 @@ Use a trusted local disk and a new private destination outside the mailbox. Paus
 - Retries reuse the same project, message ID, sender, recipient, reply link and body. Changing payload under that ID fails. TTL (default one hour; maximum 24 hours) is never refreshed on retry. No exactly-once guarantee for external work: inspect effects after a crash.
 - Messages are limited to 65,536 UTF-8 bytes. Expired work cannot be claimed or started; running work may finish. Regular mailbox operations retire terminal bodies and acknowledgements after 24 hours; small routing tombstones prevent replay and preserve reply links. A never-claimed queued body is retired the same way 24 hours after it expires. Received or running work is retained even if expired.
 - `watch` shows unexpired queued IDs only and never claims or executes anything. It runs for at most 25 minutes, emitting a given ID once per invocation. Exit 3 means timeout without a notice. Operational failures exit 2; an interrupt (Ctrl-C) exits 130; normal success exits 0. CLI arguments and help use argparse; successful operational output is JSON, with non-ASCII text escaped when stdout is not UTF-8. Capability discovery isn't a host plugin or MCP registration.
+
+## Notices for prompt hooks
+
+A hook that pasted message bodies into a model's context would let any sender inject instructions, so a hook should only say that mail is waiting. `notices` lists the same open messages as `inbox` for one seat, in the same order, and never a body:
+
+```sh
+agent-huddle --root ./mailbox notices --project demo --agent reviewer-release
+```
+
+```json
+{"project": "demo", "agent": "reviewer-release", "count": 1, "notices": [{"id": "review-001", "sender": "builder-release", "state": "queued", "age_seconds": 42, "expired": false}]}
+```
+
+With `--text` it prints one plain line made only of the seat name and counts, and nothing at all when the seat has no open mail. Both cases exit 0:
+
+```text
+agent-huddle: 2 open messages for reviewer-release (1 queued, 1 running); read them with the inbox command
+```
+
+The command only announces mail. The agent still reads with `inbox` or `show`, treats each body as data, and acknowledges as usual; `notices` never claims or acknowledges anything.
+
+**Claude Code.** A [`UserPromptSubmit` hook](https://code.claude.com/docs/en/hooks) runs when a prompt is submitted, before Claude processes it, and Claude Code adds the plain-text stdout of a hook that exits 0 to Claude's context. Exit 2 blocks the prompt, so the command below discards stderr and always exits 0. Use `--text`: Claude Code reads a single JSON object on stdout as hook control output, not as context. The hook names one seat, and its root and seat belong to this machine and this chat, so keep it in the project's local, uncommitted `.claude/settings.local.json` rather than a shared `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent claude-release --text 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Substitute the launcher and root from your generated context. Without `args`, Claude Code runs the command through a shell (`sh -c` on macOS and Linux), which the redirection and `|| true` need. `UserPromptSubmit` takes no matcher. The timeout, in seconds, keeps a busy store from stalling the prompt: a timed-out hook's output is discarded and the prompt goes ahead. Every Claude Code chat in the project runs the hook, so remove it when the seat is released or another chat takes it over. Nothing installs it for you. Do not wire `notices` into a `Stop` hook that blocks stopping until mail is handled; that forces the agent to keep going on whatever arrives. Other hosts can run the same command from their own prompt hook.
+
+## Upgrading from 0.3
+
+The mailbox format is unchanged, and seats and open messages carry over. Extract the 0.4.0 ZIP into a new empty directory and rerun its `bootstrap.py` with the same `--install-dir`, `--root`, `--project`, `--agent`, `--agents` and `--bind-workspace` options as the first run (and the same `--default-channel` and aliases, if any). The installer adds `envs/0.4.0-…` beside the old runtime and replaces the workspace's generated `.agent-huddle/join.py`. It replaces only a launcher it generated itself: a launcher you edited still stops the run, so restore or remove it first. `team.json` and the skill stay as they are.
+
+Each chat that already holds a seat keeps its old command prefix until it re-runs `.agent-huddle/join.py` with its own session. That returns `already_joined` and a prefix for the new runtime; use only that from then on. When every seated chat has switched, delete the old `envs/0.3.0-…` directory from the install directory. The 0.3.0 CLI still prints holder sessions in `channels`.
+
+`channels` rows now report `held` instead of `session`. A script that read a holder's session from the listing has to stop, because a seat's session belongs only to the chat that holds it.
 
 ## Upgrading from 0.2
 

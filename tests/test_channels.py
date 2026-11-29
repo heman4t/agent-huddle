@@ -22,11 +22,14 @@ class ChannelTests(unittest.TestCase):
     def config(self, *agents):
         (self.root / "config.json").write_text(json.dumps({"version": 1, "projects": {"demo": agents}}))
 
-    def cli(self, *args, code=0):
+    def run_cli(self, *args):
         # --root must precede subcommands; use the source tree, independent of installed versions.
-        run = subprocess.run([sys.executable, "-B", "-c", "from agent_huddle.cli import entrypoint; raise SystemExit(entrypoint())",
-                              "--root", str(self.root), *args], env={**os.environ, "PYTHONPATH": str(SRC)}, cwd=self.scratch.name,
-                             capture_output=True, text=True, timeout=10)
+        return subprocess.run([sys.executable, "-B", "-c", "from agent_huddle.cli import entrypoint; raise SystemExit(entrypoint())",
+                               "--root", str(self.root), *args], env={**os.environ, "PYTHONPATH": str(SRC)}, cwd=self.scratch.name,
+                              capture_output=True, text=True, timeout=10)
+
+    def cli(self, *args, code=0):
+        run = self.run_cli(*args)
         self.assertEqual(run.returncode, code, run.stderr)
         return json.loads(run.stdout if code == 0 else run.stderr)
 
@@ -40,7 +43,7 @@ class ChannelTests(unittest.TestCase):
     def test_empty_partner_seats_discoverable_and_closed_history_hidden(self):
         self.join("builder", "design", "builder-session")
         rows = self.cli("channels", "--project", "demo", "--agent", "reviewer")
-        self.assertEqual([(r["identity"],r["session"],r["open"]) for r in rows], [("reviewer-design", None, 0)])
+        self.assertEqual([(r["identity"],r["held"],r["open"]) for r in rows], [("reviewer-design", False, 0)])
         self.send("one", "builder-design", "reviewer-design", "--session", "builder-session")
         self.join("builder", "design", "builder-session", cmd="leave")
         self.assertEqual(self.cli("channels", "--project", "demo", "--agent", "reviewer")[0]["open"], 1)
@@ -50,6 +53,17 @@ class ChannelTests(unittest.TestCase):
                      "--id", "one", "--state", state)
         self.join("reviewer", "design", "other", cmd="leave")
         self.assertEqual(self.cli("channels", "--project", "demo"), [])
+
+    def test_listing_reports_held_without_printing_any_holder_session(self):
+        secret = "builder-SECRET-7f3a91"  # the only proof send and ack check for this seat
+        self.join("builder", "design", secret)
+        run = self.run_cli("channels", "--project", "demo")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn(secret, run.stdout + run.stderr)
+        rows = json.loads(run.stdout)
+        self.assertEqual({r["identity"]: r["held"] for r in rows},
+                         {"artist-design": False, "builder-design": True, "reviewer-design": False})
+        self.assertTrue(all("session" not in r for r in rows))
 
     def test_dynamic_seats_bind_writes_to_session_and_isolate_channels(self):
         self.join("builder", "topic-1", "a")
