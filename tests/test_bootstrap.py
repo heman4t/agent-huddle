@@ -171,6 +171,17 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn("Traceback", error)
         self.assertNotIn("\n", error)
 
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads any directory")
+    def test_unreadable_workspace_fails_cleanly_before_mailbox_init(self):
+        locked = self.work / "locked"
+        locked.mkdir(mode=0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        error = self.call("--bind-workspace", str(locked), ok=False)["error"]
+        self.assertIn("Permission denied", error)
+        self.assertNotIn("Traceback", error)
+        self.assertNotIn("\n", error)
+        self.assertFalse(self.mail.exists())
+
     def module(self):
         spec = importlib.util.spec_from_file_location("bootstrap_under_test", self.bundle / "bootstrap.py")
         bootstrap = importlib.util.module_from_spec(spec)

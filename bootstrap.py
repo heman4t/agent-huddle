@@ -45,8 +45,8 @@ def run(argv):
 
 
 def inline(code):
-    """Installed-runtime snippet that reports the bridge's validation errors as one JSON line."""
-    return f"import json,sys\ntry:\n {code}\nexcept ValueError as error:\n sys.exit(json.dumps({{'error': str(error)}}))"
+    """Installed-runtime snippet that reports the bridge's validation and filesystem errors as one JSON line."""
+    return f"import json,sys\ntry:\n {code}\nexcept (OSError, ValueError) as error:\n sys.exit(json.dumps({{'error': str(error)}}))"
 
 
 def atomic_json(path, data):
