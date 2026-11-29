@@ -36,12 +36,27 @@ def _plain(path: Path) -> Path:
 
 # Another local account can plant entries in a directory it owns or may write, such as /tmp.
 # POSIX only: Windows keeps its earlier behaviour and skips these ownership and mode checks.
+def _private_group() -> int | None:
+    """The caller's user-private group: named for the caller, with no other members; None when shared."""
+    import grp
+    import pwd
+    try:
+        user = pwd.getpwuid(os.getuid()).pw_name
+        group = grp.getgrgid(os.getgid())
+    except KeyError:
+        return None
+    if group.gr_name != user or any(member != user for member in group.gr_mem):
+        return None
+    return group.gr_gid
+
+
 def _exclusive(status: os.stat_result) -> bool:
-    """No other account may write: never others, and the group only when it is the caller's primary group."""
-    # Linux user-private groups (umask 002) leave every directory writable by the caller's own group.
+    """No other account may write: never others, and the group only when it is the caller's private group."""
+    # Linux user-private groups (umask 002) leave every directory writable by a group holding only the caller.
+    # A shared primary group such as macOS "staff" holds every local account, so its write bit never qualifies.
     if status.st_mode & stat.S_IWOTH:
         return False
-    return not status.st_mode & stat.S_IWGRP or status.st_gid == os.getgid()
+    return not status.st_mode & stat.S_IWGRP or status.st_gid == _private_group()
 
 
 def _owned(path: Path, name: str) -> Path:

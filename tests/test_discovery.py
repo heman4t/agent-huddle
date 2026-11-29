@@ -158,15 +158,43 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
 
     @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
-    def test_tree_writable_only_by_the_primary_group_is_discovered(self):
-        # Linux user-private groups (umask 002) leave every directory writable by the caller's own group.
-        result = self.bind()
+    def group_writable_tree(self):
         for path, mode in ((self.sub, 0o775), (self.sub.parent, 0o775), (self.project, 0o775),
                            (self.marker.parent, 0o775), (self.marker, 0o664), (self.mail, 0o775)):
             os.chown(path, -1, os.getgid())
             path.chmod(mode)
-        self.assertEqual(self.discover(), result)
-        self.assertEqual(self.bind(), result)
+
+    def test_tree_writable_only_by_the_callers_private_group_is_discovered(self):
+        # Linux user-private groups (umask 002) leave every directory writable by a group holding only the caller.
+        result = self.bind()
+        self.group_writable_tree()
+        with patch('agent_bridge.discovery._private_group', return_value=os.getgid()):
+            self.assertEqual(self.discover(), result)
+            self.assertEqual(self.bind(), result)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_tree_writable_by_a_shared_primary_group_is_refused(self):
+        # macOS puts every local account in the primary group "staff": its write bit lets other accounts plant entries.
+        self.bind()
+        self.group_writable_tree()
+        with patch('agent_bridge.discovery._private_group', return_value=None):
+            with self.assertRaises(ValueError):
+                self.discover()
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX users and groups')
+    def test_only_a_group_named_for_the_caller_with_no_other_members_is_private(self):
+        from types import SimpleNamespace
+        from agent_bridge.discovery import _private_group
+        gid = os.getgid()
+        user = SimpleNamespace(pw_name='alice')
+        for name, members, expected in (('alice', [], gid), ('alice', ['alice'], gid),
+                                        ('staff', [], None), ('alice', ['alice', 'bob'], None)):
+            with self.subTest(name=name, members=members):
+                group = SimpleNamespace(gr_name=name, gr_mem=members, gr_gid=gid)
+                with patch('pwd.getpwuid', return_value=user), patch('grp.getgrgid', return_value=group):
+                    self.assertEqual(_private_group(), expected)
+        with patch('pwd.getpwuid', return_value=user), patch('grp.getgrgid', side_effect=KeyError(gid)):
+            self.assertIsNone(_private_group())
 
     @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
     def test_entries_writable_by_another_account_are_refused(self):
