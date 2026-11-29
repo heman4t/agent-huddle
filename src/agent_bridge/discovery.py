@@ -36,9 +36,21 @@ def _plain(path: Path) -> Path:
 
 # Another local account can plant entries in a directory it owns or may write, such as /tmp.
 # POSIX only: Windows keeps its earlier behaviour and skips these ownership and mode checks.
+def _exclusive(status: os.stat_result) -> bool:
+    """No other account may write: never others, and the group only when it is the caller's primary group."""
+    # Linux user-private groups (umask 002) leave every directory writable by the caller's own group.
+    if status.st_mode & stat.S_IWOTH:
+        return False
+    return not status.st_mode & stat.S_IWGRP or status.st_gid == os.getgid()
+
+
 def _owned(path: Path, name: str) -> Path:
-    if os.name != "nt" and path.stat().st_uid != os.getuid():
-        raise ProtocolError(f"{name} is not owned by the current user: {path}")
+    if os.name != "nt":
+        status = path.stat()
+        if status.st_uid != os.getuid():
+            raise ProtocolError(f"{name} is not owned by the current user: {path}")
+        if not _exclusive(status):
+            raise ProtocolError(f"{name} is writable by another account: {path}")
     return path
 
 
@@ -46,7 +58,7 @@ def _private(directory: Path) -> bool:
     if os.name == "nt":
         return True
     status = directory.stat()
-    return status.st_uid == os.getuid() and not status.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    return status.st_uid == os.getuid() and _exclusive(status)
 
 
 def _scope(start: Path):

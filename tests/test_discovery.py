@@ -1,5 +1,6 @@
 """Workspace discovery tests use independent synthetic projects and disposable mail."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,15 @@ class DiscoveryTests(unittest.TestCase):
     def discover(self, start=None):
         from agent_bridge.discovery import discover
         return discover(start or self.sub)
+
+    def foreign_group(self, path):
+        """Give path a group the caller belongs to other than its primary group."""
+        other = next((group for group in os.getgroups() if group != os.getgid()), None)
+        if other is None:
+            # No supplementary group to chown to: report a different primary group instead.
+            return patch('os.getgid', return_value=os.stat(path).st_gid + 1)
+        os.chown(path, -1, other)
+        return nullcontext()
 
     def test_relocation_aliases_and_bind_are_nonmutating(self):
         db = self.mail / 'mailbox.sqlite3'
@@ -134,9 +144,10 @@ class DiscoveryTests(unittest.TestCase):
             self.discover(victim)
         self.bind()
         self.project.chmod(0o775)
-        with self.assertRaisesRegex(ValueError, 'bind'):
-            self.discover()
-        self.assertEqual(self.discover(self.project)['project'], 'demo')
+        with self.foreign_group(self.project):
+            with self.assertRaisesRegex(ValueError, 'bind'):
+                self.discover()
+            self.assertEqual(self.discover(self.project)['project'], 'demo')
         self.project.chmod(0o755)
         with patch('os.getuid', return_value=os.getuid() + 1):
             with self.assertRaisesRegex(ValueError, 'marker directory is not owned'):
@@ -145,6 +156,49 @@ class DiscoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'mailbox root is not owned'):
                 self.bind(workspace=self.project)
         self.assertFalse(self.marker.exists())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_tree_writable_only_by_the_primary_group_is_discovered(self):
+        # Linux user-private groups (umask 002) leave every directory writable by the caller's own group.
+        result = self.bind()
+        for path, mode in ((self.sub, 0o775), (self.sub.parent, 0o775), (self.project, 0o775),
+                           (self.marker.parent, 0o775), (self.marker, 0o664), (self.mail, 0o775)):
+            os.chown(path, -1, os.getgid())
+            path.chmod(mode)
+        self.assertEqual(self.discover(), result)
+        self.assertEqual(self.bind(), result)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_entries_writable_by_another_account_are_refused(self):
+        self.bind()
+        for path, mode, name in ((self.marker.parent, 0o775, 'marker directory'),
+                                 (self.marker, 0o664, 'team descriptor'), (self.mail, 0o775, 'mailbox root')):
+            with self.subTest(name=name):
+                with self.foreign_group(path):
+                    path.chmod(mode)
+                    with self.assertRaisesRegex(ValueError, f'{name} is writable'):
+                        self.discover()
+                os.chown(path, -1, os.getgid())
+                path.chmod(mode | 0o002)
+                with self.assertRaisesRegex(ValueError, f'{name} is writable'):
+                    self.discover()
+                path.chmod(mode & ~0o022)
+        self.assertEqual(self.discover()['project'], 'demo')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_descriptor_owned_by_another_account_is_refused(self):
+        self.bind()
+        real = Path.stat
+        def stat(path, *args, **kwargs):
+            status = real(path, *args, **kwargs)
+            if path != self.marker:
+                return status
+            fields = list(status)
+            fields[4] = os.getuid() + 1  # st_uid
+            return os.stat_result(fields)
+        with patch.object(Path, 'stat', stat):
+            with self.assertRaisesRegex(ValueError, 'team descriptor is not owned'):
+                self.discover()
 
     def test_inner_store_with_nonportable_name_is_bound_absolute(self):
         names = ['~mail'] + ([] if os.name == 'nt' else ['mail\\box'])
