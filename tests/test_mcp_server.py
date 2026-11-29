@@ -159,3 +159,26 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT body FROM messages WHERE message_id='m1'").fetchone(), ("",))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM acknowledgments WHERE message_id='m1'").fetchone(), (0,))
         self.assertNotIn(b"retire-me", database.read_bytes())
+
+    def test_errors_do_not_reveal_message_ids_of_other_seats(self):
+        import argparse
+        from agent_bridge.cli import Mailbox, load_configuration
+        from agent_bridge.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        box = Mailbox(self.root, load_configuration(self.root))
+        box.membership("proj", "author", "secret", "author-chat", leave=False)
+        box.send(argparse.Namespace(project="proj", sender="author-secret", recipient="reviewer-secret", id="elsewhere",
+                                    body="secret body", reply_to=None, ttl=3600, session="author-chat"))
+        box.close()
+        server = build({**self.settings, "AGENT_BRIDGE_MCP_ALLOW_SEND": "1"})
+        self.call(server, "bridge_join")
+        for name, args in (("bridge_read", lambda mid: {"message_id": mid}),
+                           ("bridge_ack", lambda mid: {"message_id": mid, "state": "received"}),
+                           ("bridge_send", lambda mid: {"recipient_role": "author", "message_id": "re-" + mid,
+                                                        "body": "hi", "reply_to": mid})):
+            answers = []
+            for mid in ("elsewhere", "missing"):
+                with self.assertRaises(ToolError) as failure:
+                    self.call(server, name, args(mid))
+                answers.append(str(failure.exception))
+            self.assertEqual(answers, [f"Error executing tool {name}: message unavailable"] * 2)

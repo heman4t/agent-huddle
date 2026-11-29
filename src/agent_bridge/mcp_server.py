@@ -21,6 +21,11 @@ from .diagnostics import doctor
 from .discovery import discover
 from .team import team_join_registration
 
+# Protocol errors that tell a missing ID apart from another seat's message. At this boundary
+# both answer alike, so tool calls cannot probe which IDs exist on other channels.
+_UNAVAILABLE = frozenset(("message not found", "only recipient may acknowledge",
+                          "reply must reverse original participants"))
+
 
 @dataclass
 class Binding:
@@ -148,7 +153,7 @@ def build(env):
                         return func(*args, **kwargs)
                 except ValueError as err:
                     # These are expected protocol/validation failures, not SDK crashes.
-                    raise ToolError(str(err)) from None
+                    raise ToolError("message unavailable" if str(err) in _UNAVAILABLE else str(err)) from None
                 except (sqlite3.Error, OSError):
                     raise ToolError("Cannot access the bound mailbox. Check the local doctor and permissions.") from None
             return server.tool(annotations=annotations)(guarded)
@@ -208,7 +213,7 @@ def build(env):
             message = box.get(bound.project, message_id)
             if message.recipient != bound.identity or not message.body or (
                     message.state in {"completed", "failed"} and time.time() - message.updated_at >= RETENTION_SECONDS):
-                raise ProtocolError("message unavailable for this recipient")
+                raise ProtocolError("message unavailable")
             return message.payload()
 
     @tool(write)
