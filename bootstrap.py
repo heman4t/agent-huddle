@@ -31,8 +31,20 @@ class SetupError(ValueError):
 def run(argv):
     result = subprocess.run(argv, capture_output=True, text=True, timeout=120)
     if result.returncode:
-        raise SetupError(f"command exited {result.returncode}: {result.stderr.strip() or result.stdout.strip()}")
+        detail = result.stderr.strip() or result.stdout.strip()
+        try:
+            reported = json.loads(detail)
+        except ValueError:
+            reported = None
+        if isinstance(reported, dict) and isinstance(reported.get("error"), str):
+            detail = reported["error"]  # The bridge's one-line JSON error.
+        raise SetupError(f"command exited {result.returncode}: {detail}")
     return result.stdout
+
+
+def inline(code):
+    """Installed-runtime snippet that reports the bridge's validation errors as one JSON line."""
+    return f"import json,sys\ntry:\n {code}\nexcept ValueError as error:\n sys.exit(json.dumps({{'error': str(error)}}))"
 
 
 def atomic_json(path, data):
@@ -150,8 +162,8 @@ def smoke(prefix):
 def configure_mailbox(prefix, options, root, args):
     config = root / "config.json"
     if config.exists():
-        validator = ("import sys,json; from pathlib import Path; from agent_bridge.cli import load_configuration; "
-                     "r=load_configuration(Path(sys.argv[1])); print(json.dumps({k:sorted(v) for k,v in r.items()}))")
+        validator = inline("import sys,json; from pathlib import Path; from agent_bridge.cli import load_configuration; "
+                           "r=load_configuration(Path(sys.argv[1])); print(json.dumps({k:sorted(v) for k,v in r.items()}))")
         roster = json.loads(run(options + ["-c", validator, str(root)]))
         if roster.get(args.project) != sorted(args.agents):
             raise SetupError("existing config roster differs; reuse its exact roster or choose a new root")
@@ -284,10 +296,17 @@ def publish_workspace_file(workspace, relative, value, *, guidance=False):
             stream.write(((b"\n\n" if current else b"") + value).replace(b"\n", newline))
 
 
-def bind_workspace(prefix, options, args):
-    resolver = ("import sys,json; from pathlib import Path; from agent_bridge.discovery import workspace_root; "
-                "print(json.dumps(str(workspace_root(Path(sys.argv[1])))))")
-    workspace = Path(json.loads(run(options + ["-c", resolver, str(args.bind_workspace.expanduser().absolute())])))
+def bound_workspace(options, args):
+    """Resolve the workspace and check its default channel before any mailbox is written."""
+    resolver = inline("import sys,json; from pathlib import Path; from agent_bridge.discovery import workspace_root; "
+                      "from agent_bridge.channels import channel_seats; w=workspace_root(Path(sys.argv[1])); "
+                      "channel_seats(frozenset(sys.argv[3:]), sys.argv[2]) if sys.argv[2] else None; "
+                      "print(json.dumps(str(w)))")
+    argv = [str(args.bind_workspace.expanduser().absolute()), args.default_channel or "", *args.agents]
+    return Path(json.loads(run(options + ["-c", resolver, *argv])))
+
+
+def bind_workspace(prefix, options, args, workspace):
     launcher = ".agent-bridge/join.py"
     skill = ".agents/skills/agent-bridge/SKILL.md"
     files = [(launcher, launcher_bytes(options[0]), False), (skill, BOUND_SKILL, False)]
@@ -345,6 +364,7 @@ def setup(args):
         smoke(cli)
         if not reused:
             atomic_json(installed, {"wheel_sha256": digest})
+        workspace = None if args.bind_workspace is None else bound_workspace(options, args)
         configure_mailbox(prefix, options, root, args)
         route = ["--project", args.project, "--agent", identity]
         sid = [] if args.session is None else ["--session", args.session]
@@ -378,8 +398,8 @@ def setup(args):
             "next_step": ("Run commands.join for your owner-assigned seat before consuming mail."
                           if args.channel else "Confirm your assigned identity has no other consumer before using its inbox."),
         }
-        if args.bind_workspace is not None:
-            context["workspace_binding"] = bind_workspace(prefix, options, args)
+        if workspace is not None:
+            context["workspace_binding"] = bind_workspace(prefix, options, args, workspace)
         atomic_json(context_path, context)
         return context
 

@@ -151,6 +151,22 @@ class BootstrapTests(unittest.TestCase):
         with closing(sqlite3.connect(self.mail / "mailbox.sqlite3")) as con, con:
             self.assertEqual(con.execute("SELECT identity,session FROM seats").fetchall(), [("writer-review", "chat-1")])
 
+    def test_invalid_binding_or_config_fails_cleanly_before_mailbox_init(self):
+        for args, reason in ((("--bind-workspace", str(self.work / "absent")), "existing directory"),
+                             (("--bind-workspace", str(self.work), "--default-channel", "UPPER"), "channel")):
+            with self.subTest(args=args):
+                error = self.call(*args, ok=False)["error"]
+                self.assertIn(reason, error)
+                self.assertNotIn("Traceback", error)
+                self.assertNotIn("\n", error)
+                self.assertFalse(self.mail.exists())
+        self.mail.mkdir()
+        (self.mail / "config.json").write_text('{"version":1,"projects":{"demo":["writer"]}}')
+        error = self.call(ok=False)["error"]
+        self.assertIn("at least two agents", error)
+        self.assertNotIn("Traceback", error)
+        self.assertNotIn("\n", error)
+
     def test_guidance_follows_crlf_and_survives_line_ending_normalisation(self):
         spec = importlib.util.spec_from_file_location("bootstrap_under_test", self.bundle / "bootstrap.py")
         bootstrap = importlib.util.module_from_spec(spec)
