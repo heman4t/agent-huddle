@@ -1,0 +1,42 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / py${{ matrix.python }}${{ matrix.mcp && ' + mcp' || ' core-only' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The core promises no third-party runtime dependencies on Python 3.10+.
+          - { os: ubuntu-latest, python: "3.10", mcp: false }
+          - { os: ubuntu-latest, python: "3.12", mcp: true, bundle: true }
+          - { os: ubuntu-latest, python: "3.13", mcp: true }
+          - { os: macos-latest, python: "3.12", mcp: true }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install build tool
+        run: python -m pip install --upgrade pip uv
+      - name: Build wheel and sdist (the bootstrap tests install the real wheel)
+        run: uv build --no-cache
+      - name: Install the optional MCP extra
+        if: matrix.mcp
+        run: python -m pip install "mcp>=2.3.0,<2.4"
+      - name: Run tests
+        run: python -B -m unittest discover -s tests -v
+        env:
+          PYTHONPATH: src
+      - name: Check the release bundle matches the reviewed source
+        if: matrix.bundle
+        run: python bundle.py --output "$RUNNER_TEMP/agent-bridge-release.zip"
