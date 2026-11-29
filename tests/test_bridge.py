@@ -1,6 +1,7 @@
 """Behavioral tests: real processes and a temporary durable store, no app mocks."""
 import concurrent.futures
 import json
+import os
 import pathlib
 from contextlib import closing
 import sqlite3
@@ -121,6 +122,23 @@ class BridgeTests(unittest.TestCase):
         result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient",
                               "claude", "--id", "ignored", "--body", "hello", ok=False)
         self.assertIn("retired", json.loads(result.stderr)["error"])
+
+    def test_non_ascii_output_survives_a_non_utf8_stdout(self):
+        body = "नमस्ते review 🙂"
+        for encoding, ident in (("cp1252", "escaped"), ("utf-8", "readable")):
+            for args in (("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                          "--id", ident, "--body", body),
+                         ("inbox", "--project", "demo", "--agent", "claude")):
+                with self.subTest(encoding=encoding, command=args[0]):
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--root", str(self.root), *args],
+                        capture_output=True, timeout=10, env={**os.environ, "PYTHONIOENCODING": encoding},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    output = result.stdout.decode(encoding)
+                    self.assertEqual(output.isascii(), encoding == "cp1252")
+                    rows = json.loads(output)
+                    self.assertIn(body, [row["body"] for row in (rows if isinstance(rows, list) else [rows])])
 
     def test_watch_reports_message_without_claiming_it(self):
         self.send()

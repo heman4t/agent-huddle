@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import math
 import os
@@ -261,7 +262,13 @@ class Mailbox(ChannelStore):
 
 
 def emit(value) -> None:
-    print(json.dumps(value, ensure_ascii=False), flush=True)
+    # Output follows committed writes, so it must not fail on encoding: readable
+    # UTF-8 only on a UTF-8 stream, lossless JSON escapes everywhere else.
+    try:
+        readable = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name == "utf-8"
+    except LookupError:
+        readable = False
+    print(json.dumps(value, ensure_ascii=not readable), flush=True)
 
 
 def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
