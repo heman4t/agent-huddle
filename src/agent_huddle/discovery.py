@@ -13,7 +13,7 @@ from .cli import load_configuration, unique_object
 from .diagnostics import doctor
 
 
-_TEAM = Path(".agent-bridge", "team.json")
+_TEAM = Path(".agent-huddle", "team.json")
 _KEYS = {"version", "root", "project", "default_channel", "aliases"}
 _MAX_DESCRIPTOR = 64 * 1024
 _MAX_ANCESTORS = 64

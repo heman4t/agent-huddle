@@ -9,13 +9,13 @@ def main():
     # Isolated Python (-I) omits the script's directory. Load only this package
     # from the checkout, preserving the caller's workspace and module search path.
     source = Path(__file__).resolve().parent / "src"
-    spec = PathFinder.find_spec("agent_bridge", [str(source)])
+    spec = PathFinder.find_spec("agent_huddle", [str(source)])
     if spec is None or spec.loader is None:
-        raise SystemExit(f"Agent Bridge source package missing from {source}")
+        raise SystemExit(f"Agent Huddle source package missing from {source}")
     package = module_from_spec(spec)
     sys.modules[spec.name] = package
     spec.loader.exec_module(package)
-    from agent_bridge.cli import entrypoint
+    from agent_huddle.cli import entrypoint
     return entrypoint()
 
 

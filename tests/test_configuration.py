@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bridge.py"
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "huddle.py"
 
 class ConfigurationTests(unittest.TestCase):
     def setUp(self):

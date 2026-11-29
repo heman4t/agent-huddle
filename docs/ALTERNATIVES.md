@@ -1,5 +1,7 @@
 # Alternatives considered (November 2026)
 
+agent-huddle was named agent-bridge when this study was written; agent-bridge below means this project unless a link points to another repository.
+
 Before investing further in agent-bridge we searched for an existing tool that does the same job better. Four researchers searched separate angles (agent mailbox MCP servers, cross-vendor CLI bridges, multi-agent orchestrators, protocols plus community recommendations) and found 78 distinct candidates. The four closest were read in depth (README, docs, source tree, licence, issues) and graded against the contract below. Findings about other tools come from reading their source and docs on 2026-11-29; none were run.
 
 **Decision: keep agent-bridge and borrow specific ideas.** None of the evaluated tools meets the core contract (exclusive session-owned seats, an explicit received/running/completed/failed acknowledgement machine, bodies never executed, no global settings edits, no third-party runtime dependencies) as well as agent-bridge does. Their real advantages are push delivery, file reservations and maturity.

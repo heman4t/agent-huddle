@@ -1,10 +1,10 @@
-# Agent Bridge handoff
+# Agent Huddle handoff
 
-When asked to install this ZIP, inspect bootstrap.py, then perform setup and verify it. Follow user and host rules. When asked only to inspect it, leave the environment unchanged. The portable skill is in `.agents/skills/agent-bridge/SKILL.md`; if the host does not discover it, read it directly.
+When asked to install this ZIP, inspect bootstrap.py, then perform setup and verify it. Follow user and host rules. When asked only to inspect it, leave the environment unchanged. The portable skill is in `.agents/skills/agent-huddle/SKILL.md`; if the host does not discover it, read it directly.
 
 ## When the user says “join the team”
 
-If the host already exposes bridge MCP tools scoped to this chat, call `bridge_info` to check the project and `bridge_join` to claim the seat when asked. See PROVIDERS.md for host setup. Otherwise, use the current trusted project. Look for its installed `.agent-bridge/join.py` or run `agent-bridge team-info` in the workspace using the trusted installation. Follow the project-local agent-bridge skill. Do not rebootstrap a bound workspace or ask for an already registered root, project or roster. Use your actual provider/role and stable conversation/session ID. If the host cannot provide an ID, request a new session with `--new-session` only on the first join and retain the returned label in this conversation. Do not use a machine-wide session label. With multiple waiting channels and no assignment, ask the user to choose from the reported names. A missing binding calls for one team setup, not a machine-wide mailbox search.
+If the host already exposes huddle MCP tools scoped to this chat, call `huddle_info` to check the project and `huddle_join` to claim the seat when asked. See PROVIDERS.md for host setup. Otherwise, use the current trusted project. Look for its installed `.agent-huddle/join.py` or run `agent-huddle team-info` in the workspace using the trusted installation. Follow the project-local agent-huddle skill. Do not rebootstrap a bound workspace or ask for an already registered root, project or roster. Use your actual provider/role and stable conversation/session ID. If the host cannot provide an ID, request a new session with `--new-session` only on the first join and retain the returned label in this conversation. Do not use a machine-wide session label. With multiple waiting channels and no assignment, ask the user to choose from the reported names. A missing binding calls for one team setup, not a machine-wide mailbox search.
 
 ## Setup
 
@@ -28,4 +28,4 @@ Use the commands supplied in your context. Run inbox, inspect your own message, 
 
 Use foreground inbox checks when background commands are unavailable. If you have native notification support, use a bounded watch and test whether it actually wakes the session. Do not install a daemon, edit global settings or register an MCP server as a setup side effect. To verify an actual peer, request a nonce reply only when coordination with that peer is authorized; do not simulate a peer or count an enqueue as delivery.
 
-Report the actual install location, root, project, identity, channel, local verification result, seat status and whether a real peer replied. If the user wants changes to the bridge, use the editable source and tests described in DEVELOPING.md. Keep the live mailbox out of development and tests.
+Report the actual install location, root, project, identity, channel, local verification result, seat status and whether a real peer replied. If the user wants changes to the huddle, use the editable source and tests described in DEVELOPING.md. Keep the live mailbox out of development and tests.

@@ -23,11 +23,11 @@ class DoctorTests(unittest.TestCase):
         self.database = self.root / "mailbox.sqlite3"
 
     def inspect(self):
-        from agent_bridge.diagnostics import doctor
+        from agent_huddle.diagnostics import doctor
         return doctor(self.root)
 
     def cli(self, command):
-        return subprocess.run([sys.executable, "-B", str(SOURCE_ROOT / "bridge.py"),
+        return subprocess.run([sys.executable, "-B", str(SOURCE_ROOT / "huddle.py"),
                                "--root", str(self.root), command],
                               capture_output=True, text=True, timeout=10)
 
@@ -73,7 +73,7 @@ class DoctorTests(unittest.TestCase):
             self.inspect()
         self.assertEqual(self.database.read_bytes(), b"this is not a SQLite database")
 
-    def test_healthy_non_bridge_sqlite_rejected(self):
+    def test_healthy_non_huddle_sqlite_rejected(self):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("CREATE TABLE unrelated (n INTEGER)")
         db.close()

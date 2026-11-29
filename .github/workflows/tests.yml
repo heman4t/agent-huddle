@@ -39,4 +39,4 @@ jobs:
           PYTHONPATH: src
       - name: Check the release bundle matches the reviewed source
         if: matrix.bundle
-        run: python bundle.py --output "$RUNNER_TEMP/agent-bridge-release.zip"
+        run: python bundle.py --output "$RUNNER_TEMP/agent-huddle-release.zip"

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 class DiscoveryTests(unittest.TestCase):
     def setUp(self):
-        from agent_bridge.cli import Mailbox
+        from agent_huddle.cli import Mailbox
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name).resolve()
@@ -24,18 +24,18 @@ class DiscoveryTests(unittest.TestCase):
         self.write_config(['planner', 'reviewer'])
         transport = Mailbox(self.mail, {'demo': frozenset(['planner', 'reviewer'])})
         transport.close()
-        self.marker = self.project / '.agent-bridge' / 'team.json'
+        self.marker = self.project / '.agent-huddle' / 'team.json'
 
     def write_config(self, roles):
         (self.mail / 'config.json').write_text(json.dumps({'version': 1, 'projects': {'demo': roles}}))
 
     def bind(self, **changes):
-        from agent_bridge.discovery import bind
+        from agent_huddle.discovery import bind
         kwargs = dict(workspace=self.sub, root=self.mail, project='demo', aliases={'codex':'planner'}, default_channel='build')
         return bind(**{**kwargs, **changes})
 
     def discover(self, start=None):
-        from agent_bridge.discovery import discover
+        from agent_huddle.discovery import discover
         return discover(start or self.sub)
 
     def foreign_group(self, path):
@@ -74,7 +74,7 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'bind'):
             self.discover()
         nested.unlink()
-        near = self.sub / '.agent-bridge'
+        near = self.sub / '.agent-huddle'
         near.mkdir()
         (near/'team.json').write_text('{broken')
         with self.assertRaises(ValueError):
@@ -99,7 +99,7 @@ class DiscoveryTests(unittest.TestCase):
         self.bind()
         original = self.marker.read_bytes()
         descriptor = json.loads(original)
-        for badroot in ('../elsewhere','./.mail/../.mail','//host/share/bridge',r'\\host\share\bridge'):
+        for badroot in ('../elsewhere','./.mail/../.mail','//host/share/huddle',r'\\host\share\huddle'):
             descriptor['root'] = badroot
             self.marker.write_text(json.dumps(descriptor))
             with self.assertRaises(ValueError):
@@ -134,8 +134,8 @@ class DiscoveryTests(unittest.TestCase):
         # Another account plants a binding in a sticky world-writable directory such as /tmp.
         shared = self.base / 'shared'
         shared.mkdir()
-        (shared / '.agent-bridge').mkdir()
-        (shared / '.agent-bridge' / 'team.json').write_text(json.dumps(
+        (shared / '.agent-huddle').mkdir()
+        (shared / '.agent-huddle' / 'team.json').write_text(json.dumps(
             {'version': 1, 'root': str(self.mail), 'project': 'demo', 'default_channel': None, 'aliases': {}}))
         shared.chmod(0o1777)
         victim = shared / 'unversioned' / 'sub'
@@ -168,7 +168,7 @@ class DiscoveryTests(unittest.TestCase):
         # Linux user-private groups (umask 002) leave every directory writable by a group holding only the caller.
         result = self.bind()
         self.group_writable_tree()
-        with patch('agent_bridge.discovery._private_group', return_value=os.getgid()):
+        with patch('agent_huddle.discovery._private_group', return_value=os.getgid()):
             self.assertEqual(self.discover(), result)
             self.assertEqual(self.bind(), result)
 
@@ -177,14 +177,14 @@ class DiscoveryTests(unittest.TestCase):
         # macOS puts every local account in the primary group "staff": its write bit lets other accounts plant entries.
         self.bind()
         self.group_writable_tree()
-        with patch('agent_bridge.discovery._private_group', return_value=None):
+        with patch('agent_huddle.discovery._private_group', return_value=None):
             with self.assertRaises(ValueError):
                 self.discover()
 
     @unittest.skipIf(os.name == 'nt', 'POSIX users and groups')
     def test_only_a_group_named_for_the_caller_with_no_other_members_is_private(self):
         from types import SimpleNamespace
-        from agent_bridge.discovery import _private_group
+        from agent_huddle.discovery import _private_group
         gid = os.getgid()
         user = SimpleNamespace(pw_name='alice')
         for name, members, expected in (('alice', [], gid), ('alice', ['alice'], gid),

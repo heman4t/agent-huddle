@@ -360,7 +360,7 @@ def create_configuration(root: Path, project: str, agents: list[str]) -> None:
 
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--root", type=Path, default=None, help="mailbox directory (default: ~/.agent-bridge)")
+    cli.add_argument("--root", type=Path, default=None, help="mailbox directory (default: ~/.agent-huddle)")
     commands = cli.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init")
     init.add_argument("--project", help="project for a new configuration")
@@ -403,10 +403,10 @@ def parser() -> argparse.ArgumentParser:
             team.add_argument("--default-channel")
             team.add_argument("--alias", action="append", default=[], metavar="PROVIDER=ROLE")
         elif name == "team-join":
-            team.add_argument("--agent", help="your base agent or registered provider alias (or BRIDGE_AGENT)")
+            team.add_argument("--agent", help="your base agent or registered provider alias (or HUDDLE_AGENT)")
             team.add_argument("--channel", help="choose a specific assigned channel")
             group = team.add_mutually_exclusive_group()
-            group.add_argument("--session", help="stable chat ID (or BRIDGE_SESSION)")
+            group.add_argument("--session", help="stable chat ID (or HUDDLE_SESSION)")
             group.add_argument("--new-session", action="store_true", help="first join for a chat without a stable host ID; keep returned ID")
     commands.add_parser("doctor", help="inspect the existing store without modifying it")
     commands.add_parser("backup", help="snapshot and validate the existing store").add_argument("--out", required=True, type=Path)
@@ -426,18 +426,18 @@ def main() -> int:
             return 0
         from .team import team_join
         host_thread = os.environ.get("CODEX_THREAD_ID")
-        agent = args.agent or os.environ.get("BRIDGE_AGENT") or ("codex" if host_thread else None)
+        agent = args.agent or os.environ.get("HUDDLE_AGENT") or ("codex" if host_thread else None)
         if not agent:
-            raise ProtocolError("pass your provider name with --agent, or set BRIDGE_AGENT in your host")
-        session = (str(uuid.uuid4()) if args.new_session else args.session or os.environ.get("BRIDGE_SESSION")
+            raise ProtocolError("pass your provider name with --agent, or set HUDDLE_AGENT in your host")
+        session = (str(uuid.uuid4()) if args.new_session else args.session or os.environ.get("HUDDLE_SESSION")
                    or (host_thread if agent == "codex" else None))
         if not session:
             raise ProtocolError("pass a stable chat ID with --session, or use --new-session on this chat's first join")
         result = team_join(args.workspace, agent, session, args.channel)
         # Provide usable argv even for the installation-free source launcher.
         launcher = Path(sys.argv[0]).resolve()
-        prefix = ([sys.executable, "-I", str(launcher)] if launcher.name == "bridge.py" else
-                  [sys.executable, "-I", "-m", "agent_bridge"]) + ["--root", result["root"]]
+        prefix = ([sys.executable, "-I", str(launcher)] if launcher.name == "huddle.py" else
+                  [sys.executable, "-I", "-m", "agent_huddle"]) + ["--root", result["root"]]
         result["session"] = session
         result["command_prefix"] = prefix
         result["inbox_command"] = prefix + ["inbox", "--project", result["project"], "--agent", result["identity"]]
@@ -455,13 +455,13 @@ def main() -> int:
             aliases[key] = value
         emit(bind(args.workspace, args.root, args.project, args.default_channel, aliases))
         return 0
-    args.root = (args.root if args.root is not None else Path.home() / ".agent-bridge").expanduser().resolve()
+    args.root = (args.root if args.root is not None else Path.home() / ".agent-huddle").expanduser().resolve()
     if args.command == "capabilities":
         from . import __version__
         emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,
               "channel_session_required_for": ["send", "ack"], "transport": "local-sqlite",
               "network_service": False,
-              "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-bridge-mcp",
+              "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
                                               "transports": ["stdio", "streamable-http-loopback"]}}, "executes_messages": False, "background_wake_verified": False})
         return 0
     if args.command == "doctor":

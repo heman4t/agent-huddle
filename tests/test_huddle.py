@@ -12,10 +12,10 @@ import tempfile
 import time
 import unittest
 
-SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bridge.py"
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "huddle.py"
 
 
-class BridgeTests(unittest.TestCase):
+class HuddleTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -286,7 +286,7 @@ class BridgeTests(unittest.TestCase):
             self.send(ident, body="temporary private message")
             self.finish(ident, state)
             self.age(ident, 86401)
-        self.run_cli("init")  # Routine bridge use must perform retention.
+        self.run_cli("init")  # Routine huddle use must perform retention.
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
             self.assertEqual(db.execute("SELECT body FROM messages").fetchall(),
                              [("",), ("",)])

@@ -24,7 +24,7 @@ class ChannelTests(unittest.TestCase):
 
     def cli(self, *args, code=0):
         # --root must precede subcommands; use the source tree, independent of installed versions.
-        run = subprocess.run([sys.executable, "-B", "-c", "from agent_bridge.cli import entrypoint; raise SystemExit(entrypoint())",
+        run = subprocess.run([sys.executable, "-B", "-c", "from agent_huddle.cli import entrypoint; raise SystemExit(entrypoint())",
                               "--root", str(self.root), *args], env={**os.environ, "PYTHONPATH": str(SRC)}, cwd=self.scratch.name,
                              capture_output=True, text=True, timeout=10)
         self.assertEqual(run.returncode, code, run.stderr)
@@ -86,7 +86,7 @@ class ChannelTests(unittest.TestCase):
         self.send("w1", "builder-design", "reviewer-design", "--session", "s1")
         self.config("builder", "reviewer", "artist", "reviewer-design")  # new base named like a held seat
         self.assertEqual(self.cli("channels", "--project", "demo", "--agent", "builder"), [])
-        run = subprocess.run([sys.executable, "-B", "-m", "agent_bridge", "--root", str(self.root), "channels",
+        run = subprocess.run([sys.executable, "-B", "-m", "agent_huddle", "--root", str(self.root), "channels",
                               "--project", "demo"], env={**os.environ, "PYTHONPATH": str(SRC)},
                              cwd=self.scratch.name, capture_output=True, text=True, timeout=10)
         self.assertEqual((run.returncode, json.loads(run.stdout)), (0, []), run.stderr)
@@ -114,7 +114,7 @@ class ChannelTests(unittest.TestCase):
         self.assertIn(str(self.root), result["prompt"])
         self.assertIn("session", result["prompt"])
         join = result["commands"]["reviewer"]["join"]
-        self.assertEqual(join, [sys.executable, "-I", "-m", "agent_bridge", "--root", str(self.root.resolve()),
+        self.assertEqual(join, [sys.executable, "-I", "-m", "agent_huddle", "--root", str(self.root.resolve()),
                                 "join", "--project", "demo", "--agent", "reviewer", "--channel", "relay",
                                 "--session", "YOUR_REAL_SESSION_ID"])
         self.assertEqual(json.loads(result["prompt"].split("\n", 1)[1]), result["commands"])

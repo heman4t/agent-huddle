@@ -16,12 +16,12 @@ from unittest.mock import patch
 import venv
 
 SOURCE = Path(__file__).resolve().parents[1]
-WHEEL = "agent_bridge-0.2.0-py3-none-any.whl"
+WHEEL = "agent_huddle-0.2.0-py3-none-any.whl"
 
 
 class BootstrapTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="agent bridge install ")
+        self.temp = tempfile.TemporaryDirectory(prefix="agent huddle install ")
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
         self.bundle = self.work / "bundle"
@@ -101,14 +101,14 @@ class BootstrapTests(unittest.TestCase):
 
     def test_previous_environment_survives_and_modified_new_install_is_refused(self):
         self.target.mkdir()
-        (self.target / ".bootstrap-owner.json").write_text('{"package":"agent-bridge","schema":1}')
+        (self.target / ".bootstrap-owner.json").write_text('{"package":"agent-huddle","schema":1}')
         old = self.target / "venv" / "keep"
         old.parent.mkdir()
         old.write_text("legacy installation")
         ctx = self.call()
         self.assertEqual(old.read_text(), "legacy installation")
         self.assertFalse(Path(ctx["python"]).is_relative_to(old.parent))
-        cli_file = next((self.target / "envs").rglob("agent_bridge/cli.py"))
+        cli_file = next((self.target / "envs").rglob("agent_huddle/cli.py"))
         cli_file.write_text("# package was edited\n", encoding="utf-8")
         self.assertIn("installed", self.call(ok=False)["error"])
         self.assertEqual(old.read_text(), "legacy installation")
@@ -134,8 +134,8 @@ class BootstrapTests(unittest.TestCase):
                 "--add-agent-guidance")
         ctx = self.call(*args)
         binding = ctx["workspace_binding"]
-        launch = repo / ".agent-bridge" / "join.py"
-        skill = repo / ".agents" / "skills" / "agent-bridge" / "SKILL.md"
+        launch = repo / ".agent-huddle" / "join.py"
+        skill = repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md"
         self.assertEqual(Path(binding["launcher"]), launch.resolve())
         self.assertTrue(skill.is_file())
         self.assertIn("join.py", skill.read_text())
@@ -212,7 +212,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse(ctx["environment_reused"])
         self.assertEqual([p.name for p in (self.target / "envs").iterdir()], [Path(ctx["python"]).parents[1].name])
         # The environment was built under another name; its console script must still start.
-        script = Path(ctx["python"]).with_name("agent-bridge.exe" if os.name == "nt" else "agent-bridge")
+        script = Path(ctx["python"]).with_name("agent-huddle.exe" if os.name == "nt" else "agent-huddle")
         self.assertEqual(json.loads(subprocess.run([str(script), "capabilities"], check=True, capture_output=True,
                                                    text=True, timeout=30).stdout)["package_version"], "0.2.0")
         self.assertTrue(self.call()["environment_reused"])
@@ -220,7 +220,7 @@ class BootstrapTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "a recorded holder is always treated as running on Windows")
     def test_lock_of_a_dead_bootstrap_is_stale_but_a_live_one_is_refused(self):
         self.target.mkdir()
-        (self.target / ".bootstrap-owner.json").write_text('{"package":"agent-bridge","schema":1}')
+        (self.target / ".bootstrap-owner.json").write_text('{"package":"agent-huddle","schema":1}')
         lock = self.target / ".bootstrap.lock"
         lock.write_text(str(os.getpid()))
         self.assertIn("setup lock exists", self.call(ok=False)["error"])
@@ -250,7 +250,7 @@ class BootstrapTests(unittest.TestCase):
 
     def test_workspace_setup_refuses_existing_foreign_launcher_before_binding(self):
         repo = self.work / "foreign"
-        folder = repo / ".agent-bridge"
+        folder = repo / ".agent-huddle"
         folder.mkdir(parents=True)
         launch = folder / "join.py"
         launch.write_text("# user-owned launcher")

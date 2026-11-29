@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_bridge import snapshot
-from agent_bridge.cli import Mailbox, load_configuration
+from agent_huddle import snapshot
+from agent_huddle.cli import Mailbox, load_configuration
 
 
 class BackupTests(unittest.TestCase):
