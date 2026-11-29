@@ -17,7 +17,7 @@ from typing import Literal
 from . import __version__
 from .channels import ProtocolError, SESSION, channel_seats, roster
 from .cli import Mailbox, RETENTION_SECONDS, load_configuration, validate_id
-from .diagnostics import doctor
+from .diagnostics import _schema, doctor
 from .discovery import discover
 from .team import team_join_registration
 
@@ -116,7 +116,8 @@ def _mail(bound, *, read_only, leaving=False):
         if read_only:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            # Same read snapshot for checking current holder and retrieving its messages.
+            # Same read snapshot for checking layout, current holder and retrieving its messages.
+            _schema(db)
             box.require_session(bound.project, bound.identity, bound.session)
             yield box
         else:
@@ -127,6 +128,7 @@ def _mail(bound, *, read_only, leaving=False):
             # protocol operation, which checks the current holder inside this write transaction.
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                _schema(db)  # as the CLI: an incompatible layout is refused before any write
                 box.retire_finished()
                 yield box
 

@@ -170,6 +170,21 @@ class TransportTests(unittest.TestCase):
         with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM seats").fetchone(), (0,))
 
+    def test_incompatible_store_layout_is_refused_by_read_and_write_tools(self):
+        from agent_bridge.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        server = build(self.settings)
+        self.call(server, "bridge_join")
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+            db.execute("ALTER TABLE messages ADD COLUMN priority INTEGER DEFAULT 0")
+        for name, args in (("bridge_inbox", {}), ("bridge_ack", {"message_id": "own", "state": "received"})):
+            with self.assertRaisesRegex(ToolError, f"{name}: incompatible mailbox schema"):
+                self.call(server, name, args)
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT state FROM messages").fetchall(), [("queued",)])
+
     def test_inbox_skips_a_retired_unclaimed_tombstone_but_lists_fresh_mail(self):
         from agent_bridge.mcp_server import build
         server = build(self.settings)
