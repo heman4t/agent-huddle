@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
-from .channels import CHANNEL, ChannelStore, ProtocolError, channel_seats, parse_seat, prompt, roster
+from .channels import ChannelStore, ProtocolError, channel_seats, parse_seat, prompt, roster
 from .diagnostics import _schema
 
 TRANSITIONS = {
@@ -139,25 +139,28 @@ class Mailbox(ChannelStore):
             self.db.rollback()
             raise
 
-    def retire_finished(self) -> RetentionResult:
+    def retire_finished(self, *, project: str | None = None) -> RetentionResult:
         """Drop content after 24h terminal age; retain routing/ID tombstones.
 
         Empty body is reserved for retirement: send never accepts an empty
         message. Keeping the row preserves foreign keys and prevents replay.
         A never-claimed queued message is retired 24h after it expired (it can
         no longer be claimed); received/running work is never retired.
+        A project limits the pass to that project; None covers the whole store.
         """
+        # Unary + keeps the store-wide plans (bridge_retire's updated_at range), not a project scan.
+        scope, scoped = ("AND +project = ?", (project,)) if project is not None else ("", ())
         with self.transaction():
             cutoff = time.time() - RETENTION_SECONDS
             targets = self.db.execute(
-                """SELECT project, message_id FROM messages
+                f"""SELECT project, message_id FROM messages
                    WHERE state IN ('completed', 'failed') AND body != ''
-                   AND updated_at <= ?""",
-                (cutoff,),
+                   AND updated_at <= ? {scope}""",
+                (cutoff, *scoped),
             ).fetchall() + self.db.execute(
-                """SELECT project, message_id FROM messages
-                   WHERE state = 'queued' AND body != '' AND expires_at <= ?""",
-                (cutoff,),
+                f"""SELECT project, message_id FROM messages
+                   WHERE state = 'queued' AND body != '' AND expires_at <= ? {scope}""",
+                (cutoff, *scoped),
             ).fetchall()
             removed = 0
             for project, message_id in targets:
@@ -222,9 +225,10 @@ class Mailbox(ChannelStore):
 
     def inbox(self, project: str, agent: str) -> list[Message]:
         validate_route(self.routes, project, agent)
+        # An empty body marks a retired tombstone, which is no longer actionable work.
         return [Message(*row) for row in self.db.execute(
             f"""SELECT {MESSAGE_COLUMNS} FROM messages WHERE project = ? AND recipient = ?
-               AND state NOT IN ('completed', 'failed') ORDER BY created_at, message_id""",
+               AND state NOT IN ('completed', 'failed') AND body != '' ORDER BY created_at, message_id""",
             (project, agent),
         )]
 
@@ -253,13 +257,6 @@ class Mailbox(ChannelStore):
             message = self.get(project, message_id)
             if message.recipient != agent:
                 raise ProtocolError("only recipient may acknowledge")
-            agents = self.routes[project]
-            if (parse_seat(agents, agent)[1] is None and message.sender not in agents and any(
-                    message.sender.startswith(a + "-") and CHANNEL.fullmatch(message.sender[len(a) + 1:])
-                    for a in agents)):
-                # Base-to-base mail never has a seat sender: a roster edit renamed this
-                # seat into a base, which must not act on the seat's mail without a session.
-                raise ProtocolError("message was addressed to a channel seat; a base agent cannot acknowledge it")
             if state == message.state:  # Repeating a state stays harmless, even once retired.
                 return message
             if not message.body:

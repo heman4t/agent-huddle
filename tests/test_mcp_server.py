@@ -160,6 +160,64 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM acknowledgments WHERE message_id='m1'").fetchone(), (0,))
         self.assertNotIn(b"retire-me", database.read_bytes())
 
+    def test_mcp_retention_stays_in_the_bound_project_while_the_cli_retires_all(self):
+        from agent_bridge.mcp_server import build
+        (self.root / "config.json").write_text(json.dumps(
+            {"version": 1, "projects": {"proj": ["author", "reviewer"], "other": ["x", "y"]}}))
+        server = build(self.settings)
+        self.call(server, "bridge_join")
+        database = self.root/"mailbox.sqlite3"
+        with sqlite3.connect(database) as db:  # both finished more than 24 hours ago
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", [
+                ("proj", "a-old", "author-work", "reviewer-work", None, "a body", 0, 1, "completed", 0),
+                ("other", "b-old", "x", "y", None, "b body", 0, 1, "completed", 0),
+                ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0)])
+        self.call(server, "bridge_ack", {"message_id": "own", "state": "received"})
+        bodies = "SELECT message_id, body FROM messages WHERE message_id LIKE '%-old' ORDER BY message_id"
+        with sqlite3.connect(database) as db:
+            self.assertEqual(db.execute(bodies).fetchall(), [("a-old", ""), ("b-old", "b body")])
+        run = subprocess.run([sys.executable, "-B", "-m", "agent_bridge", "--root", str(self.root), "init"],
+                             env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        with sqlite3.connect(database) as db:
+            self.assertEqual(db.execute(bodies).fetchall(), [("a-old", ""), ("b-old", "")])
+
+    def test_leave_survives_a_roster_edit_colliding_with_the_held_seat(self):
+        from agent_bridge.mcp_server import build
+        server = build(self.settings)
+        self.call(server, "bridge_join")
+        (self.root / "config.json").write_text(json.dumps(  # a new base named like the held seat
+            {"version": 1, "projects": {"proj": ["author", "reviewer", "reviewer-work"]}}))
+        self.assertEqual(self.call(server, "bridge_leave"), {"identity": "reviewer-work", "left": True})
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM seats").fetchone(), (0,))
+
+    def test_incompatible_store_layout_is_refused_by_read_and_write_tools(self):
+        from agent_bridge.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        server = build(self.settings)
+        self.call(server, "bridge_join")
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+            db.execute("ALTER TABLE messages ADD COLUMN priority INTEGER DEFAULT 0")
+        for name, args in (("bridge_inbox", {}), ("bridge_ack", {"message_id": "own", "state": "received"})):
+            with self.assertRaisesRegex(ToolError, f"{name}: incompatible mailbox schema"):
+                self.call(server, name, args)
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT state FROM messages").fetchall(), [("queued",)])
+
+    def test_inbox_skips_a_retired_unclaimed_tombstone_but_lists_fresh_mail(self):
+        from agent_bridge.mcp_server import build
+        server = build(self.settings)
+        self.call(server, "bridge_join")
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:  # retention leaves an empty body behind
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", [
+                ("proj", "stale", "author-work", "reviewer-work", None, "", 0, 1, "queued", 0),
+                ("proj", "fresh", "author-work", "reviewer-work", None, "new body", 1, 9999999999, "queued", 1)])
+        inbox = self.call(server, "bridge_inbox")
+        self.assertEqual(([m["message_id"] for m in inbox["messages"]], inbox["has_more"]), (["fresh"], False))
+
     def test_errors_do_not_reveal_message_ids_of_other_seats(self):
         import argparse
         from agent_bridge.cli import Mailbox, load_configuration

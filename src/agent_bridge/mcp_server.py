@@ -17,7 +17,7 @@ from typing import Literal
 from . import __version__
 from .channels import ProtocolError, SESSION, channel_seats, roster
 from .cli import Mailbox, RETENTION_SECONDS, load_configuration, validate_id
-from .diagnostics import doctor
+from .diagnostics import _schema, doctor
 from .discovery import discover
 from .team import team_join_registration
 
@@ -102,12 +102,13 @@ class _ExistingMailbox(Mailbox):
 
 
 @contextmanager
-def _mail(bound, *, read_only):
+def _mail(bound, *, read_only, leaving=False):
     if bound.identity is None:
         raise ProtocolError("this server has not joined its assigned seat; call bridge_join")
     routes = load_configuration(bound.root)
     agents = roster(routes, bound.project)
-    if channel_seats(agents, bound.channel).get(bound.role) != bound.identity:
+    # Leave deletes only the exact held row (as the CLI leave), so a roster edit cannot trap it.
+    if not leaving and channel_seats(agents, bound.channel).get(bound.role) != bound.identity:
         raise ProtocolError("the bound seat is no longer in the configured roster")
     uri = (bound.root / "mailbox.sqlite3").as_uri() + ("?mode=ro" if read_only else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
@@ -115,18 +116,20 @@ def _mail(bound, *, read_only):
         if read_only:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            # Same read snapshot for checking current holder and retrieving its messages.
+            # Same read snapshot for checking layout, current holder and retrieving its messages.
+            _schema(db)
             box.require_session(bound.project, bound.identity, bound.session)
             yield box
         else:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA secure_delete=ON")  # as the CLI: retired bodies must not linger in free pages
-            # The CLI's 24-hour retention pass (store-wide: it has no project filter), then the
-            # protocol operation, which checks the current holder inside this write transaction.
+            # The CLI's 24-hour retention pass, limited to the bound project, then the protocol
+            # operation, which checks the current holder inside this write transaction.
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                box.retire_finished()
+                _schema(db)  # as the CLI: an incompatible layout is refused before any write
+                box.retire_finished(project=bound.project)
                 yield box
 
 
@@ -186,7 +189,7 @@ def build(env):
     @tool(ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
     def bridge_leave() -> dict:
         """Release only the seat currently held by this chat. Unfinished work stays in the mailbox."""
-        with _mail(bound, read_only=False) as box:
+        with _mail(bound, read_only=False, leaving=True) as box:
             result = box.membership(bound.project, bound.role, bound.channel, bound.session, leave=True)
         bound.identity = None
         bound.channel = bound.channel_pin
@@ -199,7 +202,7 @@ def build(env):
             raise ProtocolError("limit must be 1–50 and offset 0–1000000")
         with _mail(bound, read_only=True) as box:
             rows = box.db.execute("""SELECT message_id,sender,state,created_at,expires_at FROM messages
-                WHERE project=? AND recipient=? AND state NOT IN ('completed','failed')
+                WHERE project=? AND recipient=? AND state NOT IN ('completed','failed') AND body!=''
                 ORDER BY created_at,message_id LIMIT ? OFFSET ?""",
                 (bound.project, bound.identity, limit + 1, offset)).fetchall()
         return {"messages": [dict(zip(("message_id","sender","state","created_at","expires_at"), r))
