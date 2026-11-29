@@ -139,25 +139,28 @@ class Mailbox(ChannelStore):
             self.db.rollback()
             raise
 
-    def retire_finished(self) -> RetentionResult:
+    def retire_finished(self, *, project: str | None = None) -> RetentionResult:
         """Drop content after 24h terminal age; retain routing/ID tombstones.
 
         Empty body is reserved for retirement: send never accepts an empty
         message. Keeping the row preserves foreign keys and prevents replay.
         A never-claimed queued message is retired 24h after it expired (it can
         no longer be claimed); received/running work is never retired.
+        A project limits the pass to that project; None covers the whole store.
         """
+        # Unary + keeps the store-wide plans (bridge_retire's updated_at range), not a project scan.
+        scope, scoped = ("AND +project = ?", (project,)) if project is not None else ("", ())
         with self.transaction():
             cutoff = time.time() - RETENTION_SECONDS
             targets = self.db.execute(
-                """SELECT project, message_id FROM messages
+                f"""SELECT project, message_id FROM messages
                    WHERE state IN ('completed', 'failed') AND body != ''
-                   AND updated_at <= ?""",
-                (cutoff,),
+                   AND updated_at <= ? {scope}""",
+                (cutoff, *scoped),
             ).fetchall() + self.db.execute(
-                """SELECT project, message_id FROM messages
-                   WHERE state = 'queued' AND body != '' AND expires_at <= ?""",
-                (cutoff,),
+                f"""SELECT project, message_id FROM messages
+                   WHERE state = 'queued' AND body != '' AND expires_at <= ? {scope}""",
+                (cutoff, *scoped),
             ).fetchall()
             removed = 0
             for project, message_id in targets:

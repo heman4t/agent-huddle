@@ -124,12 +124,12 @@ def _mail(bound, *, read_only, leaving=False):
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA secure_delete=ON")  # as the CLI: retired bodies must not linger in free pages
-            # The CLI's 24-hour retention pass (store-wide: it has no project filter), then the
-            # protocol operation, which checks the current holder inside this write transaction.
+            # The CLI's 24-hour retention pass, limited to the bound project, then the protocol
+            # operation, which checks the current holder inside this write transaction.
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 _schema(db)  # as the CLI: an incompatible layout is refused before any write
-                box.retire_finished()
+                box.retire_finished(project=bound.project)
                 yield box
 
 
