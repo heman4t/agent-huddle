@@ -161,7 +161,8 @@ def build(env):
         if channel is not None and channel not in bound.named_channels:
             raise ProtocolError("channel not approved: use discovery or a permitted_channel_names entry from bridge_info")
         target = bound.channel if channel is None else channel
-        result = team_join_registration(bound.registration, bound.role, bound.session, target)
+        result = team_join_registration(bound.registration, bound.role, bound.session, target,
+                                        allowed_channels=bound.named_channels)
         bound.channel, bound.identity = result["channel"], result["identity"]
         return {k: result[k] for k in ("status", "selection", "identity", "channel", "project", "identity_claimed")}
 

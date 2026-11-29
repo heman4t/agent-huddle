@@ -107,3 +107,35 @@ class TransportTests(unittest.TestCase):
                         with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
                             self.assertEqual(db.execute("SELECT recipient,COUNT(*) FROM messages GROUP BY recipient").fetchall(),[("author-work",1)])
         asyncio.run(check())
+
+    @staticmethod
+    def call(server, name, args=None):
+        return json.loads(asyncio.run(server.call_tool(name, args or {})).content[0].text)
+
+    def test_join_without_channel_stays_inside_the_allowlist(self):
+        from agent_bridge.cli import Mailbox, load_configuration
+        from agent_bridge.discovery import bind
+        from agent_bridge.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        ws = Path(self.temp.name).resolve() / "solo"
+        (ws / ".git").mkdir(parents=True)  # its own workspace, with no default channel
+        bind(ws, self.root, "proj", None, {})
+        box = Mailbox(self.root, load_configuration(self.root))
+        for session, name in (("a1", "secret"), ("a2", "issue-9"), ("a3", "issue-10")):
+            box.membership("proj", "author", name, session, leave=False)
+        box.membership("proj", "reviewer", "payroll", "held-chat", leave=False)
+        settings = {"AGENT_BRIDGE_MCP_WORKSPACE": str(ws), "BRIDGE_AGENT": "reviewer",
+                    "AGENT_BRIDGE_MCP_CHANNELS": "issue-9,issue-10"}
+        with self.assertRaisesRegex(ToolError, "already holds"):
+            self.call(build({**settings, "BRIDGE_SESSION": "held-chat"}), "bridge_join")
+        server = build({**settings, "BRIDGE_SESSION": "new-chat"})
+        with self.assertRaisesRegex(ToolError, "issue-10.*issue-9") as failure:
+            self.call(server, "bridge_join")
+        self.assertNotIn("secret", str(failure.exception))
+        box.membership("proj", "author", "issue-10", "a3", leave=True)
+        box.close()
+        joined = self.call(server, "bridge_join")
+        self.assertEqual((joined["identity"], joined["selection"]), ("reviewer-issue-9", "waiting"))
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            self.assertEqual(sorted(db.execute("SELECT identity,session FROM seats WHERE identity LIKE 'reviewer-%'")),
+                             [("reviewer-issue-9", "new-chat"), ("reviewer-payroll", "held-chat")])
