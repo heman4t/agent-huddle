@@ -119,6 +119,33 @@ class DiscoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'bind'):
                 self.discover()
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_walk_stops_below_shared_ancestor_and_foreign_entries_are_refused(self):
+        # Another account plants a binding in a sticky world-writable directory such as /tmp.
+        shared = self.base / 'shared'
+        shared.mkdir()
+        (shared / '.agent-bridge').mkdir()
+        (shared / '.agent-bridge' / 'team.json').write_text(json.dumps(
+            {'version': 1, 'root': str(self.mail), 'project': 'demo', 'default_channel': None, 'aliases': {}}))
+        shared.chmod(0o1777)
+        victim = shared / 'unversioned' / 'sub'
+        victim.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'bind'):
+            self.discover(victim)
+        self.bind()
+        self.project.chmod(0o775)
+        with self.assertRaisesRegex(ValueError, 'bind'):
+            self.discover()
+        self.assertEqual(self.discover(self.project)['project'], 'demo')
+        self.project.chmod(0o755)
+        with patch('os.getuid', return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(ValueError, 'marker directory is not owned'):
+                self.discover(self.project)
+            self.marker.unlink()
+            with self.assertRaisesRegex(ValueError, 'mailbox root is not owned'):
+                self.bind(workspace=self.project)
+        self.assertFalse(self.marker.exists())
+
     def test_inner_store_with_nonportable_name_is_bound_absolute(self):
         names = ['~mail'] + ([] if os.name == 'nt' else ['mail\\box'])
         for name in names:

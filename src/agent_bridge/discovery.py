@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import stat
 import sys
 import tempfile
 
@@ -33,6 +34,21 @@ def _plain(path: Path) -> Path:
     return path.resolve()
 
 
+# Another local account can plant entries in a directory it owns or may write, such as /tmp.
+# POSIX only: Windows keeps its earlier behaviour and skips these ownership and mode checks.
+def _owned(path: Path, name: str) -> Path:
+    if os.name != "nt" and path.stat().st_uid != os.getuid():
+        raise ProtocolError(f"{name} is not owned by the current user: {path}")
+    return path
+
+
+def _private(directory: Path) -> bool:
+    if os.name == "nt":
+        return True
+    status = directory.stat()
+    return status.st_uid == os.getuid() and not status.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+
 def _scope(start: Path):
     here = _plain(start)
     if not here.is_dir():
@@ -40,6 +56,9 @@ def _scope(start: Path):
     home = Path.home().resolve()
     for index, directory in enumerate((here, *here.parents)):
         if directory == home or directory == directory.parent or index == _MAX_ANCESTORS:
+            break
+        # Never climb into a shared ancestor such as /tmp, where anyone may plant a descriptor.
+        if index and not _private(directory):
             break
         # Never descend recursively or inspect Git metadata, including gitdir pointers.
         git = directory / ".git"
@@ -57,7 +76,7 @@ def _file(path: Path, name: str) -> Path:
 
 
 def _read(team_file: Path) -> dict:
-    _file(team_file, "team descriptor")
+    _owned(_file(team_file, "team descriptor"), "team descriptor")
     with team_file.open("rb") as inp:
         data = inp.read(_MAX_DESCRIPTOR + 1)
     if len(data) > _MAX_DESCRIPTOR:
@@ -95,6 +114,7 @@ def _resolve(team_file: Path, obj: dict) -> dict:
         root = _plain(path)
     _file(root / "config.json", "mailbox configuration")
     _file(root / "mailbox.sqlite3", "mailbox database")
+    _owned(root, "mailbox root")
     project = obj["project"]
     if not isinstance(project, str) or not SESSION.fullmatch(project):
         raise ProtocolError("invalid bound project name")
@@ -129,6 +149,8 @@ def discover(workspace: Path) -> dict:
             raise ProtocolError(f"symlink team descriptor: {team_file}")
         if team_file.parent.exists() and not team_file.parent.is_dir():
             raise ProtocolError(f"workspace marker directory is not a directory: {team_file.parent}")
+        if team_file.parent.is_dir():
+            _owned(team_file.parent, "workspace marker directory")
         if team_file.exists():
             return _resolve(team_file, _read(team_file))
     raise ProtocolError("no workspace team binding; ask the owner to run bind with the existing mailbox root and project")
@@ -167,7 +189,7 @@ def bind(workspace: Path, root: Path, project: str, default_channel: str | None,
     if len(payload) > _MAX_DESCRIPTOR:
         raise ProtocolError("workspace descriptor exceeds 64 KiB")
     team_file.parent.mkdir(mode=0o700, exist_ok=True)
-    _plain(team_file.parent)
+    _owned(_plain(team_file.parent), "workspace marker directory")
     def existing():
         if _resolve(team_file, _read(team_file)) != resolved:
             raise ProtocolError("a different team binding already exists here; refusing to overwrite it")
