@@ -140,6 +140,28 @@ class BridgeTests(unittest.TestCase):
                     rows = json.loads(output)
                     self.assertIn(body, [row["body"] for row in (rows if isinstance(rows, list) else [rows])])
 
+    def test_incompatible_existing_layout_is_refused_before_any_write(self):
+        columns = ["project TEXT NOT NULL", "message_id TEXT NOT NULL", "sender TEXT NOT NULL",
+                   "recipient TEXT NOT NULL", "reply_to TEXT", "body TEXT NOT NULL", "created_at REAL NOT NULL",
+                   "expires_at REAL NOT NULL", "state TEXT NOT NULL", "updated_at REAL NOT NULL"]
+        path = self.root / "mailbox.sqlite3"
+        for name, layout in (("reordered", columns[:2] + columns[3:1:-1] + columns[4:]),
+                             ("extra", columns + ["priority INTEGER DEFAULT 0"])):
+            with self.subTest(layout=name):
+                path.unlink(missing_ok=True)
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(f"CREATE TABLE messages ({', '.join(layout)}, PRIMARY KEY (project, message_id),"
+                               " FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id))")
+                for args in (("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                              "--id", "one", "--body", "hello"),
+                             ("inbox", "--project", "demo", "--agent", "codex")):
+                    result = self.run_cli(*args, ok=False)
+                    self.assertIn("incompatible mailbox schema", json.loads(result.stderr)["error"])
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute("SELECT name FROM sqlite_master").fetchall(),
+                                     [("messages",), ("sqlite_autoindex_messages_1",)])
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone(), (0,))
+
     def test_watch_reports_message_without_claiming_it(self):
         self.send()
         notice = self.run_cli("watch", "--project", "demo", "--agent", "claude",
