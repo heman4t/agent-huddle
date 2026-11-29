@@ -82,18 +82,31 @@ class ChannelTests(unittest.TestCase):
 
     def test_roster_edit_colliding_with_a_live_seat_neither_bricks_nor_aliases_it(self):
         self.join("builder", "design", "s1")
+        self.join("reviewer", "design", "s2")
         self.send("w1", "builder-design", "reviewer-design", "--session", "s1")
-        self.config("builder", "reviewer", "artist", "reviewer-design")  # new base named like the seat
+        self.config("builder", "reviewer", "artist", "reviewer-design")  # new base named like a held seat
         self.assertEqual(self.cli("channels", "--project", "demo", "--agent", "builder"), [])
         run = subprocess.run([sys.executable, "-B", "-m", "agent_bridge", "--root", str(self.root), "channels",
                               "--project", "demo"], env={**os.environ, "PYTHONPATH": str(SRC)},
                              cwd=self.scratch.name, capture_output=True, text=True, timeout=10)
         self.assertEqual((run.returncode, json.loads(run.stdout)), (0, []), run.stderr)
         self.assertIn("design", json.loads(run.stderr)["warning"])
-        for state in ("received", "failed"):  # the new base has no session for the seat's mail
+        for state in ("received", "failed"):  # the new base has no session for the held seat's mail
             self.cli("ack", "--project", "demo", "--agent", "reviewer-design", "--id", "w1", "--state", state, code=2)
+        self.send("w2", "reviewer-design", "artist", code=2)  # nor may it send as the held seat
+        self.assertEqual(self.cli("ack", "--project", "demo", "--agent", "reviewer-design", "--session", "s2",
+                                  "--id", "w1", "--state", "received")["state"], "received")  # the holder still may
         self.assertEqual(self.join("builder", "design", "s1", cmd="leave"), {"identity": "builder-design", "left": True})
         self.join("builder", "design", "s1", cmd="leave", code=2)
+
+    def test_base_mail_from_a_role_removed_from_the_roster_can_still_be_acknowledged(self):
+        self.config("codex", "codex-x", "claude")
+        for ident in ("m1", "m2"):
+            self.send(ident, "codex-x", "claude")
+        self.config("codex", "claude")  # codex-x now reads like a seat of codex, but nobody holds it
+        for ident, state in (("m1", "received"), ("m2", "failed")):
+            self.assertEqual(self.cli("ack", "--project", "demo", "--agent", "claude", "--id", ident,
+                                      "--state", state)["state"], state)
 
     def test_offline_prompt_and_capabilities_do_not_open_the_mailbox(self):
         result = self.cli("prompt", "--project", "demo", "--channel", "relay", "--agent", "reviewer")

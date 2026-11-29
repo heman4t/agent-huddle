@@ -54,13 +54,15 @@ class ChannelStore:
     def require_session(self, project, identity, session):
         agents = roster(self.routes, project)
         _, channel = parse_seat(agents, identity)
-        if channel is None:
+        if channel is not None:
+            channel_seats(agents, channel)
+        held = self.db.execute("SELECT session FROM seats WHERE project=? AND identity=?",
+                               (project, identity)).fetchone()
+        if channel is None and held is None:
             if session is not None:
                 raise ProtocolError("base agents have no joined session")
             return
-        channel_seats(agents, channel)
-        held = self.db.execute("SELECT session FROM seats WHERE project=? AND identity=?",
-                               (project, identity)).fetchone()
+        # A base that a roster edit named like a held seat acts only with that seat's session.
         if held is None or held[0] != session:
             raise ProtocolError("channel seat requires its joined --session")
 
