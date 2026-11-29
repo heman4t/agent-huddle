@@ -182,3 +182,21 @@ class TransportTests(unittest.TestCase):
                     self.call(server, name, args(mid))
                 answers.append(str(failure.exception))
             self.assertEqual(answers, [f"Error executing tool {name}: message unavailable"] * 2)
+
+
+class ExampleConfigTests(unittest.TestCase):
+    def test_example_session_placeholder_cannot_start_a_server(self):
+        from agent_bridge.cli import create_configuration, load_configuration, Mailbox
+        from agent_bridge.discovery import bind
+        from agent_bridge.mcp_server import binding
+        example = json.loads((SRC.parent / "examples" / "provider-mcp.json").read_text(encoding="utf-8"))
+        placeholder = example["mcpServers"]["agent-bridge"]["env"]["BRIDGE_SESSION"]
+        with tempfile.TemporaryDirectory() as temp:
+            ws = Path(temp).resolve()
+            create_configuration(ws / "mail", "proj", ["author", "reviewer"])
+            Mailbox(ws / "mail", load_configuration(ws / "mail")).close()
+            bind(ws, ws / "mail", "proj", "work", {})
+            env = {"AGENT_BRIDGE_MCP_WORKSPACE": str(ws), "BRIDGE_AGENT": "reviewer"}
+            binding({**env, "BRIDGE_SESSION": "real-chat-id"})  # everything else in the setup is valid
+            with self.assertRaisesRegex(ValueError, "stable session ID"):
+                binding({**env, "BRIDGE_SESSION": placeholder})
