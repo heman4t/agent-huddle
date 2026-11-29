@@ -262,6 +262,17 @@ class BridgeTests(unittest.TestCase):
                               "--id", "done", ok=False)
         self.assertIn("retired", json.loads(result.stderr)["error"])
 
+    def test_repeating_the_terminal_state_stays_harmless_after_retirement(self):
+        self.send()
+        self.finish("one")
+        self.age("one", 86401)
+        self.run_cli("init")
+        base = ["ack", "--project", "demo", "--agent", "claude", "--id", "one", "--state"]
+        row = self.run_cli(*base, "completed")
+        self.assertEqual((row["state"], row["body"]), ("completed", ""))
+        result = self.run_cli(*base, "failed", ok=False)
+        self.assertIn("retired", json.loads(result.stderr)["error"])
+
     def test_retention_preserves_recent_finished_and_all_unfinished_work(self):
         for ident in ("recent", "queued", "received", "running"):
             self.send(ident)

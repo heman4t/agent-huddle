@@ -260,10 +260,10 @@ class Mailbox(ChannelStore):
                 # Base-to-base mail never has a seat sender: a roster edit renamed this
                 # seat into a base, which must not act on the seat's mail without a session.
                 raise ProtocolError("message was addressed to a channel seat; a base agent cannot acknowledge it")
+            if state == message.state:  # Repeating a state stays harmless, even once retired.
+                return message
             if not message.body:
                 raise ProtocolError("message retired after retention; cannot acknowledge")
-            if state == message.state:
-                return message
             if state not in TRANSITIONS[message.state]:
                 raise ProtocolError(f"invalid transition {message.state} -> {state}")
             if time.time() >= message.expires_at and state in ("received", "running"):
