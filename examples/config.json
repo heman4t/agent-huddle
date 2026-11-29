@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "projects": {
+    "my-project": ["codex", "claude", "gemini"],
+    "another-project": ["builder", "reviewer"]
+  }
+}

@@ -1,0 +1,109 @@
+"""Transport-level tests using the real optional MCP SDK and an isolated local store."""
+import asyncio
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+try:
+    from mcp.server.mcpserver import MCPServer
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from mcp.client.streamable_http import streamable_http_client
+    import httpx2
+    HAS_SDK = True
+except ImportError:
+    HAS_SDK = False
+
+
+@unittest.skipUnless(HAS_SDK, "install the optional [mcp] SDK extra for protocol integration tests")
+class TransportTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        ws = Path(self.temp.name).resolve()
+        self.root = ws / "mail"
+        from agent_bridge.cli import create_configuration, load_configuration, Mailbox
+        from agent_bridge.discovery import bind
+        create_configuration(self.root, "proj", ["author", "reviewer"])
+        Mailbox(self.root, load_configuration(self.root)).close()
+        bind(ws, self.root, "proj", "work", {"host": "reviewer"})
+        self.settings = {"AGENT_BRIDGE_MCP_WORKSPACE":str(ws),"BRIDGE_AGENT":"host","BRIDGE_SESSION":"private-chat-id"}
+        self.env = {**self.settings, "PYTHONPATH":str(SRC), "PYTHONDONTWRITEBYTECODE":"1"}
+
+    def test_sdk_stdio_session_bound_tools(self):
+        async def check():
+            params=StdioServerParameters(command=sys.executable, args=["-B","-m","agent_bridge.mcp_server"], env=self.env)
+            async with stdio_client(params) as (r,w), ClientSession(r,w) as client:
+                await client.initialize()
+                tools = (await client.list_tools()).tools
+                self.assertEqual({t.name for t in tools}, {"bridge_info","bridge_doctor","bridge_join","bridge_inbox","bridge_read","bridge_ack","bridge_leave"})
+                for t in tools:
+                    for reserved in ("root","project","session","channel","agent","workspace"):
+                        if (t.name, reserved) != ("bridge_join","channel"):
+                            self.assertNotIn(reserved,t.input_schema.get("properties",{}))
+                self.assertTrue((await client.call_tool("bridge_inbox",{})).is_error)
+                with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM seats").fetchone()[0],0)
+                self.assertTrue((await client.call_tool("bridge_join",{"channel":"unapproved"})).is_error)
+                joined=await client.call_tool("bridge_join",{})
+                self.assertFalse(joined.is_error,joined)
+                self.assertNotIn("private-chat-id",str(joined))
+                self.assertIn("reviewer-work",str(joined))
+                with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+                    db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", [
+                      ("proj","own","author-work","reviewer-work",None,"own body",0,9999999999,"queued",0),
+                      ("proj","other","reviewer-work","author-work",None,"private peer body",0,9999999999,"queued",0)])
+                inbox=await client.call_tool("bridge_inbox",{})
+                self.assertIn("own",str(inbox)); self.assertNotIn("own body",str(inbox))
+                self.assertNotIn("private peer body",str(inbox))
+                own=await client.call_tool("bridge_read",{"message_id":"own"})
+                self.assertIn("own body",str(own))
+                other=await client.call_tool("bridge_read",{"message_id":"other"})
+                self.assertTrue(other.is_error,other); self.assertNotIn("private peer body",str(other))
+                self.assertFalse((await client.call_tool("bridge_ack",{"message_id":"own","state":"received"})).is_error)
+                with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+                    db.execute("UPDATE seats SET session='replacement' WHERE identity='reviewer-work'")
+                self.assertTrue((await client.call_tool("bridge_read",{"message_id":"own"})).is_error)
+                self.assertTrue((await client.call_tool("bridge_leave",{})).is_error)
+                with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+                    self.assertEqual(db.execute("SELECT session FROM seats").fetchone(),("replacement",))
+        asyncio.run(check())
+
+    def test_http_requires_bearer_and_exposes_optional_send_over_sdk(self):
+        from agent_bridge.mcp_server import build, http_app
+        self.settings["AGENT_BRIDGE_MCP_ALLOW_SEND"]="1"
+        self.settings["AGENT_BRIDGE_MCP_CHANNELS"]="ops,review"
+        key="t"*48
+        server=build(self.settings)
+        with self.assertRaises(ValueError):
+            http_app(server,"",8765)
+        app=http_app(server,key,8765)
+        async def check():
+            async with app.router.lifespan_context(app):
+                url="http://127.0.0.1:8765/mcp"
+                async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http:
+                    self.assertEqual((await http.post(url)).status_code,401)
+                    http.headers["Authorization"]="Bearer "+key
+                    self.assertEqual((await http.post(url,headers={"Origin":"https://unexpected.example"})).status_code,403)
+                    async with streamable_http_client(url,http_client=http) as (r,w), ClientSession(r,w) as client:
+                        await client.initialize()
+                        self.assertIn("bridge_send",{t.name for t in (await client.list_tools()).tools})
+                        info=await client.call_tool("bridge_info",{})
+                        self.assertIn("ops",str(info))
+                        self.assertFalse((await client.call_tool("bridge_join",{"channel":"ops"})).is_error)
+                        self.assertFalse((await client.call_tool("bridge_leave",{})).is_error)
+                        self.assertTrue((await client.call_tool("bridge_inbox",{})).is_error)
+                        self.assertFalse((await client.call_tool("bridge_join",{})).is_error)
+                        for _ in range(2):
+                            sent=await client.call_tool("bridge_send",{"recipient_role":"author","message_id":"one","body":"hello"})
+                            self.assertFalse(sent.is_error,sent)
+                        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+                            self.assertEqual(db.execute("SELECT recipient,COUNT(*) FROM messages GROUP BY recipient").fetchall(),[("author-work",1)])
+        asyncio.run(check())

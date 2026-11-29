@@ -1,0 +1,152 @@
+"""Workspace discovery tests use independent synthetic projects and disposable mail."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+class DiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        from agent_bridge.cli import Mailbox
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name).resolve()
+        self.project = self.base / 'repository with spaces'
+        self.project.mkdir()
+        (self.project / '.git').mkdir()
+        self.sub = self.project / 'src' / 'nest'
+        self.sub.mkdir(parents=True)
+        self.mail = self.project / '.mail'
+        self.mail.mkdir()
+        self.write_config(['planner', 'reviewer'])
+        transport = Mailbox(self.mail, {'demo': frozenset(['planner', 'reviewer'])})
+        transport.close()
+        self.marker = self.project / '.agent-bridge' / 'team.json'
+
+    def write_config(self, roles):
+        (self.mail / 'config.json').write_text(json.dumps({'version': 1, 'projects': {'demo': roles}}))
+
+    def bind(self, **changes):
+        from agent_bridge.discovery import bind
+        kwargs = dict(workspace=self.sub, root=self.mail, project='demo', aliases={'codex':'planner'}, default_channel='build')
+        return bind(**{**kwargs, **changes})
+
+    def discover(self, start=None):
+        from agent_bridge.discovery import discover
+        return discover(start or self.sub)
+
+    def test_relocation_aliases_and_bind_are_nonmutating(self):
+        db = self.mail / 'mailbox.sqlite3'
+        before = db.read_bytes()
+        result = self.bind()
+        self.assertEqual(result['team_file'], str(self.marker))
+        self.assertEqual(result['root'], str(self.mail))
+        self.assertEqual(json.loads(self.marker.read_bytes())['root'], '.mail')
+        self.assertEqual(result['default_channel'], 'build')
+        self.assertEqual(result['aliases'], {'codex':'planner'})
+        self.assertEqual(self.discover(), result)
+        self.assertEqual(self.bind(), result)
+        saved = self.marker.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'already|different|overwrite'):
+            self.bind(default_channel='other')
+        self.assertEqual(saved, self.marker.read_bytes())
+        self.assertEqual(before, db.read_bytes())
+        self.project.rename(self.base / 'moved')
+        moved = self.base/'moved'
+        self.assertEqual(self.discover(moved/'src')['root'],str(moved/'.mail'))
+
+    def test_nearest_broken_marker_and_nested_worktree_are_boundaries(self):
+        self.bind()
+        nested = self.sub / '.git'
+        nested.write_text('gitdir: /other/worktree/metadata\n')
+        with self.assertRaisesRegex(ValueError, 'bind'):
+            self.discover()
+        nested.unlink()
+        near = self.sub / '.agent-bridge'
+        near.mkdir()
+        (near/'team.json').write_text('{broken')
+        with self.assertRaises(ValueError):
+            self.discover()
+        self.assertEqual(self.discover(self.project)['project'], 'demo')
+
+    def test_root_and_roster_revalidated_and_alias_shadows_refused(self):
+        for aliases in ({'codex':'missing'},{'planner':'reviewer'},{'a':'planner','b':'planner'},{'planner-build':'reviewer'}):
+            with self.subTest(aliases=aliases),self.assertRaises(ValueError):
+                self.bind(aliases=aliases)
+        self.assertFalse(self.marker.exists())
+        self.bind()
+        self.write_config(['reviewer','writer'])
+        with self.assertRaisesRegex(ValueError,'alias'):
+            self.discover()
+        self.write_config(['reviewer','planner'])
+        (self.mail/'mailbox.sqlite3').unlink()
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            self.discover()
+
+    def test_relative_escapes_and_linked_marker_or_store_refused(self):
+        self.bind()
+        original = self.marker.read_bytes()
+        descriptor = json.loads(original)
+        for badroot in ('../elsewhere','./.mail/../.mail','//host/share/bridge',r'\\host\share\bridge'):
+            descriptor['root'] = badroot
+            self.marker.write_text(json.dumps(descriptor))
+            with self.assertRaises(ValueError):
+                self.discover()
+        other = self.base/'other.json'
+        other.write_bytes(original)
+        self.marker.unlink()
+        self.marker.symlink_to(other)
+        with self.assertRaisesRegex(ValueError,'symlink'):
+            self.discover()
+        self.marker.unlink()
+        self.marker.write_bytes(original)
+        self.mail.rename(self.base/'actual')
+        self.mail.symlink_to(self.base/'actual',target_is_directory=True)
+        with self.assertRaisesRegex(ValueError,'symlink'):
+            self.discover()
+
+    def test_external_store_absolute_and_home_marker_not_inherited(self):
+        external = self.base / 'shared'
+        self.mail.rename(external)
+        self.bind(root=external)
+        self.assertEqual(json.loads(self.marker.read_bytes())['root'], str(external))
+        self.assertEqual(self.discover()['root'], str(external))
+        # An unversioned child should not inherit an account-wide mailbox.
+        (self.project/'.git').rmdir()
+        with patch('pathlib.Path.home', return_value=self.project):
+            with self.assertRaisesRegex(ValueError, 'bind'):
+                self.discover()
+
+    def test_concurrent_publish_is_exclusive_and_same_descriptor_is_idempotent(self):
+        def select(channel):
+            try:
+                return self.bind(default_channel=channel)['default_channel']
+            except ValueError as exc:
+                self.assertIn('different', str(exc))
+                return None
+        channels = ['a','b']
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies = list(pool.map(select, channels))
+        self.assertEqual(replies.count(None), 1)
+        winner = next(v for v in replies if v is not None)
+        self.assertEqual(self.discover()['default_channel'],winner)
+        parsed = json.loads(self.marker.read_text())
+        # Semantically identical hand-formatted descriptors are preserved verbatim.
+        self.marker.write_text(json.dumps(parsed, separators=(',', ':')))
+        before = self.marker.read_bytes()
+        self.assertEqual(select(winner),winner)
+        self.assertEqual(self.marker.read_bytes(),before)
+
+    def test_unknown_worktree_and_duplicate_key_descriptor_are_rejected(self):
+        with self.assertRaisesRegex(ValueError,'bind'):
+            self.discover()
+        self.bind()
+        txt=self.marker.read_text().replace('"version": 1','"version": 1, "version": 1')
+        self.marker.write_text(txt)
+        with self.assertRaisesRegex(ValueError,'duplicate'):
+            self.discover()
+
+
+if __name__ == '__main__':
+    unittest.main()

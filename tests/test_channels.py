@@ -1,0 +1,113 @@
+"""Channel protocol and standalone agent-discovery regressions; no live state."""
+import json
+import os
+from pathlib import Path
+from contextlib import closing
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+
+class ChannelTests(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name) / "space in store"
+        self.root.mkdir()
+        self.config("builder", "reviewer", "artist")
+
+    def config(self, *agents):
+        (self.root / "config.json").write_text(json.dumps({"version": 1, "projects": {"demo": agents}}))
+
+    def cli(self, *args, code=0):
+        # --root must precede subcommands; use the source tree, independent of installed versions.
+        run = subprocess.run([sys.executable, "-B", "-c", "from agent_bridge.cli import entrypoint; raise SystemExit(entrypoint())",
+                              "--root", str(self.root), *args], env={**os.environ, "PYTHONPATH": str(SRC)}, cwd=self.scratch.name,
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, code, run.stderr)
+        return json.loads(run.stdout if code == 0 else run.stderr)
+
+    def join(self, agent, channel, session, code=0, cmd="join"):
+        return self.cli(cmd, "--project", "demo", "--agent", agent, "--channel", channel, "--session", session, code=code)
+
+    def send(self, ident, sender, recipient, *extra, code=0):
+        return self.cli("send", "--project", "demo", "--sender", sender, "--recipient", recipient,
+                        "--id", ident, "--body", "synthetic private body", *extra, code=code)
+
+    def test_empty_partner_seats_discoverable_and_closed_history_hidden(self):
+        self.join("builder", "design", "builder-session")
+        rows = self.cli("channels", "--project", "demo", "--agent", "reviewer")
+        self.assertEqual([(r["identity"],r["session"],r["open"]) for r in rows], [("reviewer-design", None, 0)])
+        self.send("one", "builder-design", "reviewer-design", "--session", "builder-session")
+        self.join("builder", "design", "builder-session", cmd="leave")
+        self.assertEqual(self.cli("channels", "--project", "demo", "--agent", "reviewer")[0]["open"], 1)
+        self.join("reviewer", "design", "other")
+        for state in ("received", "running", "completed"):
+            self.cli("ack", "--project", "demo", "--agent", "reviewer-design", "--session", "other",
+                     "--id", "one", "--state", state)
+        self.join("reviewer", "design", "other", cmd="leave")
+        self.assertEqual(self.cli("channels", "--project", "demo"), [])
+
+    def test_dynamic_seats_bind_writes_to_session_and_isolate_channels(self):
+        self.join("builder", "topic-1", "a")
+        self.join("builder", "topic-1", "a")
+        self.join("builder", "topic-1", "other", code=2)
+        self.join("reviewer", "topic-2", "a", code=2)
+        self.join("builder", "topic-1", "wrong", cmd="leave", code=2)
+        self.send("one", "builder-topic-1", "reviewer-topic-1", code=2)
+        self.send("one", "builder-topic-1", "reviewer-topic-1", "--session", "other", code=2)
+        self.send("one", "builder-topic-1", "reviewer-topic-1", "--session", "a")
+        self.send("cross", "builder-topic-1", "reviewer-topic-2", "--session", "a", code=2)
+        self.send("cross", "builder", "reviewer-topic-1", code=2)
+        self.join("reviewer", "topic-1", "b")
+        for session in ([], ["--session", "a"]):
+            self.cli("ack", "--project", "demo", "--agent", "reviewer-topic-1", "--id", "one",
+                     "--state", "received", *session, code=2)
+        self.send("reply", "reviewer-topic-1", "builder-topic-1", "--reply-to", "one", "--session", "b")
+        self.assertNotIn("synthetic private body", json.dumps(self.cli("channels", "--project", "demo")))
+        self.join("builder", "topic-1", "a", cmd="leave")
+        self.join("builder", "topic-2", "a")
+        self.send("stale", "builder-topic-1", "reviewer-topic-1", "--session", "a", code=2)
+
+    def test_composed_identity_never_aliases_another_seat(self):
+        self.config("engine", "engine-x", "reader")
+        self.join("engine", "x", "a", code=2)           # exact configured base
+        self.join("engine", "x-review", "a", code=2)    # two decompositions
+        self.join("engine-x", "review", "b", code=2)
+        self.send("ambiguous", "engine-x-review", "reader-review", "--session", "a", code=2)
+        self.send("v1", "engine-x", "reader")           # existing base route still works
+
+    def test_offline_prompt_and_capabilities_do_not_open_the_mailbox(self):
+        result = self.cli("prompt", "--project", "demo", "--channel", "relay", "--agent", "reviewer")
+        self.assertIn("reviewer", result["prompt"])
+        self.assertIn(str(self.root), result["prompt"])
+        self.assertIn("session", result["prompt"])
+        join = result["commands"]["reviewer"]["join"]
+        self.assertEqual(join, [sys.executable, "-m", "agent_bridge", "--root", str(self.root.resolve()),
+                                "join", "--project", "demo", "--agent", "reviewer", "--channel", "relay",
+                                "--session", "YOUR_REAL_SESSION_ID"])
+        self.assertEqual(json.loads(result["prompt"].split("\n", 1)[1]), result["commands"])
+        target = Path(self.scratch.name) / "prompts"
+        info = self.cli("prompt", "--project", "demo", "--channel", "relay", "--out", str(target))
+        self.assertTrue(Path(info["path"]).is_file())
+        self.cli("prompt", "--project", "demo", "--channel", "relay", "--out", str(target), code=2)
+        self.cli("prompt", "--project", "demo", "--channel", "../unsafe", code=2)
+        self.assertFalse((self.root / "mailbox.sqlite3").exists())
+        (self.root / "config.json").unlink()
+        caps = self.cli("capabilities")
+        self.assertIn("join",caps["commands"])
+        self.assertIn("doctor",caps["commands"])
+        self.assertFalse((self.root / "mailbox.sqlite3").exists())
+
+    def test_cross_channel_legacy_thread_cannot_be_extended(self):
+        self.cli("init")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       ("demo","old","builder-first","reviewer",None,"ancient", 0.0, 1.0,"completed", 0.0))
+        self.send("new", "reviewer", "builder-first", "--reply-to", "old", code=2)
+
+if __name__ == "__main__":
+    unittest.main()

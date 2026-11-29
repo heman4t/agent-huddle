@@ -1,0 +1,70 @@
+"""Build a handoff ZIP from reviewed files and byte-matching distributions."""
+from __future__ import annotations
+import argparse
+import hashlib
+from pathlib import Path
+import os
+import tarfile
+import tempfile
+import zipfile
+
+VERSION = "0.2.0"
+ROOT = Path(__file__).resolve().parent
+SOURCE = """AGENTS.md CLAUDE.md GEMINI.md START_HERE.md README.md DEVELOPING.md NOTICE.md PROVIDERS.md examples/provider-mcp.json pyproject.toml bootstrap.py bridge.py bundle.py examples/config.json .agents/skills/agent-bridge/SKILL.md
+src/agent_bridge/__init__.py src/agent_bridge/__main__.py src/agent_bridge/cli.py src/agent_bridge/mcp_server.py src/agent_bridge/channels.py src/agent_bridge/discovery.py src/agent_bridge/team.py src/agent_bridge/diagnostics.py src/agent_bridge/snapshot.py
+tests/test_bootstrap.py tests/test_bridge.py tests/test_configuration.py tests/test_channels.py tests/test_discovery.py tests/test_mcp_server.py tests/test_team.py tests/test_doctor.py tests/test_snapshot.py""".split()
+
+
+def build(output: Path) -> None:
+    data = {name: (ROOT / name).read_bytes() for name in SOURCE}
+    stem = f"agent_bridge-{VERSION}"
+    wheel = f"dist/{stem}-py3-none-any.whl"
+    sdist = f"dist/{stem}.tar.gz"
+    info = f"{stem}.dist-info/"
+    packaged = {n[4:]: b for n, b in data.items() if n.startswith("src/")}
+    with zipfile.ZipFile(ROOT / wheel) as z:
+        members = [m.filename for m in z.infolist() if not m.is_dir()]
+        expected = set(packaged) | {info + f for f in ("METADATA", "RECORD", "WHEEL", "entry_points.txt")}
+        if len(members) != len(expected) or set(members) != expected:
+            raise ValueError(f"unreviewed wheel file list: {sorted(set(members) ^ expected)}")
+        if any(z.read(n) != b for n, b in packaged.items()):
+            raise ValueError("wheel source mismatch; rebuild")
+    with tarfile.open(ROOT / sdist) as t:
+        expected = {f"{stem}/{n}" for n in [*data, "PKG-INFO"]}
+        members = [m for m in t if not m.isdir()]
+        names = {m.name for m in members}
+        original = f"{stem}/pyproject.toml.orig"
+        if original in names:
+            if t.extractfile(original).read() != data["pyproject.toml"]:
+                raise ValueError("unrecognized original build metadata")
+            expected.add(original)
+        if len(members) != len(expected) or expected != names or any(not m.isfile() for m in members):
+            raise ValueError(f"unreviewed source archive members: {sorted(names ^ expected)}")
+        for n, b in data.items():
+            with t.extractfile(f"{stem}/{n}") as stream:
+                if stream.read() != b:
+                    raise ValueError(f"source archive differs: {n}")
+    data[wheel], data[sdist] = (ROOT / wheel).read_bytes(), (ROOT / sdist).read_bytes()
+    data["SHA256SUMS.txt"] = "".join(f"{hashlib.sha256(b).hexdigest()}  {n}\n" for n, b in sorted(data.items())).encode()
+    (ROOT / "SHA256SUMS.txt").write_bytes(data["SHA256SUMS.txt"])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, content in sorted(data.items()):
+                zi = zipfile.ZipInfo(name)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o100644 << 16
+                z.writestr(zi, content)
+        os.replace(tmp, output)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT / "dist" / f"agent-bridge-{VERSION}-release.zip")
+    path = parser.parse_args().output.resolve()
+    build(path)
+    print(path)

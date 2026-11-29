@@ -1,0 +1,179 @@
+"""Local, read-only discovery of an explicitly bound workspace; no global registry."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import sys
+import tempfile
+
+from .channels import CHANNEL, ProtocolError, SESSION, channel_seats, roster
+from .cli import load_configuration, unique_object
+from .diagnostics import doctor
+
+
+_TEAM = Path(".agent-bridge", "team.json")
+_KEYS = {"version", "root", "project", "default_channel", "aliases"}
+_MAX_DESCRIPTOR = 64 * 1024
+_MAX_ANCESTORS = 64
+
+
+def _plain(path: Path) -> Path:
+    """Reject redirected path components. Allow only Darwin's stock temp/var aliases."""
+    if str(path).startswith(("//", chr(92) * 2)):
+        raise ProtocolError("network/UNC locations are not local workspace paths")
+    path = path.expanduser().absolute()
+    if ".." in path.parts:
+        raise ProtocolError("parent traversal is not allowed in workspace or mailbox paths")
+    for part in (path, *path.parents):
+        if part.is_symlink():
+            native = {"/tmp": "/private/tmp", "/var": "/private/var"}.get(str(part))
+            if sys.platform != "darwin" or native is None or str(part.resolve()) != native:
+                raise ProtocolError(f"symlink is not allowed in the team path: {part}")
+    return path.resolve()
+
+
+def _scope(start: Path):
+    here = _plain(start)
+    if not here.is_dir():
+        raise ProtocolError("workspace must be an existing directory")
+    home = Path.home().resolve()
+    for index, directory in enumerate((here, *here.parents)):
+        if directory == home or directory == directory.parent or index == _MAX_ANCESTORS:
+            break
+        # Never descend recursively or inspect Git metadata, including gitdir pointers.
+        git = directory / ".git"
+        boundary = git.is_symlink() or git.is_file() or git.is_dir()
+        yield directory, boundary
+        if boundary:
+            break
+
+
+def _file(path: Path, name: str) -> Path:
+    canonical = _plain(path)
+    if not canonical.is_file():
+        raise ProtocolError(f"missing {name}: {path}; confirm the shared mailbox path")
+    return canonical
+
+
+def _read(team_file: Path) -> dict:
+    _file(team_file, "team descriptor")
+    with team_file.open("rb") as inp:
+        data = inp.read(_MAX_DESCRIPTOR + 1)
+    if len(data) > _MAX_DESCRIPTOR:
+        raise ProtocolError("workspace descriptor exceeds 64 KiB")
+    obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+    if not isinstance(obj, dict) or set(obj) != _KEYS or type(obj["version"]) != int or obj["version"] != 1:
+        raise ProtocolError("invalid workspace team descriptor: expected version 1 and its exact fields")
+    return obj
+
+
+def _resolve(team_file: Path, obj: dict) -> dict:
+    workspace = team_file.parent.parent
+    raw = obj["root"]
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise ProtocolError("team descriptor needs a nonempty mailbox root")
+    # Never interpret ~ as a local user's home in a portable relative binding.
+    path = Path(raw)
+    if not path.is_absolute():
+        # Windows drive-relative, rooted, and backslash traversal are not portable.
+        windows = PureWindowsPath(raw)
+        if raw.startswith("~") or "\\" in raw or windows.drive or windows.root or ".." in path.parts:
+            raise ProtocolError("team descriptor has an unsafe relative mailbox root")
+        root = _plain(workspace / path)
+        if not root.is_relative_to(workspace):
+            raise ProtocolError("relative team mailbox root escapes the workspace")
+    else:
+        root = _plain(path)
+    _file(root / "config.json", "mailbox configuration")
+    _file(root / "mailbox.sqlite3", "mailbox database")
+    project = obj["project"]
+    if not isinstance(project, str) or not SESSION.fullmatch(project):
+        raise ProtocolError("invalid bound project name")
+    agents = roster(load_configuration(root), project)
+    raw_channel = obj["default_channel"]
+    if raw_channel is not None:
+        if not isinstance(raw_channel, str):
+            raise ProtocolError("invalid default channel: expected a name or null")
+        channel_seats(agents, raw_channel)
+    aliases = obj["aliases"]
+    if not isinstance(aliases, dict):
+        raise ProtocolError("aliases must map exact host names to configured base agents")
+    seen = set()
+    for name, role in aliases.items():
+        if (not isinstance(name, str) or not SESSION.fullmatch(name)
+                or not isinstance(role, str) or role not in agents or role in seen):
+            raise ProtocolError("invalid or duplicate alias target; use one distinct configured base role per alias")
+        if name in agents and name != role:
+            raise ProtocolError("alias shadows a configured base role")
+        if name not in agents and any(name.startswith(a + "-") and CHANNEL.fullmatch(name[len(a) + 1:]) for a in agents):
+            raise ProtocolError("alias shadows a channel seat")
+        seen.add(role)
+    return {"root": str(root), "project": project, "aliases": aliases,
+            "default_channel": raw_channel, "team_file": str(team_file)}
+
+
+def discover(workspace: Path) -> dict:
+    """Stop at the closest descriptor even if broken; never silently pick a parent."""
+    for directory, _ in _scope(workspace):
+        team_file = directory / _TEAM
+        if team_file.parent.is_symlink() or team_file.is_symlink():
+            raise ProtocolError(f"symlink team descriptor: {team_file}")
+        if team_file.parent.exists() and not team_file.parent.is_dir():
+            raise ProtocolError(f"workspace marker directory is not a directory: {team_file.parent}")
+        if team_file.exists():
+            return _resolve(team_file, _read(team_file))
+    raise ProtocolError("no workspace team binding; ask the owner to run bind with the existing mailbox root and project")
+
+
+def workspace_root(workspace: Path) -> Path:
+    """Find the precise workspace directory where bind would register a team."""
+    scope = list(_scope(workspace))
+    if not scope:
+        raise ProtocolError("bind must target a project directory, not a home or filesystem root")
+    # Existing nested workspace registration takes precedence over an enclosing repository.
+    directory = scope[0][0]
+    for candidate, git_boundary in scope:
+        marker = candidate / _TEAM
+        if marker.parent.is_symlink() or marker.is_symlink():
+            raise ProtocolError(f"symlink team descriptor: {marker}")
+        if marker.exists() or git_boundary:
+            directory = candidate
+            break
+    return directory
+
+
+def bind(workspace: Path, root: Path, project: str, default_channel: str | None, aliases: dict[str, str]) -> dict:
+    """Publish a complete descriptor once; concurrent binders cannot overwrite it."""
+    directory = workspace_root(workspace)
+    team_file = directory / _TEAM
+    actual = _plain(root)
+    stored = actual.relative_to(directory).as_posix() if actual.is_relative_to(directory) else str(actual)
+    obj = {"version": 1, "root": stored, "project": project,
+           "default_channel": default_channel, "aliases": aliases}
+    resolved = _resolve(team_file, obj)
+    doctor(actual)
+    payload = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode()
+    if len(payload) > _MAX_DESCRIPTOR:
+        raise ProtocolError("workspace descriptor exceeds 64 KiB")
+    team_file.parent.mkdir(mode=0o700, exist_ok=True)
+    _plain(team_file.parent)
+    def existing():
+        if _resolve(team_file, _read(team_file)) != resolved:
+            raise ProtocolError("a different team binding already exists here; refusing to overwrite it")
+        return resolved
+    if team_file.exists() or team_file.is_symlink():
+        return existing()
+    fd, name = tempfile.mkstemp(prefix=".team-", dir=team_file.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(name, team_file)
+        except FileExistsError:
+            return existing()
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return resolved

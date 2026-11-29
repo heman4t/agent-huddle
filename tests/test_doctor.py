@@ -1,0 +1,110 @@
+"""The diagnostics command inspects the current transport without consuming work."""
+import json
+from pathlib import Path
+from contextlib import closing
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SOURCE_ROOT = Path(__file__).resolve().parents[1]
+
+
+class DoctorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "store #100%?"
+        self.root.mkdir()
+        (self.root / "config.json").write_text(json.dumps({
+            "version": 1, "projects": {"demo": ["reader", "writer"]}}), encoding="utf-8")
+        self.database = self.root / "mailbox.sqlite3"
+
+    def inspect(self):
+        from agent_bridge.diagnostics import doctor
+        return doctor(self.root)
+
+    def cli(self, command):
+        return subprocess.run([sys.executable, "-B", str(SOURCE_ROOT / "bridge.py"),
+                               "--root", str(self.root), command],
+                              capture_output=True, text=True, timeout=10)
+
+    def initialize(self):
+        result = self.cli("init")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_readonly_cli_preserves_due_retention_and_private_identifiers(self):
+        self.initialize()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)", (
+                "demo", "private-msg-id", "writer", "reader", None, "sensitive-message", 0, 1, "completed", 2))
+            db.execute("INSERT INTO seats VALUES (?,?,?,?)", ("demo", "reader-room", "private-session-id", 1))
+        db.close()
+        before = self.database.read_bytes()
+        result = self.cli("doctor")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["ready"])
+        for secret in ("private-msg-id", "sensitive-message", "private-session-id"):
+            self.assertNotIn(secret, result.stdout + result.stderr)
+        self.assertEqual(self.database.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["config.json", "mailbox.sqlite3"])
+
+    def test_doctor_can_inspect_while_another_connection_holds_writer_reservation(self):
+        self.initialize()
+        writer = sqlite3.connect(self.database)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("INSERT INTO seats VALUES (?,?,?,?)", ("demo", "reader-draft", "draft", 0))
+            self.assertTrue(self.inspect()["ready"])
+        finally:
+            writer.rollback()
+            writer.close()
+
+    def test_missing_database_is_not_created(self):
+        with self.assertRaises((ValueError, FileNotFoundError, sqlite3.Error)):
+            self.inspect()
+        self.assertFalse(self.database.exists())
+
+    def test_corrupt_database_is_not_replaced(self):
+        self.database.write_bytes(b"this is not a SQLite database")
+        with self.assertRaises((ValueError, sqlite3.DatabaseError)):
+            self.inspect()
+        self.assertEqual(self.database.read_bytes(), b"this is not a SQLite database")
+
+    def test_healthy_non_bridge_sqlite_rejected(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("CREATE TABLE unrelated (n INTEGER)")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "schema"):
+            self.inspect()
+
+    def test_unregistered_routing_configuration_rejected(self):
+        self.initialize()
+        (self.root / "config.json").write_text('{"version":2,"projects":{}}')
+        with self.assertRaises(ValueError):
+            self.inspect()
+
+    def test_seat_uniqueness_cannot_be_missing_or_partial(self):
+        self.initialize()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DROP TABLE seats")
+            db.execute("""CREATE TABLE seats(project TEXT NOT NULL, identity TEXT NOT NULL,
+                       session TEXT NOT NULL, joined_at REAL NOT NULL, PRIMARY KEY(project,identity))""")
+            db.execute("CREATE UNIQUE INDEX incomplete ON seats(project,session) WHERE identity='rare'")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "schema"):
+            self.inspect()
+
+    def test_reports_fk_fault_without_exposing_orphan_contents(self):
+        self.initialize()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("INSERT INTO acknowledgments VALUES(NULL,'demo','private-orphan','reader','received',1)")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "foreign key") as failure:
+            self.inspect()
+        self.assertNotIn("private-orphan", str(failure.exception))
+
+if __name__ == "__main__":
+    unittest.main()

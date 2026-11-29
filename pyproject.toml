@@ -1,0 +1,36 @@
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "agent-bridge"
+version = "0.2.0"
+description = "Offline SQLite mailboxes and session-owned channel seats for local agents"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["mcp>=2.3.0,<2.4"]
+
+[project.scripts]
+agent-bridge = "agent_bridge.cli:entrypoint"
+agent-bridge-mcp = "agent_bridge.mcp_server:main"
+
+[tool.uv.build-backend]
+source-include = [
+    "bridge.py",
+    "tests/test_*.py",
+    "examples/config.json",
+    "examples/provider-mcp.json",
+    "PROVIDERS.md",
+    "NOTICE.md",
+    "bootstrap.py",
+    "AGENTS.md",
+    "START_HERE.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "DEVELOPING.md",
+    "bundle.py",
+    ".agents/skills/agent-bridge/SKILL.md",
+]

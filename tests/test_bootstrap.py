@@ -1,0 +1,162 @@
+"""Offline handoff contract. Build the 0.2.0 wheel before running these tests."""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+from contextlib import closing
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SOURCE = Path(__file__).resolve().parents[1]
+WHEEL = "agent_bridge-0.2.0-py3-none-any.whl"
+
+
+class BootstrapTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="agent bridge install ")
+        self.addCleanup(self.temp.cleanup)
+        self.work = Path(self.temp.name)
+        self.bundle = self.work / "bundle"
+        (self.bundle / "dist").mkdir(parents=True)
+        self.wheel = self.bundle / "dist" / WHEEL
+        shutil.copyfile(SOURCE / "dist" / WHEEL, self.wheel)
+        shutil.copyfile(SOURCE / "bootstrap.py", self.bundle / "bootstrap.py")
+        (self.bundle / "SHA256SUMS.txt").write_text(
+            f"{hashlib.sha256(self.wheel.read_bytes()).hexdigest()}  dist/{WHEEL}\n", encoding="utf-8"
+        )
+        self.target = self.work / "runtime"
+        self.mail = self.work / "shared"
+
+    def call(self, *extra, ok=True):
+        args = [sys.executable, "-I", str(self.bundle / "bootstrap.py"),
+                "--install-dir", str(self.target), "--root", str(self.mail),
+                "--project", "demo", "--agent", "writer", "--agents", "writer", "reader", *extra]
+        p = subprocess.run(args, cwd=self.work, capture_output=True, text=True, timeout=100)
+        self.assertEqual(p.returncode, 0 if ok else 2, p.stdout + p.stderr)
+        return json.loads(p.stdout if ok else p.stderr)
+
+    def test_two_seats_share_root_and_reuse_wheel_without_claiming(self):
+        writer = self.call("--channel", "review", "--session", "s1")
+        self.assertTrue(writer["self_test_passed"])
+        self.assertFalse(writer["environment_reused"])
+        self.assertFalse(writer["peer_connection_verified"])
+        self.assertFalse(writer["identity_claimed"])
+        self.assertEqual(writer["identity"], "writer-review")
+        prior = json.loads(Path(writer["context_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(prior["commands"], writer["commands"])
+        db = self.mail / "mailbox.sqlite3"
+        config = (self.mail / "config.json").read_bytes()
+        original = db.read_bytes()
+        reader = self.call("--agent", "reader", "--channel", "review", "--session", "s2")
+        self.assertTrue(reader["environment_reused"])
+        self.assertEqual(writer["python"], reader["python"])
+        self.assertEqual(db.read_bytes(), original)
+        self.assertEqual((self.mail / "config.json").read_bytes(), config)
+        with closing(sqlite3.connect(db)) as con, con:
+            self.assertEqual(con.execute("SELECT count(*) FROM seats").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT count(*) FROM messages").fetchone()[0], 0)
+
+        def invoke(command):
+            return json.loads(subprocess.run(command, check=True, capture_output=True, text=True).stdout)
+
+        invoke(writer["commands"]["join"])
+        invoke(reader["commands"]["join"])
+        sent = invoke(writer["command_prefix"] + ["send", "--project", "demo", "--sender", "writer-review",
+                      "--session", "s1", "--recipient", "reader-review", "--id", "probe", "--body", "hello"])
+        self.assertEqual(sent["state"], "queued")
+        self.assertEqual(invoke(reader["commands"]["inbox"])[0]["body"], "hello")
+        args = [arg.replace("{message_id}", "probe").replace("{state}", "received")
+                for arg in reader["templates"]["ack"]]
+        self.assertEqual(invoke(args)["state"], "received")
+        before = db.read_bytes()
+        self.call("--agents", "writer", "missing", ok=False)
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual((self.mail / "config.json").read_bytes(), config)
+
+    def test_damaged_wheel_and_bad_identity_fail_before_any_install(self):
+        for args in (("--channel", "x"), ("--session", "x"), ("--agent", "unknown"),
+                     ("--agents", "writer", "writer"), ("--channel", "UPPER", "--session", "x"),
+                     ("--agent", "operator", "--channel", "x", "--session", "s",
+                      "--agents", "operator", "writer", "writer-x")):
+            with self.subTest(args=args):
+                self.call(*args, ok=False)
+                self.assertFalse(self.target.exists())
+        self.wheel.write_bytes(self.wheel.read_bytes() + b"damaged")
+        self.assertIn("checksum", self.call(ok=False)["error"])
+        self.assertFalse(self.target.exists())
+
+    def test_unowned_directory_is_never_overwritten(self):
+        self.target.mkdir()
+        (self.target / "unrelated").write_text("keep")
+        self.assertIn("unowned", self.call(ok=False)["error"])
+        self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["unrelated"])
+
+    def test_previous_environment_survives_and_modified_new_install_is_refused(self):
+        self.target.mkdir()
+        (self.target / ".bootstrap-owner.json").write_text('{"package":"agent-bridge","schema":1}')
+        old = self.target / "venv" / "keep"
+        old.parent.mkdir()
+        old.write_text("legacy installation")
+        ctx = self.call()
+        self.assertEqual(old.read_text(), "legacy installation")
+        self.assertFalse(Path(ctx["python"]).is_relative_to(old.parent))
+        cli_file = next((self.target / "envs").rglob("agent_bridge/cli.py"))
+        cli_file.write_text("# package was edited\n", encoding="utf-8")
+        self.assertIn("installed", self.call(ok=False)["error"])
+        self.assertEqual(old.read_text(), "legacy installation")
+
+    def test_existing_old_mailbox_cannot_be_migrated_by_setup(self):
+        self.mail.mkdir()
+        (self.mail / "config.json").write_text('{"version":1,"projects":{"demo":["writer","reader"]}}')
+        db = self.mail / "mailbox.sqlite3"
+        with closing(sqlite3.connect(db)) as con, con:
+            con.execute("CREATE TABLE legacy(x)")
+        before = db.read_bytes()
+        self.call(ok=False)
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_workspace_binding_installs_idempotent_launcher_skill_and_opt_in_guidance(self):
+        repo = self.work / "bound project"
+        child = repo / "component"
+        child.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        agents = repo / "AGENTS.md"
+        agents.write_bytes(b"# Existing instructions\r\nDo not replace these bytes.\r\n")
+        args = ("--bind-workspace", str(child), "--default-channel", "review", "--alias", "codex=writer",
+                "--add-agent-guidance")
+        ctx = self.call(*args)
+        binding = ctx["workspace_binding"]
+        launch = repo / ".agent-bridge" / "join.py"
+        skill = repo / ".agents" / "skills" / "agent-bridge" / "SKILL.md"
+        self.assertEqual(Path(binding["launcher"]), launch.resolve())
+        self.assertTrue(skill.is_file())
+        self.assertIn("join.py", skill.read_text())
+        self.assertTrue(agents.read_bytes().startswith(b"# Existing instructions\r\nDo not replace these bytes.\r\n"))
+        files = [launch, skill, agents, repo / "CLAUDE.md", repo / "GEMINI.md", Path(binding["team_file"])]
+        before = [path.read_bytes() for path in files]
+        self.call(*args)
+        self.assertEqual(before, [path.read_bytes() for path in files])
+        script = [sys.executable, "-I", str(launch), "--agent", "codex", "--session", "chat-1"]
+        receipt = subprocess.run(script, cwd=child, capture_output=True, text=True, timeout=15)
+        self.assertEqual(receipt.returncode, 0, receipt.stderr)
+        self.assertIn("writer-review", receipt.stdout)
+        again = subprocess.run(script, cwd=child, capture_output=True, text=True, timeout=15)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertNotEqual(subprocess.run(script + ["--workspace", str(self.work)], cwd=child,
+                            capture_output=True, timeout=15).returncode, 0)
+        with closing(sqlite3.connect(self.mail / "mailbox.sqlite3")) as con, con:
+            self.assertEqual(con.execute("SELECT identity,session FROM seats").fetchall(), [("writer-review", "chat-1")])
+
+    def test_workspace_setup_refuses_existing_foreign_launcher_before_binding(self):
+        repo = self.work / "foreign"
+        folder = repo / ".agent-bridge"
+        folder.mkdir(parents=True)
+        launch = folder / "join.py"
+        launch.write_text("# user-owned launcher")
+        self.assertIn("collision", self.call("--bind-workspace", str(repo), ok=False)["error"])
+        self.assertEqual(launch.read_text(), "# user-owned launcher")
+        self.assertFalse((folder / "team.json").exists())
+        self.assertFalse((repo / ".agents").exists())

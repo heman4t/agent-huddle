@@ -1,0 +1,483 @@
+"""Durable, project-scoped local mailbox. Never executes message contents."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sqlite3
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from .channels import ChannelStore, ProtocolError, channel_seats, parse_seat, prompt, roster
+
+TRANSITIONS = {
+    "queued": frozenset(("received",)),
+    "received": frozenset(("running", "failed")),
+    "running": frozenset(("completed", "failed")),
+    "completed": frozenset(),
+    "failed": frozenset(),
+}
+ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+RETENTION_SECONDS = 86400
+
+
+@dataclass(frozen=True)
+class Message:
+    project: str
+    message_id: str
+    sender: str
+    recipient: str
+    reply_to: str | None
+    body: str
+    created_at: float
+    expires_at: float
+    state: str
+    updated_at: float
+
+    def payload(self) -> dict:
+        return {**asdict(self), "expired": time.time() >= self.expires_at}
+
+
+@dataclass(frozen=True)
+class Notice:
+    project: str
+    message_id: str
+    recipient: str
+
+
+@dataclass(frozen=True)
+class RetentionResult:
+    retired_messages: int
+    removed_acknowledgments: int
+
+
+def validate_route(routes: dict[str, frozenset[str]], project: str, *agents: str) -> None:
+    allowed = roster(routes, project)
+    for agent in agents:
+        _, channel = parse_seat(allowed, agent)
+        if channel is not None:
+            channel_seats(allowed, channel)
+
+
+def validate_id(value: str) -> None:
+    if not ID_PATTERN.fullmatch(value):
+        raise ProtocolError("invalid message id")
+
+
+def positive_bound(value: float, maximum: float, name: str) -> None:
+    if not math.isfinite(value) or not 0 < value <= maximum:
+        raise ProtocolError(f"{name} must be greater than zero and at most {maximum}")
+
+
+class Mailbox(ChannelStore):
+    def __init__(self, root: Path, routes: dict[str, frozenset[str]]):
+        self.routes = routes
+        # Private files, not a security boundary against the same OS account.
+        os.umask(0o077)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.db = sqlite3.connect(root / "mailbox.sqlite3", timeout=30)
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.execute("PRAGMA synchronous = FULL")
+        self.db.execute("PRAGMA secure_delete = ON")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS messages (
+            project TEXT NOT NULL, message_id TEXT NOT NULL,
+            sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
+            body TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+            state TEXT NOT NULL, updated_at REAL NOT NULL,
+            PRIMARY KEY (project, message_id),
+            FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id)
+        )""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS acknowledgments (
+            event_id INTEGER PRIMARY KEY, project TEXT NOT NULL,
+            message_id TEXT NOT NULL, agent TEXT NOT NULL, state TEXT NOT NULL,
+            at REAL NOT NULL,
+            FOREIGN KEY (project, message_id) REFERENCES messages(project, message_id)
+        )""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS seats (
+            project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, joined_at REAL NOT NULL,
+            PRIMARY KEY (project, identity), UNIQUE (project, session)
+        )""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_watch ON messages
+            (project,recipient,created_at,message_id,expires_at) WHERE state='queued'""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_open ON messages
+            (project,recipient,created_at,message_id) WHERE state NOT IN ('completed','failed')""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
+            (updated_at,project,message_id) WHERE state IN ('completed','failed') AND body != ''""")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_ack_message ON acknowledgments(project,message_id)""")
+        self.db.commit()
+        self.retention = self.retire_finished()
+
+    def close(self) -> None:
+        self.db.close()
+
+    @contextmanager
+    def transaction(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def retire_finished(self) -> RetentionResult:
+        """Drop content after 24h terminal age; retain routing/ID tombstones.
+
+        Empty body is reserved for retirement: send never accepts an empty
+        message. Keeping the row preserves foreign keys and prevents replay.
+        Queued/received/running work is never retired, even after expiry.
+        """
+        with self.transaction():
+            targets = self.db.execute(
+                """SELECT project, message_id FROM messages
+                   WHERE state IN ('completed', 'failed') AND body != ''
+                   AND updated_at <= ?""",
+                (time.time() - RETENTION_SECONDS,),
+            ).fetchall()
+            removed = 0
+            for project, message_id in targets:
+                removed += self.db.execute(
+                    "DELETE FROM acknowledgments WHERE project = ? AND message_id = ?",
+                    (project, message_id),
+                ).rowcount
+                self.db.execute(
+                    "UPDATE messages SET body = '' WHERE project = ? AND message_id = ?",
+                    (project, message_id),
+                )
+            return RetentionResult(len(targets), removed)
+
+    def get(self, project: str, message_id: str) -> Message:
+        validate_id(message_id)
+        row = self.db.execute(
+            "SELECT * FROM messages WHERE project = ? AND message_id = ?",
+            (project, message_id),
+        ).fetchone()
+        if row is None:
+            raise ProtocolError("message not found")
+        return Message(*row)
+
+    def send(self, args: argparse.Namespace) -> Message:
+        validate_route(self.routes, args.project, args.sender, args.recipient)
+        agents = self.routes[args.project]
+        if parse_seat(agents, args.sender)[1] != parse_seat(agents, args.recipient)[1]:
+            raise ProtocolError("sender and recipient must be on the same channel, including replies")
+        validate_id(args.id)
+        positive_bound(args.ttl, 86400, "ttl")
+        if not args.body.strip() or len(args.body.encode("utf-8")) > 65536:
+            raise ProtocolError("body must contain text and be at most 65536 bytes")
+        if args.sender == args.recipient:
+            raise ProtocolError("sender and recipient must differ")
+        if args.reply_to:
+            validate_id(args.reply_to)
+        with self.transaction():
+            self.require_session(args.project, args.sender, args.session)
+            row = self.db.execute(
+                "SELECT * FROM messages WHERE project = ? AND message_id = ?",
+                (args.project, args.id),
+            ).fetchone()
+            if row is not None:
+                existing = Message(*row)
+                if not existing.body:
+                    raise ProtocolError("message retired after retention; id cannot be reused")
+                if (existing.sender, existing.recipient, existing.reply_to, existing.body) != (
+                    args.sender, args.recipient, args.reply_to, args.body
+                ):
+                    raise ProtocolError("duplicate id has different payload")
+                return existing
+            if args.reply_to:
+                original = self.get(args.project, args.reply_to)
+                if (args.sender, args.recipient) != (original.recipient, original.sender):
+                    raise ProtocolError("reply must reverse original participants")
+            now = time.time()
+            message = Message(args.project, args.id, args.sender, args.recipient,
+                              args.reply_to, args.body, now, now + args.ttl, "queued", now)
+            self.db.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            tuple(asdict(message).values()))
+            return message
+
+    def inbox(self, project: str, agent: str) -> list[Message]:
+        validate_route(self.routes, project, agent)
+        return [Message(*row) for row in self.db.execute(
+            """SELECT * FROM messages WHERE project = ? AND recipient = ?
+               AND state NOT IN ('completed', 'failed') ORDER BY created_at, message_id""",
+            (project, agent),
+        )]
+
+    def notices(self, project: str, agent: str) -> list[Notice]:
+        validate_route(self.routes, project, agent)
+        return [Notice(*row) for row in self.db.execute(
+            """SELECT project, message_id, recipient FROM messages
+               WHERE project = ? AND recipient = ? AND state = 'queued'
+               AND expires_at > ? ORDER BY created_at, message_id""",
+            (project, agent, time.time()),
+        )]
+
+    def show(self, project: str, agent: str, message_id: str) -> Message:
+        validate_route(self.routes, project, agent)
+        message = self.get(project, message_id)
+        if agent not in (message.sender, message.recipient):
+            raise ProtocolError("only participants may read a message")
+        if not message.body:
+            raise ProtocolError("message content retired after 24-hour retention")
+        return message
+
+    def ack(self, project: str, agent: str, message_id: str, state: str, session: str | None = None) -> Message:
+        validate_route(self.routes, project, agent)
+        with self.transaction():
+            self.require_session(project, agent, session)
+            message = self.get(project, message_id)
+            if message.recipient != agent:
+                raise ProtocolError("only recipient may acknowledge")
+            if not message.body:
+                raise ProtocolError("message retired after retention; cannot acknowledge")
+            if state == message.state:
+                return message
+            if state not in TRANSITIONS[message.state]:
+                raise ProtocolError(f"invalid transition {message.state} -> {state}")
+            if time.time() >= message.expires_at and state in ("received", "running"):
+                raise ProtocolError("expired message cannot be claimed or started")
+            now = time.time()
+            self.db.execute(
+                "UPDATE messages SET state = ?, updated_at = ? WHERE project = ? AND message_id = ?",
+                (state, now, project, message_id),
+            )
+            self.db.execute(
+                "INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?, ?, ?, ?, ?)",
+                (project, message_id, agent, state, now),
+            )
+            return self.get(project, message_id)
+
+
+def emit(value) -> None:
+    print(json.dumps(value, ensure_ascii=False), flush=True)
+
+
+def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
+    validate_route(mailbox.routes, args.project, args.agent)
+    positive_bound(args.seconds, 1500, "seconds")
+    deadline = time.monotonic() + args.seconds
+    seen: set[str] = set()
+    while True:
+        for notice in mailbox.notices(args.project, args.agent):
+            if notice.message_id not in seen:
+                emit(asdict(notice))
+                seen.add(notice.message_id)
+                if args.once:
+                    return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 0 if seen else 3
+        time.sleep(min(0.25, remaining))
+
+
+def configuration_routes(value: object) -> dict[str, frozenset[str]]:
+    """Validate the entire allowlist before opening or modifying any mailbox."""
+    if not isinstance(value, dict) or set(value) != {"version", "projects"}:
+        raise ProtocolError("config must contain exactly version and projects")
+    if type(value["version"]) is not int or value["version"] != 1:
+        raise ProtocolError("unsupported config version; expected 1")
+    projects = value["projects"]
+    if not isinstance(projects, dict) or not projects:
+        raise ProtocolError("config projects must be a nonempty object")
+    routes = {}
+    for project, agents in projects.items():
+        if not isinstance(project, str) or not ID_PATTERN.fullmatch(project):
+            raise ProtocolError("invalid config project name")
+        if not isinstance(agents, list) or len(agents) < 2:
+            raise ProtocolError("each config project requires at least two agents")
+        if any(not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent) for agent in agents):
+            raise ProtocolError("invalid config agent name")
+        if len(set(agents)) != len(agents):
+            raise ProtocolError("duplicate config agent")
+        routes[project] = frozenset(agents)
+    return routes
+
+
+def unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ProtocolError(f"duplicate config key: {key}")
+        result[key] = value
+    return result
+
+
+def load_configuration(root: Path) -> dict[str, frozenset[str]]:
+    path = root / "config.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    except json.JSONDecodeError as error:
+        raise ProtocolError(f"invalid config JSON: {error}") from error
+    return configuration_routes(value)
+
+
+def create_configuration(root: Path, project: str, agents: list[str]) -> None:
+    value = {"version": 1, "projects": {project: agents}}
+    configuration_routes(value)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Exclusive creation never overwrites an existing installation's routing.
+    fd = os.open(root / "config.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, indent=2) + "\n")
+
+
+def parser() -> argparse.ArgumentParser:
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--root", type=Path, default=None, help="mailbox directory (default: ~/.agent-bridge)")
+    commands = cli.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init")
+    init.add_argument("--project", help="project for a new configuration")
+    init.add_argument("--agents", nargs="+", help="at least two allowed agents")
+    send = commands.add_parser("send")
+    send.add_argument("--project", required=True)
+    send.add_argument("--sender", required=True)
+    send.add_argument("--recipient", required=True)
+    send.add_argument("--id", default=None)
+    send.add_argument("--body", required=True)
+    send.add_argument("--session", help="holding session for a channel seat")
+    send.add_argument("--reply-to")
+    send.add_argument("--ttl", type=float, default=3600)
+    for name in ("inbox", "show", "ack", "watch"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--project", required=True)
+        sub.add_argument("--agent", required=True)
+        if name in ("show", "ack"):
+            sub.add_argument("--id", required=True)
+        if name == "ack":
+            sub.add_argument("--session", help="holding session for a channel seat")
+            sub.add_argument("--state", choices=tuple(TRANSITIONS), required=True)
+        if name == "watch":
+            sub.add_argument("--seconds", type=float, default=1200)
+            sub.add_argument("--once", action="store_true")
+    for name in ("join", "leave", "channels", "prompt"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--project", required=True)
+        sub.add_argument("--channel", required=(name != "channels"))
+        sub.add_argument("--agent", required=name in ("join", "leave"), help="configured base agent name")
+        if name in ("join", "leave"):
+            sub.add_argument("--session", required=True)
+        if name == "prompt":
+            sub.add_argument("--out", type=Path, help="create CHANNEL.md in this directory; default: JSON only")
+    for name in ("team-bind", "team-info", "team-join"):
+        team = commands.add_parser(name)
+        team.add_argument("--workspace", type=Path, default=Path.cwd(), help="project directory (default: current directory)")
+        if name == "team-bind":
+            team.add_argument("--project", required=True)
+            team.add_argument("--default-channel")
+            team.add_argument("--alias", action="append", default=[], metavar="PROVIDER=ROLE")
+        elif name == "team-join":
+            team.add_argument("--agent", help="your base agent or registered provider alias (or BRIDGE_AGENT)")
+            team.add_argument("--channel", help="choose a specific assigned channel")
+            group = team.add_mutually_exclusive_group()
+            group.add_argument("--session", help="stable chat ID (or BRIDGE_SESSION)")
+            group.add_argument("--new-session", action="store_true", help="first join for a chat without a stable host ID; keep returned ID")
+    commands.add_parser("doctor", help="inspect the existing store without modifying it")
+    commands.add_parser("backup", help="snapshot and validate the existing store").add_argument("--out", required=True, type=Path)
+    commands.add_parser("capabilities", help="describe supported commands without opening a store")
+    cli.set_defaults(command_names=tuple(sorted(commands.choices)))
+    return cli
+
+
+def main() -> int:
+    args = parser().parse_args()
+    if args.command in {"team-info", "team-join"}:
+        if args.root is not None:
+            raise ProtocolError("team discovery selects the bound root; omit --root")
+        if args.command == "team-info":
+            from .discovery import discover
+            emit(discover(args.workspace))
+            return 0
+        from .team import team_join
+        host_thread = os.environ.get("CODEX_THREAD_ID")
+        agent = args.agent or os.environ.get("BRIDGE_AGENT") or ("codex" if host_thread else None)
+        if not agent:
+            raise ProtocolError("pass your provider name with --agent, or set BRIDGE_AGENT in your host")
+        session = (str(uuid.uuid4()) if args.new_session else args.session or os.environ.get("BRIDGE_SESSION")
+                   or (host_thread if agent == "codex" else None))
+        if not session:
+            raise ProtocolError("pass a stable chat ID with --session, or use --new-session on this chat's first join")
+        result = team_join(args.workspace, agent, session, args.channel)
+        # Provide usable argv even for the installation-free source launcher.
+        launcher = Path(sys.argv[0]).resolve()
+        prefix = ([sys.executable, "-I", str(launcher)] if launcher.name == "bridge.py" else
+                  [sys.executable, "-I", "-m", "agent_bridge"]) + ["--root", result["root"]]
+        result["session"] = session
+        result["command_prefix"] = prefix
+        result["inbox_command"] = prefix + ["inbox", "--project", result["project"], "--agent", result["identity"]]
+        emit(result)
+        return 0
+    if args.command == "team-bind":
+        from .discovery import bind
+        if args.root is None:
+            raise ProtocolError("binding requires an explicit --root")
+        aliases = {}
+        for option in args.alias:
+            key, sep, value = option.partition("=")
+            if not sep or not key or not value or "=" in value or key in aliases:
+                raise ProtocolError("each --alias must be a distinct PROVIDER=ROLE")
+            aliases[key] = value
+        emit(bind(args.workspace, args.root, args.project, args.default_channel, aliases))
+        return 0
+    args.root = (args.root if args.root is not None else Path.home() / ".agent-bridge").expanduser().resolve()
+    if args.command == "capabilities":
+        from . import __version__
+        emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,
+              "channel_session_required_for": ["send", "ack"], "transport": "local-sqlite",
+              "network_service": False,
+              "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-bridge-mcp",
+                                              "transports": ["stdio", "streamable-http-loopback"]}}, "executes_messages": False, "background_wake_verified": False})
+        return 0
+    if args.command == "doctor":
+        from .diagnostics import doctor
+        emit(doctor(args.root))
+        return 0
+    if args.command == "backup":
+        from .snapshot import backup
+        emit(backup(args.root, args.out))
+        return 0
+    if args.command == "init" and (args.project is not None or args.agents is not None):
+        if args.project is None or args.agents is None:
+            raise ProtocolError("init requires both --project and --agents")
+        create_configuration(args.root, args.project, args.agents)
+    routes = load_configuration(args.root)
+    if args.command == "prompt":
+        emit(prompt(args.root, args.project, roster(routes, args.project), args.channel, args.agent, args.out))
+        return 0
+    mailbox = Mailbox(args.root, routes)
+    try:
+        if args.command == "init":
+            emit({"ready": True, "root": str(args.root), "protocol_version": 1,
+                  "retention": asdict(mailbox.retention)})
+        elif args.command == "send":
+            args.id = args.id or str(uuid.uuid4())
+            emit(mailbox.send(args).payload())
+        elif args.command in ("join", "leave"):
+            emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
+        elif args.command == "channels":
+            emit(mailbox.channels(args.project, args.agent, args.channel))
+        elif args.command == "inbox":
+            emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])
+        elif args.command == "show":
+            emit(mailbox.show(args.project, args.agent, args.id).payload())
+        elif args.command == "ack":
+            emit(mailbox.ack(args.project, args.agent, args.id, args.state, args.session).payload())
+        elif args.command == "watch":
+            return watch(mailbox, args)
+        return 0
+    finally:
+        mailbox.close()
+
+
+def entrypoint() -> int:
+    """Shared error handling for the console script and module entry point."""
+    try:
+        return main()
+    except (ValueError, sqlite3.Error, OSError) as error:
+        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        return 2

@@ -1,0 +1,79 @@
+"""Claim a configured workspace seat atomically without creating or maintaining a store."""
+from __future__ import annotations
+
+from contextlib import closing, nullcontext
+import json
+from pathlib import Path
+import sqlite3
+
+from .channels import SESSION, ChannelStore, ProtocolError, channel_seats, parse_seat, roster
+from .cli import load_configuration
+from .diagnostics import _schema
+
+
+class _JoiningStore(ChannelStore):
+    """Use the outer write transaction for both discovery and membership."""
+    def __init__(self, db, routes):
+        self.db = db
+        self.routes = routes
+
+    def transaction(self):
+        if not self.db.in_transaction:
+            raise RuntimeError("team selection must hold the write transaction")
+        return nullcontext()
+
+
+def team_join(workspace: Path, agent: str, session: str, channel: str | None) -> dict:
+    from .discovery import discover
+    return team_join_registration(discover(workspace), agent, session, channel)
+
+
+def team_join_registration(registration: dict, agent: str, session: str, channel: str | None) -> dict:
+    """Use a trusted registration previously obtained from discover(), e.g. at host startup."""
+    root = Path(registration["root"]).resolve()
+    project = registration["project"]
+    routes = load_configuration(root)
+    agents = roster(routes, project)
+    role = agent if agent in agents else registration["aliases"].get(agent)
+    if role not in agents:
+        raise ProtocolError("unknown base role or provider alias for the registered project")
+    if not isinstance(session, str) or not SESSION.fullmatch(session):
+        raise ProtocolError("a stable session identifier is required")
+    if channel is not None:
+        channel_seats(agents, channel)
+    # mode=rw cannot create a database at a mistyped root. Use the schema guard
+    # on this same connection; full integrity/foreign-key scans belong to doctor.
+    uri = (root / "mailbox.sqlite3").as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        _schema(db)
+        store = _JoiningStore(db, routes)
+        held = db.execute("SELECT identity FROM seats WHERE project=? AND session=?", (project, session)).fetchone()
+        if held is not None:
+            base, name = parse_seat(agents, held[0])
+            if base != role or name is None or (channel is not None and channel != name):
+                raise ProtocolError(f"session already holds {held[0]}; leave that seat explicitly before switching")
+            selection = "existing"
+        elif channel is not None:
+            name, selection = channel, "explicit"
+        elif registration["default_channel"] is not None:
+            name, selection = registration["default_channel"], "default"
+        else:
+            seats = store.channels(project, role, None)
+            choices = [r["channel"] for r in seats if r["session"] is None]
+            if len(choices) != 1:
+                if not choices:
+                    occupied = [r["channel"] for r in seats if r["session"] is not None]
+                    raise ProtocolError("no vacant channel found for this role; occupied channels: "
+                                        + json.dumps(occupied) + "; obtain an assigned --channel")
+                raise ProtocolError("multiple vacant channels: " + json.dumps(choices) + "; select --channel explicitly")
+            name, selection = choices[0], "waiting"
+        identity = channel_seats(agents, name)[role]
+        if held is None:
+            if db.execute("SELECT 1 FROM seats WHERE project=? AND identity=?", (project, identity)).fetchone():
+                raise ProtocolError(f"requested seat {identity} is held by another session")
+            store.membership(project, role, name, session, leave=False)
+        return {"status": "already_joined" if held is not None else "joined", "selection": selection,
+                "identity": identity, "agent": role, "channel": name, "project": project, "root": str(root),
+                "session": session, "identity_claimed": True, "peer_connection_verified": False}
