@@ -521,3 +521,6 @@ def entrypoint() -> int:
     except (ValueError, sqlite3.Error, OSError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print(json.dumps({"error": "interrupted"}), file=sys.stderr)
+        return 130

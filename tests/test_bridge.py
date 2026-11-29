@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 from contextlib import closing
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -237,6 +238,27 @@ class BridgeTests(unittest.TestCase):
             if process.poll() is None:
                 process.kill()
                 process.communicate()
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX SIGINT delivery")
+    def test_interrupted_watch_reports_json_and_exits_130(self):
+        process = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "--root", str(self.root), "watch", "--project",
+             "demo", "--agent", "claude", "--seconds", "10"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not (self.root / "mailbox.sqlite3").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)  # Inside the watch loop, past interpreter startup.
+            process.send_signal(signal.SIGINT)
+            stdout, stderr = process.communicate(timeout=5)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+        self.assertEqual((process.returncode, stdout), (130, ""), stderr)
+        self.assertEqual(json.loads(stderr), {"error": "interrupted"})
 
     def finish(self, ident, state="completed"):
         for step in ("received", "running", state):
