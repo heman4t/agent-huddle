@@ -160,6 +160,16 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM acknowledgments WHERE message_id='m1'").fetchone(), (0,))
         self.assertNotIn(b"retire-me", database.read_bytes())
 
+    def test_leave_survives_a_roster_edit_colliding_with_the_held_seat(self):
+        from agent_bridge.mcp_server import build
+        server = build(self.settings)
+        self.call(server, "bridge_join")
+        (self.root / "config.json").write_text(json.dumps(  # a new base named like the held seat
+            {"version": 1, "projects": {"proj": ["author", "reviewer", "reviewer-work"]}}))
+        self.assertEqual(self.call(server, "bridge_leave"), {"identity": "reviewer-work", "left": True})
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM seats").fetchone(), (0,))
+
     def test_inbox_skips_a_retired_unclaimed_tombstone_but_lists_fresh_mail(self):
         from agent_bridge.mcp_server import build
         server = build(self.settings)

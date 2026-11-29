@@ -102,12 +102,13 @@ class _ExistingMailbox(Mailbox):
 
 
 @contextmanager
-def _mail(bound, *, read_only):
+def _mail(bound, *, read_only, leaving=False):
     if bound.identity is None:
         raise ProtocolError("this server has not joined its assigned seat; call bridge_join")
     routes = load_configuration(bound.root)
     agents = roster(routes, bound.project)
-    if channel_seats(agents, bound.channel).get(bound.role) != bound.identity:
+    # Leave deletes only the exact held row (as the CLI leave), so a roster edit cannot trap it.
+    if not leaving and channel_seats(agents, bound.channel).get(bound.role) != bound.identity:
         raise ProtocolError("the bound seat is no longer in the configured roster")
     uri = (bound.root / "mailbox.sqlite3").as_uri() + ("?mode=ro" if read_only else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
@@ -186,7 +187,7 @@ def build(env):
     @tool(ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
     def bridge_leave() -> dict:
         """Release only the seat currently held by this chat. Unfinished work stays in the mailbox."""
-        with _mail(bound, read_only=False) as box:
+        with _mail(bound, read_only=False, leaving=True) as box:
             result = box.membership(bound.project, bound.role, bound.channel, bound.session, leave=True)
         bound.identity = None
         bound.channel = bound.channel_pin
