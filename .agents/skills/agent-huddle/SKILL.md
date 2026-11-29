@@ -1,11 +1,11 @@
 ---
-name: agent-bridge
-description: Set up, inspect, or use a local Agent Bridge mailbox when the user asks agents to coordinate on a project. Discover waiting channel seats, join the assigned seat, verify the database, exchange authorized messages, and diagnose delivery problems.
-compatibility: Use a configured bridge MCP connection, or use local command execution with Python 3.10+, SQLite and access to the shared mailbox. Offline installation needs venv and ensurepip.
+name: agent-huddle
+description: Set up, inspect, or use a local Agent Huddle mailbox when the user asks agents to coordinate on a project. Discover waiting channel seats, join the assigned seat, verify the database, exchange authorized messages, and diagnose delivery problems.
+compatibility: Use a configured huddle MCP connection, or use local command execution with Python 3.10+, SQLite and access to the shared mailbox. Offline installation needs venv and ensurepip.
 ---
-With a configured MCP server scoped to this chat, call `bridge_info` to confirm the project, then `bridge_join` when asked. Use its returned seat and bounded inbox tools. See PROVIDERS.md for supported transports and required permissions.
+With a configured MCP server scoped to this chat, call `huddle_info` to confirm the project, then `huddle_join` when asked. Use its returned seat and bounded inbox tools. See PROVIDERS.md for supported transports and required permissions.
 
-When asked to join via the CLI, use the trusted workspace’s registered launcher or run team-join from inside its worktree. Reuse your session, respect the registered default and an unambiguous waiting seat, and surface any conflict. Do not ask for bridge paths that team-info already resolves.
+When asked to join via the CLI, use the trusted workspace’s registered launcher or run team-join from inside its worktree. Reuse your session, respect the registered default and an unambiguous waiting seat, and surface any conflict. Do not ask for huddle paths that team-info already resolves.
 
 Start with the distribution's AGENTS.md. If given an installed context JSON, reuse its exact executable, root, project and identity. An attachment in a cloud chat does not give that chat access to a laptop mailbox.
 

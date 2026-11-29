@@ -1,6 +1,8 @@
 """Workspace discovery tests use independent synthetic projects and disposable mail."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,7 +10,7 @@ from unittest.mock import patch
 
 class DiscoveryTests(unittest.TestCase):
     def setUp(self):
-        from agent_bridge.cli import Mailbox
+        from agent_huddle.cli import Mailbox
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name).resolve()
@@ -22,19 +24,28 @@ class DiscoveryTests(unittest.TestCase):
         self.write_config(['planner', 'reviewer'])
         transport = Mailbox(self.mail, {'demo': frozenset(['planner', 'reviewer'])})
         transport.close()
-        self.marker = self.project / '.agent-bridge' / 'team.json'
+        self.marker = self.project / '.agent-huddle' / 'team.json'
 
     def write_config(self, roles):
         (self.mail / 'config.json').write_text(json.dumps({'version': 1, 'projects': {'demo': roles}}))
 
     def bind(self, **changes):
-        from agent_bridge.discovery import bind
+        from agent_huddle.discovery import bind
         kwargs = dict(workspace=self.sub, root=self.mail, project='demo', aliases={'codex':'planner'}, default_channel='build')
         return bind(**{**kwargs, **changes})
 
     def discover(self, start=None):
-        from agent_bridge.discovery import discover
+        from agent_huddle.discovery import discover
         return discover(start or self.sub)
+
+    def foreign_group(self, path):
+        """Give path a group the caller belongs to other than its primary group."""
+        other = next((group for group in os.getgroups() if group != os.getgid()), None)
+        if other is None:
+            # No supplementary group to chown to: report a different primary group instead.
+            return patch('os.getgid', return_value=os.stat(path).st_gid + 1)
+        os.chown(path, -1, other)
+        return nullcontext()
 
     def test_relocation_aliases_and_bind_are_nonmutating(self):
         db = self.mail / 'mailbox.sqlite3'
@@ -63,7 +74,7 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'bind'):
             self.discover()
         nested.unlink()
-        near = self.sub / '.agent-bridge'
+        near = self.sub / '.agent-huddle'
         near.mkdir()
         (near/'team.json').write_text('{broken')
         with self.assertRaises(ValueError):
@@ -88,7 +99,7 @@ class DiscoveryTests(unittest.TestCase):
         self.bind()
         original = self.marker.read_bytes()
         descriptor = json.loads(original)
-        for badroot in ('../elsewhere','./.mail/../.mail','//host/share/bridge',r'\\host\share\bridge'):
+        for badroot in ('../elsewhere','./.mail/../.mail','//host/share/huddle',r'\\host\share\huddle'):
             descriptor['root'] = badroot
             self.marker.write_text(json.dumps(descriptor))
             with self.assertRaises(ValueError):
@@ -118,6 +129,117 @@ class DiscoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'bind'):
                 self.discover()
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_walk_stops_below_shared_ancestor_and_foreign_entries_are_refused(self):
+        # Another account plants a binding in a sticky world-writable directory such as /tmp.
+        shared = self.base / 'shared'
+        shared.mkdir()
+        (shared / '.agent-huddle').mkdir()
+        (shared / '.agent-huddle' / 'team.json').write_text(json.dumps(
+            {'version': 1, 'root': str(self.mail), 'project': 'demo', 'default_channel': None, 'aliases': {}}))
+        shared.chmod(0o1777)
+        victim = shared / 'unversioned' / 'sub'
+        victim.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'bind'):
+            self.discover(victim)
+        self.bind()
+        self.project.chmod(0o775)
+        with self.foreign_group(self.project):
+            with self.assertRaisesRegex(ValueError, 'bind'):
+                self.discover()
+            self.assertEqual(self.discover(self.project)['project'], 'demo')
+        self.project.chmod(0o755)
+        with patch('os.getuid', return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(ValueError, 'marker directory is not owned'):
+                self.discover(self.project)
+            self.marker.unlink()
+            with self.assertRaisesRegex(ValueError, 'mailbox root is not owned'):
+                self.bind(workspace=self.project)
+        self.assertFalse(self.marker.exists())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def group_writable_tree(self):
+        for path, mode in ((self.sub, 0o775), (self.sub.parent, 0o775), (self.project, 0o775),
+                           (self.marker.parent, 0o775), (self.marker, 0o664), (self.mail, 0o775)):
+            os.chown(path, -1, os.getgid())
+            path.chmod(mode)
+
+    def test_tree_writable_only_by_the_callers_private_group_is_discovered(self):
+        # Linux user-private groups (umask 002) leave every directory writable by a group holding only the caller.
+        result = self.bind()
+        self.group_writable_tree()
+        with patch('agent_huddle.discovery._private_group', return_value=os.getgid()):
+            self.assertEqual(self.discover(), result)
+            self.assertEqual(self.bind(), result)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_tree_writable_by_a_shared_primary_group_is_refused(self):
+        # macOS puts every local account in the primary group "staff": its write bit lets other accounts plant entries.
+        self.bind()
+        self.group_writable_tree()
+        with patch('agent_huddle.discovery._private_group', return_value=None):
+            with self.assertRaises(ValueError):
+                self.discover()
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX users and groups')
+    def test_only_a_group_named_for_the_caller_with_no_other_members_is_private(self):
+        from types import SimpleNamespace
+        from agent_huddle.discovery import _private_group
+        gid = os.getgid()
+        user = SimpleNamespace(pw_name='alice')
+        for name, members, expected in (('alice', [], gid), ('alice', ['alice'], gid),
+                                        ('staff', [], None), ('alice', ['alice', 'bob'], None)):
+            with self.subTest(name=name, members=members):
+                group = SimpleNamespace(gr_name=name, gr_mem=members, gr_gid=gid)
+                with patch('pwd.getpwuid', return_value=user), patch('grp.getgrgid', return_value=group):
+                    self.assertEqual(_private_group(), expected)
+        with patch('pwd.getpwuid', return_value=user), patch('grp.getgrgid', side_effect=KeyError(gid)):
+            self.assertIsNone(_private_group())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_entries_writable_by_another_account_are_refused(self):
+        self.bind()
+        for path, mode, name in ((self.marker.parent, 0o775, 'marker directory'),
+                                 (self.marker, 0o664, 'team descriptor'), (self.mail, 0o775, 'mailbox root')):
+            with self.subTest(name=name):
+                with self.foreign_group(path):
+                    path.chmod(mode)
+                    with self.assertRaisesRegex(ValueError, f'{name} is writable'):
+                        self.discover()
+                os.chown(path, -1, os.getgid())
+                path.chmod(mode | 0o002)
+                with self.assertRaisesRegex(ValueError, f'{name} is writable'):
+                    self.discover()
+                path.chmod(mode & ~0o022)
+        self.assertEqual(self.discover()['project'], 'demo')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_descriptor_owned_by_another_account_is_refused(self):
+        self.bind()
+        real = Path.stat
+        def stat(path, *args, **kwargs):
+            status = real(path, *args, **kwargs)
+            if path != self.marker:
+                return status
+            fields = list(status)
+            fields[4] = os.getuid() + 1  # st_uid
+            return os.stat_result(fields)
+        with patch.object(Path, 'stat', stat):
+            with self.assertRaisesRegex(ValueError, 'team descriptor is not owned'):
+                self.discover()
+
+    def test_inner_store_with_nonportable_name_is_bound_absolute(self):
+        names = ['~mail'] + ([] if os.name == 'nt' else ['mail\\box'])
+        for name in names:
+            with self.subTest(name=name):
+                inner = self.project / name
+                self.mail.rename(inner)
+                result = self.bind(root=inner)
+                self.assertEqual(json.loads(self.marker.read_bytes())['root'], str(inner))
+                self.assertEqual(self.discover(), result)
+                self.marker.unlink()
+                inner.rename(self.mail)
+
     def test_concurrent_publish_is_exclusive_and_same_descriptor_is_idempotent(self):
         def select(channel):
             try:
@@ -145,6 +267,12 @@ class DiscoveryTests(unittest.TestCase):
         txt=self.marker.read_text().replace('"version": 1','"version": 1, "version": 1')
         self.marker.write_text(txt)
         with self.assertRaisesRegex(ValueError,'duplicate'):
+            self.discover()
+
+    def test_deeply_nested_descriptor_is_a_protocol_error(self):
+        self.marker.parent.mkdir()
+        self.marker.write_text('[' * 30000 + ']' * 30000)
+        with self.assertRaisesRegex(ValueError, 'nested'):
             self.discover()
 
 

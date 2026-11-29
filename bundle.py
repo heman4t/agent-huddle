@@ -8,16 +8,16 @@ import tarfile
 import tempfile
 import zipfile
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 ROOT = Path(__file__).resolve().parent
-SOURCE = """AGENTS.md CLAUDE.md GEMINI.md START_HERE.md README.md DEVELOPING.md NOTICE.md PROVIDERS.md examples/provider-mcp.json pyproject.toml bootstrap.py bridge.py bundle.py examples/config.json .agents/skills/agent-bridge/SKILL.md
-src/agent_bridge/__init__.py src/agent_bridge/__main__.py src/agent_bridge/cli.py src/agent_bridge/mcp_server.py src/agent_bridge/channels.py src/agent_bridge/discovery.py src/agent_bridge/team.py src/agent_bridge/diagnostics.py src/agent_bridge/snapshot.py
-tests/test_bootstrap.py tests/test_bridge.py tests/test_configuration.py tests/test_channels.py tests/test_discovery.py tests/test_mcp_server.py tests/test_team.py tests/test_doctor.py tests/test_snapshot.py""".split()
+SOURCE = """AGENTS.md CLAUDE.md GEMINI.md START_HERE.md README.md DEVELOPING.md NOTICE.md PROVIDERS.md examples/provider-mcp.json pyproject.toml bootstrap.py huddle.py bundle.py examples/config.json .agents/skills/agent-huddle/SKILL.md
+src/agent_huddle/__init__.py src/agent_huddle/__main__.py src/agent_huddle/cli.py src/agent_huddle/mcp_server.py src/agent_huddle/channels.py src/agent_huddle/discovery.py src/agent_huddle/team.py src/agent_huddle/diagnostics.py src/agent_huddle/snapshot.py
+tests/test_bootstrap.py tests/test_huddle.py tests/test_configuration.py tests/test_channels.py tests/test_discovery.py tests/test_mcp_server.py tests/test_team.py tests/test_doctor.py tests/test_snapshot.py""".split()
 
 
 def build(output: Path) -> None:
     data = {name: (ROOT / name).read_bytes() for name in SOURCE}
-    stem = f"agent_bridge-{VERSION}"
+    stem = f"agent_huddle-{VERSION}"
     wheel = f"dist/{stem}-py3-none-any.whl"
     sdist = f"dist/{stem}.tar.gz"
     info = f"{stem}.dist-info/"
@@ -64,7 +64,7 @@ def build(output: Path) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "dist" / f"agent-bridge-{VERSION}-release.zip")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist" / f"agent-huddle-{VERSION}-release.zip")
     path = parser.parse_args().output.resolve()
     build(path)
     print(path)

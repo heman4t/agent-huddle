@@ -3,8 +3,8 @@ requires = ["uv_build>=0.13.7,<0.14"]
 build-backend = "uv_build"
 
 [project]
-name = "agent-bridge"
-version = "0.2.0"
+name = "agent-huddle"
+version = "0.3.0"
 description = "Offline SQLite mailboxes and session-owned channel seats for local agents"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,12 +14,12 @@ dependencies = []
 mcp = ["mcp>=2.3.0,<2.4"]
 
 [project.scripts]
-agent-bridge = "agent_bridge.cli:entrypoint"
-agent-bridge-mcp = "agent_bridge.mcp_server:main"
+agent-huddle = "agent_huddle.cli:entrypoint"
+agent-huddle-mcp = "agent_huddle.mcp_server:main"
 
 [tool.uv.build-backend]
 source-include = [
-    "bridge.py",
+    "huddle.py",
     "tests/test_*.py",
     "examples/config.json",
     "examples/provider-mcp.json",
@@ -32,5 +32,5 @@ source-include = [
     "GEMINI.md",
     "DEVELOPING.md",
     "bundle.py",
-    ".agents/skills/agent-bridge/SKILL.md",
+    ".agents/skills/agent-huddle/SKILL.md",
 ]

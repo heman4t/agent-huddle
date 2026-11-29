@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from .diagnostics import doctor
+from .diagnostics import _sidecars, doctor
 
 _TIME_LIMIT = 30.0
 
@@ -42,9 +42,14 @@ def backup(root: Path, out: Path) -> dict:
     source_db = root / "mailbox.sqlite3"
     if not source_db.is_file():
         raise ValueError("source mailbox database does not exist")
+    source_sidecars = _sidecars(root)  # A WAL source gets them even from the read-only copy below.
 
     # Do not create missing ancestors or reuse any existing destination.
     out.mkdir(mode=0o700)
+    # Paths can differ only in letter case on a case-insensitive disk; compare the directories.
+    if any(os.path.samefile(path, root) for path in (out, *out.parents)):
+        out.rmdir()
+        raise ValueError("backup source and destination must be separate, non-overlapping directories")
     created = []
 
     def private_file(name: str, data: bytes = b"") -> Path:
@@ -86,7 +91,8 @@ def backup(root: Path, out: Path) -> dict:
         marker.unlink()
         _sync_dir(out)
         _sync_dir(out.parent)
-        return {"verified": True, "directory": str(out), "files": ["config.json", "mailbox.sqlite3"]}
+        return {"verified": True, "directory": str(out), "files": ["config.json", "mailbox.sqlite3"],
+                "source_sidecars_created": sorted(_sidecars(root) - source_sidecars)}
     except BaseException:
         # Delete only files created by this attempt. Never recursively remove a directory
         # which could now contain other files. A nonempty output needs manual inspection.

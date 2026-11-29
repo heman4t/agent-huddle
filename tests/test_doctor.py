@@ -1,5 +1,6 @@
 """The diagnostics command inspects the current transport without consuming work."""
 import json
+import os
 from pathlib import Path
 from contextlib import closing
 import sqlite3
@@ -22,11 +23,11 @@ class DoctorTests(unittest.TestCase):
         self.database = self.root / "mailbox.sqlite3"
 
     def inspect(self):
-        from agent_bridge.diagnostics import doctor
+        from agent_huddle.diagnostics import doctor
         return doctor(self.root)
 
     def cli(self, command):
-        return subprocess.run([sys.executable, "-B", str(SOURCE_ROOT / "bridge.py"),
+        return subprocess.run([sys.executable, "-B", str(SOURCE_ROOT / "huddle.py"),
                                "--root", str(self.root), command],
                               capture_output=True, text=True, timeout=10)
 
@@ -72,7 +73,7 @@ class DoctorTests(unittest.TestCase):
             self.inspect()
         self.assertEqual(self.database.read_bytes(), b"this is not a SQLite database")
 
-    def test_healthy_non_bridge_sqlite_rejected(self):
+    def test_healthy_non_huddle_sqlite_rejected(self):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("CREATE TABLE unrelated (n INTEGER)")
         db.close()
@@ -105,6 +106,26 @@ class DoctorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "foreign key") as failure:
             self.inspect()
         self.assertNotIn("private-orphan", str(failure.exception))
+
+    def test_wal_store_reports_created_sidecars_and_explains_readonly_directory(self):
+        self.initialize()
+        self.assertEqual(self.inspect()["sidecars_created"], [])
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        sidecars = ["mailbox.sqlite3-shm", "mailbox.sqlite3-wal"]
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["config.json", "mailbox.sqlite3"])
+        receipt = self.inspect()
+        self.assertEqual((receipt["journal_mode"], receipt["sidecars_created"]), ("wal", sidecars))
+        self.assertEqual(self.inspect()["sidecars_created"], [])  # already present this time
+        if os.name != "posix" or os.geteuid() == 0:
+            self.skipTest("a read-only directory needs a non-root POSIX account")
+        for name in sidecars:
+            (self.root / name).unlink()
+        os.chmod(self.root, 0o500)
+        self.addCleanup(os.chmod, self.root, 0o700)
+        with self.assertRaisesRegex(ValueError, "WAL mode.*sidecar.*not writable"):
+            self.inspect()
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["config.json", "mailbox.sqlite3"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import math
 import os
@@ -11,13 +12,14 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 from .channels import ChannelStore, ProtocolError, channel_seats, parse_seat, prompt, roster
+from .diagnostics import _schema
 
 TRANSITIONS = {
-    "queued": frozenset(("received",)),
+    "queued": frozenset(("received", "failed")),
     "received": frozenset(("running", "failed")),
     "running": frozenset(("completed", "failed")),
     "completed": frozenset(),
@@ -42,6 +44,9 @@ class Message:
 
     def payload(self) -> dict:
         return {**asdict(self), "expired": time.time() >= self.expires_at}
+
+
+MESSAGE_COLUMNS = ", ".join(column.name for column in fields(Message))
 
 
 @dataclass(frozen=True)
@@ -85,6 +90,12 @@ class Mailbox(ChannelStore):
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.execute("PRAGMA synchronous = FULL")
         self.db.execute("PRAGMA secure_delete = ON")
+        # One transaction: an incompatible existing store is refused before anything is created.
+        with self.transaction():
+            self._create_and_check_schema()
+        self.retention = self.retire_finished()
+
+    def _create_and_check_schema(self) -> None:
         self.db.execute("""CREATE TABLE IF NOT EXISTS messages (
             project TEXT NOT NULL, message_id TEXT NOT NULL,
             sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
@@ -103,6 +114,10 @@ class Mailbox(ChannelStore):
             project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, joined_at REAL NOT NULL,
             PRIMARY KEY (project, identity), UNIQUE (project, session)
         )""")
+        try:
+            _schema(self.db)
+        except ValueError as error:
+            raise ProtocolError(str(error)) from None
         self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_watch ON messages
             (project,recipient,created_at,message_id,expires_at) WHERE state='queued'""")
         self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_open ON messages
@@ -110,8 +125,6 @@ class Mailbox(ChannelStore):
         self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
             (updated_at,project,message_id) WHERE state IN ('completed','failed') AND body != ''""")
         self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_ack_message ON acknowledgments(project,message_id)""")
-        self.db.commit()
-        self.retention = self.retire_finished()
 
     def close(self) -> None:
         self.db.close()
@@ -126,19 +139,28 @@ class Mailbox(ChannelStore):
             self.db.rollback()
             raise
 
-    def retire_finished(self) -> RetentionResult:
+    def retire_finished(self, *, project: str | None = None) -> RetentionResult:
         """Drop content after 24h terminal age; retain routing/ID tombstones.
 
         Empty body is reserved for retirement: send never accepts an empty
         message. Keeping the row preserves foreign keys and prevents replay.
-        Queued/received/running work is never retired, even after expiry.
+        A never-claimed queued message is retired 24h after it expired (it can
+        no longer be claimed); received/running work is never retired.
+        A project limits the pass to that project; None covers the whole store.
         """
+        # Unary + keeps the store-wide plans (bridge_retire's updated_at range), not a project scan.
+        scope, scoped = ("AND +project = ?", (project,)) if project is not None else ("", ())
         with self.transaction():
+            cutoff = time.time() - RETENTION_SECONDS
             targets = self.db.execute(
-                """SELECT project, message_id FROM messages
+                f"""SELECT project, message_id FROM messages
                    WHERE state IN ('completed', 'failed') AND body != ''
-                   AND updated_at <= ?""",
-                (time.time() - RETENTION_SECONDS,),
+                   AND updated_at <= ? {scope}""",
+                (cutoff, *scoped),
+            ).fetchall() + self.db.execute(
+                f"""SELECT project, message_id FROM messages
+                   WHERE state = 'queued' AND body != '' AND expires_at <= ? {scope}""",
+                (cutoff, *scoped),
             ).fetchall()
             removed = 0
             for project, message_id in targets:
@@ -155,7 +177,7 @@ class Mailbox(ChannelStore):
     def get(self, project: str, message_id: str) -> Message:
         validate_id(message_id)
         row = self.db.execute(
-            "SELECT * FROM messages WHERE project = ? AND message_id = ?",
+            f"SELECT {MESSAGE_COLUMNS} FROM messages WHERE project = ? AND message_id = ?",
             (project, message_id),
         ).fetchone()
         if row is None:
@@ -173,12 +195,12 @@ class Mailbox(ChannelStore):
             raise ProtocolError("body must contain text and be at most 65536 bytes")
         if args.sender == args.recipient:
             raise ProtocolError("sender and recipient must differ")
-        if args.reply_to:
+        if args.reply_to is not None:
             validate_id(args.reply_to)
         with self.transaction():
             self.require_session(args.project, args.sender, args.session)
             row = self.db.execute(
-                "SELECT * FROM messages WHERE project = ? AND message_id = ?",
+                f"SELECT {MESSAGE_COLUMNS} FROM messages WHERE project = ? AND message_id = ?",
                 (args.project, args.id),
             ).fetchone()
             if row is not None:
@@ -190,22 +212,23 @@ class Mailbox(ChannelStore):
                 ):
                     raise ProtocolError("duplicate id has different payload")
                 return existing
-            if args.reply_to:
+            if args.reply_to is not None:
                 original = self.get(args.project, args.reply_to)
                 if (args.sender, args.recipient) != (original.recipient, original.sender):
                     raise ProtocolError("reply must reverse original participants")
             now = time.time()
             message = Message(args.project, args.id, args.sender, args.recipient,
                               args.reply_to, args.body, now, now + args.ttl, "queued", now)
-            self.db.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             tuple(asdict(message).values()))
             return message
 
     def inbox(self, project: str, agent: str) -> list[Message]:
         validate_route(self.routes, project, agent)
+        # An empty body marks a retired tombstone, which is no longer actionable work.
         return [Message(*row) for row in self.db.execute(
-            """SELECT * FROM messages WHERE project = ? AND recipient = ?
-               AND state NOT IN ('completed', 'failed') ORDER BY created_at, message_id""",
+            f"""SELECT {MESSAGE_COLUMNS} FROM messages WHERE project = ? AND recipient = ?
+               AND state NOT IN ('completed', 'failed') AND body != '' ORDER BY created_at, message_id""",
             (project, agent),
         )]
 
@@ -234,10 +257,10 @@ class Mailbox(ChannelStore):
             message = self.get(project, message_id)
             if message.recipient != agent:
                 raise ProtocolError("only recipient may acknowledge")
+            if state == message.state:  # Repeating a state stays harmless, even once retired.
+                return message
             if not message.body:
                 raise ProtocolError("message retired after retention; cannot acknowledge")
-            if state == message.state:
-                return message
             if state not in TRANSITIONS[message.state]:
                 raise ProtocolError(f"invalid transition {message.state} -> {state}")
             if time.time() >= message.expires_at and state in ("received", "running"):
@@ -255,7 +278,13 @@ class Mailbox(ChannelStore):
 
 
 def emit(value) -> None:
-    print(json.dumps(value, ensure_ascii=False), flush=True)
+    # Output follows committed writes, so it must not fail on encoding: readable
+    # UTF-8 only on a UTF-8 stream, lossless JSON escapes everywhere else.
+    try:
+        readable = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name == "utf-8"
+    except LookupError:
+        readable = False
+    print(json.dumps(value, ensure_ascii=not readable), flush=True)
 
 
 def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
@@ -314,6 +343,8 @@ def load_configuration(root: Path) -> dict[str, frozenset[str]]:
         value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     except json.JSONDecodeError as error:
         raise ProtocolError(f"invalid config JSON: {error}") from error
+    except RecursionError:
+        raise ProtocolError("invalid config JSON: nested too deeply") from None
     return configuration_routes(value)
 
 
@@ -329,7 +360,7 @@ def create_configuration(root: Path, project: str, agents: list[str]) -> None:
 
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--root", type=Path, default=None, help="mailbox directory (default: ~/.agent-bridge)")
+    cli.add_argument("--root", type=Path, default=None, help="mailbox directory (default: ~/.agent-huddle)")
     commands = cli.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init")
     init.add_argument("--project", help="project for a new configuration")
@@ -372,10 +403,10 @@ def parser() -> argparse.ArgumentParser:
             team.add_argument("--default-channel")
             team.add_argument("--alias", action="append", default=[], metavar="PROVIDER=ROLE")
         elif name == "team-join":
-            team.add_argument("--agent", help="your base agent or registered provider alias (or BRIDGE_AGENT)")
+            team.add_argument("--agent", help="your base agent or registered provider alias (or HUDDLE_AGENT)")
             team.add_argument("--channel", help="choose a specific assigned channel")
             group = team.add_mutually_exclusive_group()
-            group.add_argument("--session", help="stable chat ID (or BRIDGE_SESSION)")
+            group.add_argument("--session", help="stable chat ID (or HUDDLE_SESSION)")
             group.add_argument("--new-session", action="store_true", help="first join for a chat without a stable host ID; keep returned ID")
     commands.add_parser("doctor", help="inspect the existing store without modifying it")
     commands.add_parser("backup", help="snapshot and validate the existing store").add_argument("--out", required=True, type=Path)
@@ -395,18 +426,18 @@ def main() -> int:
             return 0
         from .team import team_join
         host_thread = os.environ.get("CODEX_THREAD_ID")
-        agent = args.agent or os.environ.get("BRIDGE_AGENT") or ("codex" if host_thread else None)
+        agent = args.agent or os.environ.get("HUDDLE_AGENT") or ("codex" if host_thread else None)
         if not agent:
-            raise ProtocolError("pass your provider name with --agent, or set BRIDGE_AGENT in your host")
-        session = (str(uuid.uuid4()) if args.new_session else args.session or os.environ.get("BRIDGE_SESSION")
+            raise ProtocolError("pass your provider name with --agent, or set HUDDLE_AGENT in your host")
+        session = (str(uuid.uuid4()) if args.new_session else args.session or os.environ.get("HUDDLE_SESSION")
                    or (host_thread if agent == "codex" else None))
         if not session:
             raise ProtocolError("pass a stable chat ID with --session, or use --new-session on this chat's first join")
         result = team_join(args.workspace, agent, session, args.channel)
         # Provide usable argv even for the installation-free source launcher.
         launcher = Path(sys.argv[0]).resolve()
-        prefix = ([sys.executable, "-I", str(launcher)] if launcher.name == "bridge.py" else
-                  [sys.executable, "-I", "-m", "agent_bridge"]) + ["--root", result["root"]]
+        prefix = ([sys.executable, "-I", str(launcher)] if launcher.name == "huddle.py" else
+                  [sys.executable, "-I", "-m", "agent_huddle"]) + ["--root", result["root"]]
         result["session"] = session
         result["command_prefix"] = prefix
         result["inbox_command"] = prefix + ["inbox", "--project", result["project"], "--agent", result["identity"]]
@@ -424,13 +455,13 @@ def main() -> int:
             aliases[key] = value
         emit(bind(args.workspace, args.root, args.project, args.default_channel, aliases))
         return 0
-    args.root = (args.root if args.root is not None else Path.home() / ".agent-bridge").expanduser().resolve()
+    args.root = (args.root if args.root is not None else Path.home() / ".agent-huddle").expanduser().resolve()
     if args.command == "capabilities":
         from . import __version__
         emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,
               "channel_session_required_for": ["send", "ack"], "transport": "local-sqlite",
               "network_service": False,
-              "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-bridge-mcp",
+              "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
                                               "transports": ["stdio", "streamable-http-loopback"]}}, "executes_messages": False, "background_wake_verified": False})
         return 0
     if args.command == "doctor":
@@ -455,12 +486,18 @@ def main() -> int:
             emit({"ready": True, "root": str(args.root), "protocol_version": 1,
                   "retention": asdict(mailbox.retention)})
         elif args.command == "send":
-            args.id = args.id or str(uuid.uuid4())
+            if args.id is None:  # An explicit empty --id is a validation error, not a fresh id.
+                args.id = str(uuid.uuid4())
             emit(mailbox.send(args).payload())
         elif args.command in ("join", "leave"):
             emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
         elif args.command == "channels":
-            emit(mailbox.channels(args.project, args.agent, args.channel))
+            skipped = []
+            rows = mailbox.channels(args.project, args.agent, args.channel, skipped=skipped)
+            for name in skipped:
+                print(json.dumps({"warning": f"skipped channel {name}: a seat collides with a configured base agent"}),
+                      file=sys.stderr)
+            emit(rows)
         elif args.command == "inbox":
             emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])
         elif args.command == "show":
@@ -481,3 +518,6 @@ def entrypoint() -> int:
     except (ValueError, sqlite3.Error, OSError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print(json.dumps({"error": "interrupted"}), file=sys.stderr)
+        return 130

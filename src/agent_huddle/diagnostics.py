@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from contextlib import closing
+import os
 from pathlib import Path
 import sqlite3
+
+_SIDECARS = ("mailbox.sqlite3-shm", "mailbox.sqlite3-wal")
 
 # Positional reads/inserts in protocol 1 depend on column order as well as names.
 _FIELDS = {
@@ -56,8 +59,24 @@ def _schema(db: sqlite3.Connection) -> None:
         raise ValueError("incompatible mailbox schema: seats lacks unique (project, session)")
 
 
+def _sidecars(root: Path) -> set[str]:
+    """WAL sidecar files present now. SQLite creates them for a WAL store even on a read-only open."""
+    present = {name for name in _SIDECARS if (root / name).exists()}
+    with (root / "mailbox.sqlite3").open("rb") as stream:
+        wal = stream.read(20)[18:20] == b"\x02\x02"  # page-1 file format write/read versions; 2 is WAL
+    if wal and len(present) < len(_SIDECARS) and not os.access(root, os.W_OK):
+        raise ValueError("mailbox is in WAL mode: SQLite must create its mailbox.sqlite3-wal and "
+                         "mailbox.sqlite3-shm sidecar files beside the database even for a read-only "
+                         "check, but the directory is not writable")
+    return present
+
+
 def doctor(root: Path) -> dict:
-    """Check config, protocol structure and SQLite consistency; do not test peer liveness."""
+    """Check config, protocol structure and SQLite consistency; do not test peer liveness.
+
+    The connection is read-only, but on a WAL-mode store SQLite itself creates any missing
+    -wal/-shm sidecar files; the receipt names those that appeared during the check.
+    """
     from .cli import load_configuration
 
     root = root.expanduser().resolve()
@@ -65,6 +84,7 @@ def doctor(root: Path) -> dict:
     path = root / "mailbox.sqlite3"
     if not path.is_file():
         raise ValueError("mailbox database missing; initialize explicitly")
+    sidecars = _sidecars(root)
     # URI encoding is significant: '#', '?' and '%' are legal path characters.
     # Do not use immutable=1: other agents can legitimately write while this runs.
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
@@ -79,6 +99,7 @@ def doctor(root: Path) -> dict:
     return {
         "ready": True, "read_only": True, "project_count": len(routes),
         "sqlite_version": sqlite3.sqlite_version, "journal_mode": journal_mode,
+        "sidecars_created": sorted(_sidecars(root) - sidecars),
         "checks": {"configuration": "ok", "channel_schema": "ok",
                    "quick_check": "ok", "foreign_key_check": "ok"},
     }

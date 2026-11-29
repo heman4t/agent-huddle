@@ -1,22 +1,27 @@
-"""Offline handoff contract. Build the 0.2.0 wheel before running these tests."""
+"""Offline handoff contract. Build the 0.3.0 wheel before running these tests."""
 import hashlib
+import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import shutil
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+import venv
 
 SOURCE = Path(__file__).resolve().parents[1]
-WHEEL = "agent_bridge-0.2.0-py3-none-any.whl"
+WHEEL = "agent_huddle-0.3.0-py3-none-any.whl"
 
 
 class BootstrapTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="agent bridge install ")
+        self.temp = tempfile.TemporaryDirectory(prefix="agent huddle install ")
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
         self.bundle = self.work / "bundle"
@@ -96,14 +101,14 @@ class BootstrapTests(unittest.TestCase):
 
     def test_previous_environment_survives_and_modified_new_install_is_refused(self):
         self.target.mkdir()
-        (self.target / ".bootstrap-owner.json").write_text('{"package":"agent-bridge","schema":1}')
+        (self.target / ".bootstrap-owner.json").write_text('{"package":"agent-huddle","schema":1}')
         old = self.target / "venv" / "keep"
         old.parent.mkdir()
         old.write_text("legacy installation")
         ctx = self.call()
         self.assertEqual(old.read_text(), "legacy installation")
         self.assertFalse(Path(ctx["python"]).is_relative_to(old.parent))
-        cli_file = next((self.target / "envs").rglob("agent_bridge/cli.py"))
+        cli_file = next((self.target / "envs").rglob("agent_huddle/cli.py"))
         cli_file.write_text("# package was edited\n", encoding="utf-8")
         self.assertIn("installed", self.call(ok=False)["error"])
         self.assertEqual(old.read_text(), "legacy installation")
@@ -129,8 +134,8 @@ class BootstrapTests(unittest.TestCase):
                 "--add-agent-guidance")
         ctx = self.call(*args)
         binding = ctx["workspace_binding"]
-        launch = repo / ".agent-bridge" / "join.py"
-        skill = repo / ".agents" / "skills" / "agent-bridge" / "SKILL.md"
+        launch = repo / ".agent-huddle" / "join.py"
+        skill = repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md"
         self.assertEqual(Path(binding["launcher"]), launch.resolve())
         self.assertTrue(skill.is_file())
         self.assertIn("join.py", skill.read_text())
@@ -150,9 +155,102 @@ class BootstrapTests(unittest.TestCase):
         with closing(sqlite3.connect(self.mail / "mailbox.sqlite3")) as con, con:
             self.assertEqual(con.execute("SELECT identity,session FROM seats").fetchall(), [("writer-review", "chat-1")])
 
+    def test_invalid_binding_or_config_fails_cleanly_before_mailbox_init(self):
+        for args, reason in ((("--bind-workspace", str(self.work / "absent")), "existing directory"),
+                             (("--bind-workspace", str(self.work), "--default-channel", "UPPER"), "channel")):
+            with self.subTest(args=args):
+                error = self.call(*args, ok=False)["error"]
+                self.assertIn(reason, error)
+                self.assertNotIn("Traceback", error)
+                self.assertNotIn("\n", error)
+                self.assertFalse(self.mail.exists())
+        self.mail.mkdir()
+        (self.mail / "config.json").write_text('{"version":1,"projects":{"demo":["writer"]}}')
+        error = self.call(ok=False)["error"]
+        self.assertIn("at least two agents", error)
+        self.assertNotIn("Traceback", error)
+        self.assertNotIn("\n", error)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads any directory")
+    def test_unreadable_workspace_fails_cleanly_before_mailbox_init(self):
+        locked = self.work / "locked"
+        locked.mkdir(mode=0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        error = self.call("--bind-workspace", str(locked), ok=False)["error"]
+        self.assertIn("Permission denied", error)
+        self.assertNotIn("Traceback", error)
+        self.assertNotIn("\n", error)
+        self.assertFalse(self.mail.exists())
+
+    def module(self):
+        spec = importlib.util.spec_from_file_location("bootstrap_under_test", self.bundle / "bootstrap.py")
+        bootstrap = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bootstrap)
+        return bootstrap
+
+    def test_failed_or_interrupted_install_leaves_nothing_that_blocks_a_rerun(self):
+        bootstrap = self.module()
+        argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail),
+                "--project", "demo", "--agent", "writer", "--agents", "writer", "reader"]
+
+        def no_ensurepip(builder, context):  # Debian/Ubuntu Python without python3-venv
+            raise subprocess.CalledProcessError(1, ["python", "-Im", "ensurepip"])
+
+        def interrupted(prefix):  # Ctrl-C or a host timeout during the self-test
+            raise KeyboardInterrupt
+
+        with patch.object(sys, "argv", argv), redirect_stderr(io.StringIO()):
+            with patch.object(venv.EnvBuilder, "_setup_pip", no_ensurepip):
+                self.assertEqual(bootstrap.main(), 2)
+            self.assertEqual(list((self.target / "envs").iterdir()), [])
+            with patch.object(bootstrap, "smoke", interrupted), self.assertRaises(KeyboardInterrupt):
+                bootstrap.main()
+            self.assertEqual(list((self.target / "envs").iterdir()), [])
+        self.assertFalse((self.target / ".bootstrap.lock").exists())
+        self.assertFalse(self.mail.exists())
+        ctx = self.call()
+        self.assertFalse(ctx["environment_reused"])
+        self.assertEqual([p.name for p in (self.target / "envs").iterdir()], [Path(ctx["python"]).parents[1].name])
+        # The environment was built under another name; its console script must still start.
+        script = Path(ctx["python"]).with_name("agent-huddle.exe" if os.name == "nt" else "agent-huddle")
+        self.assertEqual(json.loads(subprocess.run([str(script), "capabilities"], check=True, capture_output=True,
+                                                   text=True, timeout=30).stdout)["package_version"], "0.3.0")
+        self.assertTrue(self.call()["environment_reused"])
+
+    @unittest.skipIf(os.name == "nt", "a recorded holder is always treated as running on Windows")
+    def test_lock_of_a_dead_bootstrap_is_stale_but_a_live_one_is_refused(self):
+        self.target.mkdir()
+        (self.target / ".bootstrap-owner.json").write_text('{"package":"agent-huddle","schema":1}')
+        lock = self.target / ".bootstrap.lock"
+        lock.write_text(str(os.getpid()))
+        self.assertIn("setup lock exists", self.call(ok=False)["error"])
+        self.assertEqual(lock.read_text(), str(os.getpid()))
+        finished = subprocess.Popen([sys.executable, "-I", "-c", ""])
+        finished.wait()  # e.g. a bootstrap killed by SIGTERM before it could remove its lock
+        lock.write_text(str(finished.pid))
+        self.assertTrue(self.call()["self_test_passed"])
+        self.assertFalse(lock.exists())
+
+    def test_guidance_follows_crlf_and_survives_line_ending_normalisation(self):
+        bootstrap = self.module()
+        agents = self.work / "AGENTS.md"
+        agents.write_bytes(b"# Rules\r\nKeep.\r\n")
+        bootstrap.publish_workspace_file(self.work, "AGENTS.md", bootstrap.GUIDANCE, guidance=True)
+        written = agents.read_bytes()
+        self.assertTrue(written.startswith(b"# Rules\r\nKeep.\r\n"))
+        self.assertEqual(written.count(b"\n"), written.count(b"\r\n"))
+        bootstrap.publish_workspace_file(self.work, "AGENTS.md", bootstrap.GUIDANCE, guidance=True)
+        self.assertEqual(agents.read_bytes(), written)
+        # An LF block later normalised to CRLF (Git autocrlf or an editor) is still the same block.
+        agents.write_bytes(b"# Rules\n\n" + bootstrap.GUIDANCE)
+        agents.write_bytes(agents.read_bytes().replace(b"\n", b"\r\n"))
+        normalised = agents.read_bytes()
+        bootstrap.publish_workspace_file(self.work, "AGENTS.md", bootstrap.GUIDANCE, guidance=True)
+        self.assertEqual(agents.read_bytes(), normalised)
+
     def test_workspace_setup_refuses_existing_foreign_launcher_before_binding(self):
         repo = self.work / "foreign"
-        folder = repo / ".agent-bridge"
+        folder = repo / ".agent-huddle"
         folder.mkdir(parents=True)
         launch = folder / "join.py"
         launch.write_text("# user-owned launcher")

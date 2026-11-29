@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bridge.py"
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "huddle.py"
 
 class ConfigurationTests(unittest.TestCase):
     def setUp(self):
@@ -57,6 +57,12 @@ class ConfigurationTests(unittest.TestCase):
             (self.root / "config.json").write_text(content)
             self.cli("init", code=2)
             self.assertFalse((self.root / "mailbox.sqlite3").exists())
+
+    def test_deeply_nested_config_is_a_clean_error(self):
+        self.root.mkdir()
+        (self.root / "config.json").write_text('{"version": 1, "projects": ' + "[" * 100000 + "]" * 100000 + "}")
+        self.assertIn("invalid config JSON", self.cli("init", code=2)["error"])
+        self.assertFalse((self.root / "mailbox.sqlite3").exists())
 
     def test_init_does_not_overwrite_existing_configuration(self):
         self.cli("init", "--project", "sample", "--agents", "a", "b")

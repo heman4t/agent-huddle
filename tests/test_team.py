@@ -6,8 +6,8 @@ import sqlite3
 import tempfile
 import unittest
 
-from agent_bridge.cli import Mailbox, create_configuration, load_configuration
-from agent_bridge.team import team_join
+from agent_huddle.cli import Mailbox, create_configuration, load_configuration
+from agent_huddle.team import team_join
 
 
 class TeamTests(unittest.TestCase):
@@ -22,7 +22,7 @@ class TeamTests(unittest.TestCase):
         Mailbox(self.root, load_configuration(self.root)).close()
 
     def bind(self, default=None, workspace=None, root=None):
-        from agent_bridge.discovery import bind
+        from agent_huddle.discovery import bind
         return bind(workspace or self.workspace, root or self.root, "demo", default, {"provider": "builder"})
 
     def join(self, role="provider", session="s", channel=None):
@@ -67,7 +67,7 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(answers.count(None), 1)
 
     def test_pinned_registration_does_not_rediscover_workspace(self):
-        from agent_bridge.team import team_join_registration
+        from agent_huddle.team import team_join_registration
         registration = self.bind("initial")
         # Saved startup descriptor remains authoritative even if it disappears.
         pathlib.Path(registration["team_file"]).unlink()

@@ -1,12 +1,12 @@
 {
   "mcpServers": {
-    "agent-bridge": {
+    "agent-huddle": {
       "command": "/ABSOLUTE/PATH/TO/MCP-ENABLED-VENV/bin/python",
-      "args": ["-I", "-B", "-m", "agent_bridge.mcp_server"],
+      "args": ["-I", "-B", "-m", "agent_huddle.mcp_server"],
       "env": {
-        "AGENT_BRIDGE_MCP_WORKSPACE": "/ABSOLUTE/PATH/TO/BOUND/PROJECT",
-        "BRIDGE_AGENT": "assigned-provider-or-role",
-        "BRIDGE_SESSION": "replace-with-your-real-stable-chat-id"
+        "AGENT_HUDDLE_MCP_WORKSPACE": "/ABSOLUTE/PATH/TO/BOUND/PROJECT",
+        "HUDDLE_AGENT": "assigned-provider-or-role",
+        "HUDDLE_SESSION": "<REPLACE-WITH-CHAT-ID>"
       }
     }
   }
