@@ -85,6 +85,16 @@ class BridgeTests(unittest.TestCase):
                                       "--id", "one")["state"], "completed")
         self.run_cli("show", "--project", "demo", "--agent", "gemini", "--id", "one", ok=False)
 
+    def test_empty_id_and_reply_to_are_validation_errors(self):
+        for option in ("--id", "--reply-to"):
+            with self.subTest(option=option):
+                options = {"--id": "two", option: ""}
+                result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                                      "--body", "do X once", *[item for pair in options.items() for item in pair],
+                                      ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], "invalid message id")
+        self.assertEqual(self.run_cli("inbox", "--project", "demo", "--agent", "claude"), [])
+
     def test_reply_must_reverse_original_participants(self):
         self.send()
         args = ["send", "--project", "demo", "--id", "reply", "--reply-to", "one",

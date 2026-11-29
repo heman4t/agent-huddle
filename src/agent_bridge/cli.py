@@ -192,7 +192,7 @@ class Mailbox(ChannelStore):
             raise ProtocolError("body must contain text and be at most 65536 bytes")
         if args.sender == args.recipient:
             raise ProtocolError("sender and recipient must differ")
-        if args.reply_to:
+        if args.reply_to is not None:
             validate_id(args.reply_to)
         with self.transaction():
             self.require_session(args.project, args.sender, args.session)
@@ -209,7 +209,7 @@ class Mailbox(ChannelStore):
                 ):
                     raise ProtocolError("duplicate id has different payload")
                 return existing
-            if args.reply_to:
+            if args.reply_to is not None:
                 original = self.get(args.project, args.reply_to)
                 if (args.sender, args.recipient) != (original.recipient, original.sender):
                     raise ProtocolError("reply must reverse original participants")
@@ -487,7 +487,8 @@ def main() -> int:
             emit({"ready": True, "root": str(args.root), "protocol_version": 1,
                   "retention": asdict(mailbox.retention)})
         elif args.command == "send":
-            args.id = args.id or str(uuid.uuid4())
+            if args.id is None:  # An explicit empty --id is a validation error, not a fresh id.
+                args.id = str(uuid.uuid4())
             emit(mailbox.send(args).payload())
         elif args.command in ("join", "leave"):
             emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
