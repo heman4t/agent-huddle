@@ -17,7 +17,7 @@ from pathlib import Path
 from .channels import ChannelStore, ProtocolError, channel_seats, parse_seat, prompt, roster
 
 TRANSITIONS = {
-    "queued": frozenset(("received",)),
+    "queued": frozenset(("received", "failed")),
     "received": frozenset(("running", "failed")),
     "running": frozenset(("completed", "failed")),
     "completed": frozenset(),
@@ -131,14 +131,20 @@ class Mailbox(ChannelStore):
 
         Empty body is reserved for retirement: send never accepts an empty
         message. Keeping the row preserves foreign keys and prevents replay.
-        Queued/received/running work is never retired, even after expiry.
+        A never-claimed queued message is retired 24h after it expired (it can
+        no longer be claimed); received/running work is never retired.
         """
         with self.transaction():
+            cutoff = time.time() - RETENTION_SECONDS
             targets = self.db.execute(
                 """SELECT project, message_id FROM messages
                    WHERE state IN ('completed', 'failed') AND body != ''
                    AND updated_at <= ?""",
-                (time.time() - RETENTION_SECONDS,),
+                (cutoff,),
+            ).fetchall() + self.db.execute(
+                """SELECT project, message_id FROM messages
+                   WHERE state = 'queued' AND body != '' AND expires_at <= ?""",
+                (cutoff,),
             ).fetchall()
             removed = 0
             for project, message_id in targets:

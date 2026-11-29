@@ -101,6 +101,27 @@ class BridgeTests(unittest.TestCase):
         self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "one",
                      "--state", "received", ok=False)
 
+    def test_queued_message_can_be_rejected_and_expired_unclaimed_body_retires(self):
+        for ident in ("fresh", "reject", "recent", "ignored"):
+            self.send(ident, ttl="3600" if ident == "fresh" else "1")
+        time.sleep(1.1)
+        for ident in ("fresh", "reject"):  # Rejection needs no claim, expired or not.
+            self.assertEqual(self.run_cli("ack", "--project", "demo", "--agent", "claude",
+                                          "--id", ident, "--state", "failed")["state"], "failed")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            self.assertEqual(db.execute("SELECT agent, state FROM acknowledgments WHERE message_id='reject'")
+                             .fetchall(), [("claude", "failed")])
+            db.execute("UPDATE messages SET expires_at = ? WHERE message_id = 'ignored'",
+                       (time.time() - 86401,))
+        self.run_cli("init")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            self.assertEqual(db.execute("SELECT message_id, state, body FROM messages WHERE state='queued'"
+                                        " ORDER BY message_id").fetchall(),
+                             [("ignored", "queued", ""), ("recent", "queued", "hello")])
+        result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient",
+                              "claude", "--id", "ignored", "--body", "hello", ok=False)
+        self.assertIn("retired", json.loads(result.stderr)["error"])
+
     def test_watch_reports_message_without_claiming_it(self):
         self.send()
         notice = self.run_cli("watch", "--project", "demo", "--agent", "claude",
