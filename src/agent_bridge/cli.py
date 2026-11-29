@@ -346,6 +346,8 @@ def load_configuration(root: Path) -> dict[str, frozenset[str]]:
         value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     except json.JSONDecodeError as error:
         raise ProtocolError(f"invalid config JSON: {error}") from error
+    except RecursionError:
+        raise ProtocolError("invalid config JSON: nested too deeply") from None
     return configuration_routes(value)
 
 
