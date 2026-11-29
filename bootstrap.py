@@ -12,6 +12,8 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,8 +33,20 @@ class SetupError(ValueError):
 def run(argv):
     result = subprocess.run(argv, capture_output=True, text=True, timeout=120)
     if result.returncode:
-        raise SetupError(f"command exited {result.returncode}: {result.stderr.strip() or result.stdout.strip()}")
+        detail = result.stderr.strip() or result.stdout.strip()
+        try:
+            reported = json.loads(detail)
+        except ValueError:
+            reported = None
+        if isinstance(reported, dict) and isinstance(reported.get("error"), str):
+            detail = reported["error"]  # The bridge's one-line JSON error.
+        raise SetupError(f"command exited {result.returncode}: {detail}")
     return result.stdout
+
+
+def inline(code):
+    """Installed-runtime snippet that reports the bridge's validation errors as one JSON line."""
+    return f"import json,sys\ntry:\n {code}\nexcept ValueError as error:\n sys.exit(json.dumps({{'error': str(error)}}))"
 
 
 def atomic_json(path, data):
@@ -69,15 +83,53 @@ def verify_bundle(bundle):
     return bundle / wheel_name, digests[wheel_name]
 
 
+def lock_holder(lock):
+    """The PID a bootstrap recorded in its lock, or None when the record is unreadable."""
+    try:
+        text = lock.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return int(text) if re.fullmatch(r"[1-9][0-9]{0,9}", text) else None
+
+
+def running(pid):
+    # On Windows os.kill would terminate the process, so a recorded holder always counts as running there.
+    if pid is None or os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # For example, the PID belongs to another account's process.
+    return True
+
+
+def discard_stale_lock(lock):
+    """Move a dead holder's lock aside first, so that only one rerun can take it over."""
+    aside = lock.with_name(f"{lock.name}.{os.getpid()}")
+    try:
+        os.rename(lock, aside)
+    except FileNotFoundError:
+        return  # Another rerun took it over first; the exclusive create decides between us.
+    if running(lock_holder(aside)):
+        os.rename(aside, lock)  # A newer bootstrap's lock: give it back.
+        raise SetupError("another bootstrap holds the installation lock")
+    aside.unlink()
+
+
 @contextmanager
 def installation_lock(target):
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     marker = target / ".bootstrap-owner.json"
     lock = target / ".bootstrap.lock"
-    if lock.exists():
+    if lock.exists() and running(lock_holder(lock)):
         raise SetupError(f"setup lock exists: {lock}; verify the owner is no longer running before removing it")
-    if any(target.iterdir()) and (not marker.is_file() or json.loads(marker.read_text(encoding="utf-8")) != OWNER):
+    if any(p != lock for p in target.iterdir()) and (
+            not marker.is_file() or json.loads(marker.read_text(encoding="utf-8")) != OWNER):
         raise SetupError("unowned nonempty install directory; choose a new --install-dir")
+    if lock.exists():
+        discard_stale_lock(lock)
     try:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError as exc:
@@ -92,17 +144,47 @@ def installation_lock(target):
         lock.unlink()
 
 
-def verified_environment(target, wheel, digest):
-    """Keep old runtimes usable; only reuse one whose package bytes still match."""
+def relocate_scripts(built, final):
+    """venv and pip write the build path into activation and console scripts; give them the final one."""
+    old, new = str(built).encode(), str(final).encode()
+    for script in (built / ("Scripts" if os.name == "nt" else "bin")).iterdir():
+        if script.is_file() and not script.is_symlink():
+            data = script.read_bytes()
+            if old in data:
+                script.write_bytes(data.replace(old, new))
+
+
+def runtime(target, wheel, digest):
+    """Build a new environment beside its final name and rename it into place only once it is
+    installed, self-tested and receipted, so a failed or interrupted run cannot block a rerun."""
     env = target / "envs" / f"{VERSION}-{digest}"
+    if (env / ".complete.json").exists():
+        options = verified_environment(env, wheel, digest, True)
+        smoke(options + ["-m", "agent_bridge"])
+        return options, True
+    if env.exists():
+        raise SetupError(f"incomplete installation at {env}; inspect it or choose a fresh --install-dir")
+    env.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # As long as the final name, so relocating the scripts substitutes the path byte for byte.
+    created = env.with_name(".new-" + secrets.token_hex(len(env.name))[:len(env.name) - 5])
+    created.mkdir(mode=0o700)
+    try:
+        venv.EnvBuilder(with_pip=True).create(created)
+        smoke(verified_environment(created, wheel, digest, False) + ["-m", "agent_bridge"])
+        relocate_scripts(created, env)
+        atomic_json(created / ".complete.json", {"wheel_sha256": digest})
+        os.rename(created, env)
+        created = env  # This run's environment now lives at its final name.
+        return verified_environment(env, wheel, digest, True), False
+    except BaseException:
+        shutil.rmtree(created, ignore_errors=True)
+        raise
+
+
+def verified_environment(env, wheel, digest, reused):
+    """Keep old runtimes usable; only reuse one whose package bytes still match."""
     python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     installed = env / ".complete.json"
-    reused = installed.exists()
-    if not reused:
-        if env.exists():
-            raise SetupError(f"incomplete installation at {env}; inspect it or choose a fresh --install-dir")
-        env.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        venv.EnvBuilder(with_pip=True).create(env)
     options = [str(python), "-I", "-B"]
     info = json.loads(run(options + ["-c", "import sys,sysconfig,json; print(json.dumps([sys.prefix,sysconfig.get_path('purelib')]))"]))
     packages = Path(info[1]).resolve()
@@ -128,7 +210,7 @@ def verified_environment(target, wheel, digest):
                   if p.is_file() and "__pycache__" not in p.parts}
         if actual != members:
             raise SetupError("installed package has unexpected files; choose a new --install-dir")
-    return options, reused, installed
+    return options
 
 
 def smoke(prefix):
@@ -150,8 +232,8 @@ def smoke(prefix):
 def configure_mailbox(prefix, options, root, args):
     config = root / "config.json"
     if config.exists():
-        validator = ("import sys,json; from pathlib import Path; from agent_bridge.cli import load_configuration; "
-                     "r=load_configuration(Path(sys.argv[1])); print(json.dumps({k:sorted(v) for k,v in r.items()}))")
+        validator = inline("import sys,json; from pathlib import Path; from agent_bridge.cli import load_configuration; "
+                           "r=load_configuration(Path(sys.argv[1])); print(json.dumps({k:sorted(v) for k,v in r.items()}))")
         roster = json.loads(run(options + ["-c", validator, str(root)]))
         if roster.get(args.project) != sorted(args.agents):
             raise SetupError("existing config roster differs; reuse its exact roster or choose a new root")
@@ -241,6 +323,11 @@ def local_path(workspace, relative):
     return path
 
 
+def lf(data):
+    """Compare guidance independent of Git autocrlf or editor line-ending conversion."""
+    return data.replace(b"\r\n", b"\n")
+
+
 def preflight(path, content, guidance=False):
     if not path.exists():
         return None
@@ -248,8 +335,9 @@ def preflight(path, content, guidance=False):
         raise SetupError(f"workspace binding collision: {path} is not a file")
     current = path.read_bytes()
     if guidance:
-        n_open, n_close = current.count(BEGIN_GUIDANCE), current.count(END_GUIDANCE)
-        if n_open == n_close == 0 or (n_open == n_close == 1 and GUIDANCE in current):
+        text = lf(current)
+        n_open, n_close = text.count(BEGIN_GUIDANCE), text.count(END_GUIDANCE)
+        if n_open == n_close == 0 or (n_open == n_close == 1 and GUIDANCE in text):
             return current
     elif current == content:
         return current
@@ -259,7 +347,7 @@ def preflight(path, content, guidance=False):
 def publish_workspace_file(workspace, relative, value, *, guidance=False):
     path = local_path(workspace, relative)
     current = preflight(path, value, guidance)
-    if current == value or guidance and current is not None and GUIDANCE in current:
+    if current == value or guidance and current is not None and GUIDANCE in lf(current):
         return
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     local_path(workspace, relative)
@@ -269,17 +357,26 @@ def publish_workspace_file(workspace, relative, value, *, guidance=False):
             stream.write(value)
     else:
         # Only append: never replace a possibly concurrently edited instructions file.
+        # Keep a file that consistently uses CRLF in CRLF; anything else gets LF as before.
+        newline = b"\r\n" if b"\r\n" in current and current.count(b"\n") == current.count(b"\r\n") else b"\n"
         fd = os.open(path, os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "r+b") as stream:
             if current != stream.read():
                 raise SetupError(f"workspace binding file changed; rerun: {path}")
-            stream.write((b"\n\n" if current else b"") + value)
+            stream.write(((b"\n\n" if current else b"") + value).replace(b"\n", newline))
 
 
-def bind_workspace(prefix, options, args):
-    resolver = ("import sys,json; from pathlib import Path; from agent_bridge.discovery import workspace_root; "
-                "print(json.dumps(str(workspace_root(Path(sys.argv[1])))))")
-    workspace = Path(json.loads(run(options + ["-c", resolver, str(args.bind_workspace.expanduser().absolute())])))
+def bound_workspace(options, args):
+    """Resolve the workspace and check its default channel before any mailbox is written."""
+    resolver = inline("import sys,json; from pathlib import Path; from agent_bridge.discovery import workspace_root; "
+                      "from agent_bridge.channels import channel_seats; w=workspace_root(Path(sys.argv[1])); "
+                      "channel_seats(frozenset(sys.argv[3:]), sys.argv[2]) if sys.argv[2] else None; "
+                      "print(json.dumps(str(w)))")
+    argv = [str(args.bind_workspace.expanduser().absolute()), args.default_channel or "", *args.agents]
+    return Path(json.loads(run(options + ["-c", resolver, *argv])))
+
+
+def bind_workspace(prefix, options, args, workspace):
     launcher = ".agent-bridge/join.py"
     skill = ".agents/skills/agent-bridge/SKILL.md"
     files = [(launcher, launcher_bytes(options[0]), False), (skill, BOUND_SKILL, False)]
@@ -331,12 +428,10 @@ def setup(args):
     if target.is_relative_to(root) or any(root.is_relative_to(target / name) for name in ("venv", "envs", "contexts")):
         raise SetupError("mailbox must be separate from install, environments, and contexts")
     with installation_lock(target):
-        options, reused, installed = verified_environment(target, wheel, digest)
+        options, reused = runtime(target, wheel, digest)
         cli = options + ["-m", "agent_bridge"]
         prefix = cli + ["--root", str(root)]
-        smoke(cli)
-        if not reused:
-            atomic_json(installed, {"wheel_sha256": digest})
+        workspace = None if args.bind_workspace is None else bound_workspace(options, args)
         configure_mailbox(prefix, options, root, args)
         route = ["--project", args.project, "--agent", identity]
         sid = [] if args.session is None else ["--session", args.session]
@@ -370,8 +465,8 @@ def setup(args):
             "next_step": ("Run commands.join for your owner-assigned seat before consuming mail."
                           if args.channel else "Confirm your assigned identity has no other consumer before using its inbox."),
         }
-        if args.bind_workspace is not None:
-            context["workspace_binding"] = bind_workspace(prefix, options, args)
+        if workspace is not None:
+            context["workspace_binding"] = bind_workspace(prefix, options, args, workspace)
         atomic_json(context_path, context)
         return context
 
