@@ -241,6 +241,11 @@ def local_path(workspace, relative):
     return path
 
 
+def lf(data):
+    """Compare guidance independent of Git autocrlf or editor line-ending conversion."""
+    return data.replace(b"\r\n", b"\n")
+
+
 def preflight(path, content, guidance=False):
     if not path.exists():
         return None
@@ -248,8 +253,9 @@ def preflight(path, content, guidance=False):
         raise SetupError(f"workspace binding collision: {path} is not a file")
     current = path.read_bytes()
     if guidance:
-        n_open, n_close = current.count(BEGIN_GUIDANCE), current.count(END_GUIDANCE)
-        if n_open == n_close == 0 or (n_open == n_close == 1 and GUIDANCE in current):
+        text = lf(current)
+        n_open, n_close = text.count(BEGIN_GUIDANCE), text.count(END_GUIDANCE)
+        if n_open == n_close == 0 or (n_open == n_close == 1 and GUIDANCE in text):
             return current
     elif current == content:
         return current
@@ -259,7 +265,7 @@ def preflight(path, content, guidance=False):
 def publish_workspace_file(workspace, relative, value, *, guidance=False):
     path = local_path(workspace, relative)
     current = preflight(path, value, guidance)
-    if current == value or guidance and current is not None and GUIDANCE in current:
+    if current == value or guidance and current is not None and GUIDANCE in lf(current):
         return
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     local_path(workspace, relative)
@@ -269,11 +275,13 @@ def publish_workspace_file(workspace, relative, value, *, guidance=False):
             stream.write(value)
     else:
         # Only append: never replace a possibly concurrently edited instructions file.
+        # Keep a file that consistently uses CRLF in CRLF; anything else gets LF as before.
+        newline = b"\r\n" if b"\r\n" in current and current.count(b"\n") == current.count(b"\r\n") else b"\n"
         fd = os.open(path, os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "r+b") as stream:
             if current != stream.read():
                 raise SetupError(f"workspace binding file changed; rerun: {path}")
-            stream.write((b"\n\n" if current else b"") + value)
+            stream.write(((b"\n\n" if current else b"") + value).replace(b"\n", newline))
 
 
 def bind_workspace(prefix, options, args):

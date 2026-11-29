@@ -1,5 +1,6 @@
 """Offline handoff contract. Build the 0.2.0 wheel before running these tests."""
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -149,6 +150,25 @@ class BootstrapTests(unittest.TestCase):
                             capture_output=True, timeout=15).returncode, 0)
         with closing(sqlite3.connect(self.mail / "mailbox.sqlite3")) as con, con:
             self.assertEqual(con.execute("SELECT identity,session FROM seats").fetchall(), [("writer-review", "chat-1")])
+
+    def test_guidance_follows_crlf_and_survives_line_ending_normalisation(self):
+        spec = importlib.util.spec_from_file_location("bootstrap_under_test", self.bundle / "bootstrap.py")
+        bootstrap = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bootstrap)
+        agents = self.work / "AGENTS.md"
+        agents.write_bytes(b"# Rules\r\nKeep.\r\n")
+        bootstrap.publish_workspace_file(self.work, "AGENTS.md", bootstrap.GUIDANCE, guidance=True)
+        written = agents.read_bytes()
+        self.assertTrue(written.startswith(b"# Rules\r\nKeep.\r\n"))
+        self.assertEqual(written.count(b"\n"), written.count(b"\r\n"))
+        bootstrap.publish_workspace_file(self.work, "AGENTS.md", bootstrap.GUIDANCE, guidance=True)
+        self.assertEqual(agents.read_bytes(), written)
+        # An LF block later normalised to CRLF (Git autocrlf or an editor) is still the same block.
+        agents.write_bytes(b"# Rules\n\n" + bootstrap.GUIDANCE)
+        agents.write_bytes(agents.read_bytes().replace(b"\n", b"\r\n"))
+        normalised = agents.read_bytes()
+        bootstrap.publish_workspace_file(self.work, "AGENTS.md", bootstrap.GUIDANCE, guidance=True)
+        self.assertEqual(agents.read_bytes(), normalised)
 
     def test_workspace_setup_refuses_existing_foreign_launcher_before_binding(self):
         repo = self.work / "foreign"
