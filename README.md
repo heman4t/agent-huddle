@@ -74,7 +74,7 @@ Use a trusted local disk and a new private destination outside the mailbox. Paus
 
 ## Upgrading from 0.2
 
-0.3.0 renames agent-bridge to agent-huddle: the Python package (`agent_huddle`), the CLI (`agent-huddle`, `agent-huddle-mcp`), the MCP server and its `huddle_*` tools, the environment variables (`HUDDLE_*`, `AGENT_HUDDLE_MCP_*`) and the workspace folder (`.agent-huddle/`). The mailbox database format is unchanged, so an existing mailbox root keeps working with the new CLI; the default root is now `~/.agent-huddle`, so name an existing root with `--root`. Re-run the bind step so the workspace gets `.agent-huddle/`, using a new `--install-dir` because the installer does not adopt a 0.2 runtime directory.
+0.3.0 renames agent-bridge to agent-huddle: the Python package (`agent_huddle`), the CLI (`agent-huddle`, `agent-huddle-mcp`), the MCP server and its `huddle_*` tools, the environment variables (`HUDDLE_*`, `AGENT_HUDDLE_MCP_*`) and the workspace folder (`.agent-huddle/`). The mailbox database format is unchanged, so an existing mailbox root keeps working with the new CLI; the default root is now `~/.agent-huddle`, so name an existing root with `--root`. Re-run the bind step so the workspace gets `.agent-huddle/`, using a new `--install-dir` because the installer does not adopt a 0.2 runtime directory. Re-binding leaves the 0.2 files in place: delete the workspace's `.agent-bridge/` folder and `.agents/skills/agent-bridge/`, and remove the `<!-- agent-bridge:workspace-join:start -->` … `end -->` block from AGENTS.md, CLAUDE.md and GEMINI.md, so agents see only the new launcher.
 
 ## Migration and compatibility
 
