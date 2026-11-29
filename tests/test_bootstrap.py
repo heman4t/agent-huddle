@@ -1,15 +1,19 @@
 """Offline handoff contract. Build the 0.2.0 wheel before running these tests."""
 import hashlib
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import shutil
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+import venv
 
 SOURCE = Path(__file__).resolve().parents[1]
 WHEEL = "agent_bridge-0.2.0-py3-none-any.whl"
@@ -167,10 +171,57 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn("Traceback", error)
         self.assertNotIn("\n", error)
 
-    def test_guidance_follows_crlf_and_survives_line_ending_normalisation(self):
+    def module(self):
         spec = importlib.util.spec_from_file_location("bootstrap_under_test", self.bundle / "bootstrap.py")
         bootstrap = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(bootstrap)
+        return bootstrap
+
+    def test_failed_or_interrupted_install_leaves_nothing_that_blocks_a_rerun(self):
+        bootstrap = self.module()
+        argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail),
+                "--project", "demo", "--agent", "writer", "--agents", "writer", "reader"]
+
+        def no_ensurepip(builder, context):  # Debian/Ubuntu Python without python3-venv
+            raise subprocess.CalledProcessError(1, ["python", "-Im", "ensurepip"])
+
+        def interrupted(prefix):  # Ctrl-C or a host timeout during the self-test
+            raise KeyboardInterrupt
+
+        with patch.object(sys, "argv", argv), redirect_stderr(io.StringIO()):
+            with patch.object(venv.EnvBuilder, "_setup_pip", no_ensurepip):
+                self.assertEqual(bootstrap.main(), 2)
+            self.assertEqual(list((self.target / "envs").iterdir()), [])
+            with patch.object(bootstrap, "smoke", interrupted), self.assertRaises(KeyboardInterrupt):
+                bootstrap.main()
+            self.assertEqual(list((self.target / "envs").iterdir()), [])
+        self.assertFalse((self.target / ".bootstrap.lock").exists())
+        self.assertFalse(self.mail.exists())
+        ctx = self.call()
+        self.assertFalse(ctx["environment_reused"])
+        self.assertEqual([p.name for p in (self.target / "envs").iterdir()], [Path(ctx["python"]).parents[1].name])
+        # The environment was built under another name; its console script must still start.
+        script = Path(ctx["python"]).with_name("agent-bridge.exe" if os.name == "nt" else "agent-bridge")
+        self.assertEqual(json.loads(subprocess.run([str(script), "capabilities"], check=True, capture_output=True,
+                                                   text=True, timeout=30).stdout)["package_version"], "0.2.0")
+        self.assertTrue(self.call()["environment_reused"])
+
+    @unittest.skipIf(os.name == "nt", "a recorded holder is always treated as running on Windows")
+    def test_lock_of_a_dead_bootstrap_is_stale_but_a_live_one_is_refused(self):
+        self.target.mkdir()
+        (self.target / ".bootstrap-owner.json").write_text('{"package":"agent-bridge","schema":1}')
+        lock = self.target / ".bootstrap.lock"
+        lock.write_text(str(os.getpid()))
+        self.assertIn("setup lock exists", self.call(ok=False)["error"])
+        self.assertEqual(lock.read_text(), str(os.getpid()))
+        finished = subprocess.Popen([sys.executable, "-I", "-c", ""])
+        finished.wait()  # e.g. a bootstrap killed by SIGTERM before it could remove its lock
+        lock.write_text(str(finished.pid))
+        self.assertTrue(self.call()["self_test_passed"])
+        self.assertFalse(lock.exists())
+
+    def test_guidance_follows_crlf_and_survives_line_ending_normalisation(self):
+        bootstrap = self.module()
         agents = self.work / "AGENTS.md"
         agents.write_bytes(b"# Rules\r\nKeep.\r\n")
         bootstrap.publish_workspace_file(self.work, "AGENTS.md", bootstrap.GUIDANCE, guidance=True)
