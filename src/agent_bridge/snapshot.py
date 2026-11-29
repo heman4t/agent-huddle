@@ -46,6 +46,10 @@ def backup(root: Path, out: Path) -> dict:
 
     # Do not create missing ancestors or reuse any existing destination.
     out.mkdir(mode=0o700)
+    # Paths can differ only in letter case on a case-insensitive disk; compare the directories.
+    if any(os.path.samefile(path, root) for path in (out, *out.parents)):
+        out.rmdir()
+        raise ValueError("backup source and destination must be separate, non-overlapping directories")
     created = []
 
     def private_file(name: str, data: bytes = b"") -> Path:

@@ -73,6 +73,15 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(marker.read_text(), "keep")
         self.assertFalse((self.root / "nested").exists())
 
+    def test_letter_case_cannot_place_the_snapshot_inside_the_mailbox(self):
+        alias = self.base / self.root.name.upper()
+        if not alias.exists():
+            self.skipTest("needs a case-insensitive filesystem")
+        for root, out in ((self.root, alias / "snap"), (alias, self.root / "snap")):
+            with self.subTest(root=root, out=out), self.assertRaisesRegex(ValueError, "non-overlapping"):
+                snapshot.backup(root, out)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["config.json", "mailbox.sqlite3"])
+
     def test_exclusive_lock_has_a_bounded_failure(self):
         import time
         with closing(sqlite3.connect(self.source_db)) as source:
