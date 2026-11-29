@@ -159,7 +159,8 @@ def prompt(root: Path, project: str, agents, channel: str, agent: str | None, ou
         if agent is not None and role != agent:
             continue
         # Use the active interpreter, and never evaluate these arguments as shell text.
-        prefix = [sys.executable, "-m", "agent_bridge", "--root", str(root)]
+        # -I keeps an agent_bridge folder in the partner's working directory from shadowing the package.
+        prefix = [sys.executable, "-I", "-m", "agent_bridge", "--root", str(root)]
         commands[role] = {
             "identity": identity,
             "join": prefix + ["join", "--project", project, "--agent", role, "--channel", channel,

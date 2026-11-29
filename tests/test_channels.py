@@ -101,7 +101,7 @@ class ChannelTests(unittest.TestCase):
         self.assertIn(str(self.root), result["prompt"])
         self.assertIn("session", result["prompt"])
         join = result["commands"]["reviewer"]["join"]
-        self.assertEqual(join, [sys.executable, "-m", "agent_bridge", "--root", str(self.root.resolve()),
+        self.assertEqual(join, [sys.executable, "-I", "-m", "agent_bridge", "--root", str(self.root.resolve()),
                                 "join", "--project", "demo", "--agent", "reviewer", "--channel", "relay",
                                 "--session", "YOUR_REAL_SESSION_ID"])
         self.assertEqual(json.loads(result["prompt"].split("\n", 1)[1]), result["commands"])
