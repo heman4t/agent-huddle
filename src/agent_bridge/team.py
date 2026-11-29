@@ -28,8 +28,13 @@ def team_join(workspace: Path, agent: str, session: str, channel: str | None) ->
     return team_join_registration(discover(workspace), agent, session, channel)
 
 
-def team_join_registration(registration: dict, agent: str, session: str, channel: str | None) -> dict:
-    """Use a trusted registration previously obtained from discover(), e.g. at host startup."""
+def team_join_registration(registration: dict, agent: str, session: str, channel: str | None, *,
+                           allowed_channels: frozenset[str] | None = None) -> dict:
+    """Use a trusted registration previously obtained from discover(), e.g. at host startup.
+
+    allowed_channels, when given, is the operator's allowlist: no selection, including a
+    resumed or waiting seat, may land outside it. None keeps the unrestricted CLI rules.
+    """
     root = Path(registration["root"]).resolve()
     project = registration["project"]
     routes = load_configuration(root)
@@ -52,7 +57,8 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
         held = db.execute("SELECT identity FROM seats WHERE project=? AND session=?", (project, session)).fetchone()
         if held is not None:
             base, name = parse_seat(agents, held[0])
-            if base != role or name is None or (channel is not None and channel != name):
+            if base != role or name is None or (channel is not None and channel != name) or (
+                    allowed_channels is not None and name not in allowed_channels):
                 raise ProtocolError(f"session already holds {held[0]}; leave that seat explicitly before switching")
             selection = "existing"
         elif channel is not None:
@@ -60,7 +66,8 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
         elif registration["default_channel"] is not None:
             name, selection = registration["default_channel"], "default"
         else:
-            seats = store.channels(project, role, None)
+            seats = [r for r in store.channels(project, role, None)
+                     if allowed_channels is None or r["channel"] in allowed_channels]
             choices = [r["channel"] for r in seats if r["session"] is None]
             if len(choices) != 1:
                 if not choices:
@@ -69,6 +76,8 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
                                         + json.dumps(occupied) + "; obtain an assigned --channel")
                 raise ProtocolError("multiple vacant channels: " + json.dumps(choices) + "; select --channel explicitly")
             name, selection = choices[0], "waiting"
+        if allowed_channels is not None and name not in allowed_channels:
+            raise ProtocolError("channel not approved for this join")
         identity = channel_seats(agents, name)[role]
         if held is None:
             if db.execute("SELECT 1 FROM seats WHERE project=? AND identity=?", (project, identity)).fetchone():

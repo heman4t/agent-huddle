@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import hmac
 from functools import wraps
@@ -20,6 +20,11 @@ from .cli import Mailbox, RETENTION_SECONDS, load_configuration, validate_id
 from .diagnostics import doctor
 from .discovery import discover
 from .team import team_join_registration
+
+# Protocol errors that tell a missing ID apart from another seat's message. At this boundary
+# both answer alike, so tool calls cannot probe which IDs exist on other channels.
+_UNAVAILABLE = frozenset(("message not found", "only recipient may acknowledge",
+                          "reply must reverse original participants"))
 
 
 @dataclass
@@ -85,9 +90,15 @@ def binding(env):
 
 
 class _ExistingMailbox(Mailbox):
-    """Reuse protocol operations without bootstrapping or maintaining other projects."""
+    """Reuse protocol operations without bootstrapping the store."""
     def __init__(self, db, routes):
         self.db, self.routes = db, routes
+
+    def transaction(self):
+        # Retention and the protocol operation share the one write transaction opened by _mail.
+        if not self.db.in_transaction:
+            raise RuntimeError("adapter writes must hold the write transaction")
+        return nullcontext()
 
 
 @contextmanager
@@ -106,11 +117,17 @@ def _mail(bound, *, read_only):
             db.execute("BEGIN")
             # Same read snapshot for checking current holder and retrieving its messages.
             box.require_session(bound.project, bound.identity, bound.session)
+            yield box
         else:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")
-            # The protocol's send/ack implementation checks current holder inside its write transaction.
-        yield box
+            db.execute("PRAGMA secure_delete=ON")  # as the CLI: retired bodies must not linger in free pages
+            # The CLI's 24-hour retention pass (store-wide: it has no project filter), then the
+            # protocol operation, which checks the current holder inside this write transaction.
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                box.retire_finished()
+                yield box
 
 
 def build(env):
@@ -136,7 +153,7 @@ def build(env):
                         return func(*args, **kwargs)
                 except ValueError as err:
                     # These are expected protocol/validation failures, not SDK crashes.
-                    raise ToolError(str(err)) from None
+                    raise ToolError("message unavailable" if str(err) in _UNAVAILABLE else str(err)) from None
                 except (sqlite3.Error, OSError):
                     raise ToolError("Cannot access the bound mailbox. Check the local doctor and permissions.") from None
             return server.tool(annotations=annotations)(guarded)
@@ -161,7 +178,8 @@ def build(env):
         if channel is not None and channel not in bound.named_channels:
             raise ProtocolError("channel not approved: use discovery or a permitted_channel_names entry from bridge_info")
         target = bound.channel if channel is None else channel
-        result = team_join_registration(bound.registration, bound.role, bound.session, target)
+        result = team_join_registration(bound.registration, bound.role, bound.session, target,
+                                        allowed_channels=bound.named_channels)
         bound.channel, bound.identity = result["channel"], result["identity"]
         return {k: result[k] for k in ("status", "selection", "identity", "channel", "project", "identity_claimed")}
 
@@ -195,7 +213,7 @@ def build(env):
             message = box.get(bound.project, message_id)
             if message.recipient != bound.identity or not message.body or (
                     message.state in {"completed", "failed"} and time.time() - message.updated_at >= RETENTION_SECONDS):
-                raise ProtocolError("message unavailable for this recipient")
+                raise ProtocolError("message unavailable")
             return message.payload()
 
     @tool(write)

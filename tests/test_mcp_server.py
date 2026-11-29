@@ -107,3 +107,96 @@ class TransportTests(unittest.TestCase):
                         with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
                             self.assertEqual(db.execute("SELECT recipient,COUNT(*) FROM messages GROUP BY recipient").fetchall(),[("author-work",1)])
         asyncio.run(check())
+
+    @staticmethod
+    def call(server, name, args=None):
+        return json.loads(asyncio.run(server.call_tool(name, args or {})).content[0].text)
+
+    def test_join_without_channel_stays_inside_the_allowlist(self):
+        from agent_bridge.cli import Mailbox, load_configuration
+        from agent_bridge.discovery import bind
+        from agent_bridge.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        ws = Path(self.temp.name).resolve() / "solo"
+        (ws / ".git").mkdir(parents=True)  # its own workspace, with no default channel
+        bind(ws, self.root, "proj", None, {})
+        box = Mailbox(self.root, load_configuration(self.root))
+        for session, name in (("a1", "secret"), ("a2", "issue-9"), ("a3", "issue-10")):
+            box.membership("proj", "author", name, session, leave=False)
+        box.membership("proj", "reviewer", "payroll", "held-chat", leave=False)
+        settings = {"AGENT_BRIDGE_MCP_WORKSPACE": str(ws), "BRIDGE_AGENT": "reviewer",
+                    "AGENT_BRIDGE_MCP_CHANNELS": "issue-9,issue-10"}
+        with self.assertRaisesRegex(ToolError, "already holds"):
+            self.call(build({**settings, "BRIDGE_SESSION": "held-chat"}), "bridge_join")
+        server = build({**settings, "BRIDGE_SESSION": "new-chat"})
+        with self.assertRaisesRegex(ToolError, "issue-10.*issue-9") as failure:
+            self.call(server, "bridge_join")
+        self.assertNotIn("secret", str(failure.exception))
+        box.membership("proj", "author", "issue-10", "a3", leave=True)
+        box.close()
+        joined = self.call(server, "bridge_join")
+        self.assertEqual((joined["identity"], joined["selection"]), ("reviewer-issue-9", "waiting"))
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            self.assertEqual(sorted(db.execute("SELECT identity,session FROM seats WHERE identity LIKE 'reviewer-%'")),
+                             [("reviewer-issue-9", "new-chat"), ("reviewer-payroll", "held-chat")])
+
+    def test_mcp_writes_retire_finished_bodies_after_retention(self):
+        from agent_bridge.mcp_server import build
+        send = {**self.settings, "AGENT_BRIDGE_MCP_ALLOW_SEND": "1"}
+        author = build({**send, "BRIDGE_AGENT": "author", "BRIDGE_SESSION": "author-chat"})
+        reviewer = build(send)
+        for server in (author, reviewer):
+            self.call(server, "bridge_join")
+        body = "retire-me " * 2000  # spans overflow pages, which must be scrubbed too
+        self.call(author, "bridge_send", {"recipient_role": "reviewer", "message_id": "m1", "body": body})
+        for state in ("received", "running", "completed"):
+            self.call(reviewer, "bridge_ack", {"message_id": "m1", "state": state})
+        database = self.root/"mailbox.sqlite3"
+        with sqlite3.connect(database) as db:  # 25 hours pass
+            db.execute("UPDATE messages SET updated_at=updated_at-90000")
+        self.call(author, "bridge_send", {"recipient_role": "reviewer", "message_id": "m2", "body": "next"})
+        with sqlite3.connect(database) as db:
+            self.assertEqual(db.execute("SELECT body FROM messages WHERE message_id='m1'").fetchone(), ("",))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM acknowledgments WHERE message_id='m1'").fetchone(), (0,))
+        self.assertNotIn(b"retire-me", database.read_bytes())
+
+    def test_errors_do_not_reveal_message_ids_of_other_seats(self):
+        import argparse
+        from agent_bridge.cli import Mailbox, load_configuration
+        from agent_bridge.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        box = Mailbox(self.root, load_configuration(self.root))
+        box.membership("proj", "author", "secret", "author-chat", leave=False)
+        box.send(argparse.Namespace(project="proj", sender="author-secret", recipient="reviewer-secret", id="elsewhere",
+                                    body="secret body", reply_to=None, ttl=3600, session="author-chat"))
+        box.close()
+        server = build({**self.settings, "AGENT_BRIDGE_MCP_ALLOW_SEND": "1"})
+        self.call(server, "bridge_join")
+        for name, args in (("bridge_read", lambda mid: {"message_id": mid}),
+                           ("bridge_ack", lambda mid: {"message_id": mid, "state": "received"}),
+                           ("bridge_send", lambda mid: {"recipient_role": "author", "message_id": "re-" + mid,
+                                                        "body": "hi", "reply_to": mid})):
+            answers = []
+            for mid in ("elsewhere", "missing"):
+                with self.assertRaises(ToolError) as failure:
+                    self.call(server, name, args(mid))
+                answers.append(str(failure.exception))
+            self.assertEqual(answers, [f"Error executing tool {name}: message unavailable"] * 2)
+
+
+class ExampleConfigTests(unittest.TestCase):
+    def test_example_session_placeholder_cannot_start_a_server(self):
+        from agent_bridge.cli import create_configuration, load_configuration, Mailbox
+        from agent_bridge.discovery import bind
+        from agent_bridge.mcp_server import binding
+        example = json.loads((SRC.parent / "examples" / "provider-mcp.json").read_text(encoding="utf-8"))
+        placeholder = example["mcpServers"]["agent-bridge"]["env"]["BRIDGE_SESSION"]
+        with tempfile.TemporaryDirectory() as temp:
+            ws = Path(temp).resolve()
+            create_configuration(ws / "mail", "proj", ["author", "reviewer"])
+            Mailbox(ws / "mail", load_configuration(ws / "mail")).close()
+            bind(ws, ws / "mail", "proj", "work", {})
+            env = {"AGENT_BRIDGE_MCP_WORKSPACE": str(ws), "BRIDGE_AGENT": "reviewer"}
+            binding({**env, "BRIDGE_SESSION": "real-chat-id"})  # everything else in the setup is valid
+            with self.assertRaisesRegex(ValueError, "stable session ID"):
+                binding({**env, "BRIDGE_SESSION": placeholder})
