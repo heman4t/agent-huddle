@@ -102,6 +102,23 @@ class BackupTests(unittest.TestCase):
             snapshot.backup(self.root, self.out)
         self.assertFalse(self.out.exists())
 
+    def test_wal_source_reports_created_sidecars_and_explains_readonly_directory(self):
+        with closing(sqlite3.connect(self.source_db)) as source:
+            source.execute("PRAGMA journal_mode=WAL")
+        sidecars = ["mailbox.sqlite3-shm", "mailbox.sqlite3-wal"]
+        self.assertEqual(snapshot.backup(self.root, self.out)["source_sidecars_created"], sidecars)
+        if os.name != "posix" or os.geteuid() == 0:
+            self.skipTest("a read-only directory needs a non-root POSIX account")
+        for name in sidecars:
+            (self.root / name).unlink()
+        os.chmod(self.root, 0o500)
+        self.addCleanup(os.chmod, self.root, 0o700)
+        second = self.base / "second"
+        with self.assertRaisesRegex(ValueError, "WAL mode.*sidecar.*not writable"):
+            snapshot.backup(self.root, second)
+        self.assertFalse(second.exists())
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["config.json", "mailbox.sqlite3"])
+
     def test_absent_source_database_does_not_get_created(self):
         self.source_db.unlink()
         with self.assertRaises((ValueError, OSError, sqlite3.Error)):
