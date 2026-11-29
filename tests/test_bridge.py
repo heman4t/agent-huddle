@@ -1,8 +1,10 @@
 """Behavioral tests: real processes and a temporary durable store, no app mocks."""
 import concurrent.futures
 import json
+import os
 import pathlib
 from contextlib import closing
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -84,6 +86,16 @@ class BridgeTests(unittest.TestCase):
                                       "--id", "one")["state"], "completed")
         self.run_cli("show", "--project", "demo", "--agent", "gemini", "--id", "one", ok=False)
 
+    def test_empty_id_and_reply_to_are_validation_errors(self):
+        for option in ("--id", "--reply-to"):
+            with self.subTest(option=option):
+                options = {"--id": "two", option: ""}
+                result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                                      "--body", "do X once", *[item for pair in options.items() for item in pair],
+                                      ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], "invalid message id")
+        self.assertEqual(self.run_cli("inbox", "--project", "demo", "--agent", "claude"), [])
+
     def test_reply_must_reverse_original_participants(self):
         self.send()
         args = ["send", "--project", "demo", "--id", "reply", "--reply-to", "one",
@@ -100,6 +112,66 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(row["expired"])
         self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "one",
                      "--state", "received", ok=False)
+
+    def test_queued_message_can_be_rejected_and_expired_unclaimed_body_retires(self):
+        for ident in ("fresh", "reject", "recent", "ignored"):
+            self.send(ident, ttl="3600" if ident == "fresh" else "1")
+        time.sleep(1.1)
+        for ident in ("fresh", "reject"):  # Rejection needs no claim, expired or not.
+            self.assertEqual(self.run_cli("ack", "--project", "demo", "--agent", "claude",
+                                          "--id", ident, "--state", "failed")["state"], "failed")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            self.assertEqual(db.execute("SELECT agent, state FROM acknowledgments WHERE message_id='reject'")
+                             .fetchall(), [("claude", "failed")])
+            db.execute("UPDATE messages SET expires_at = ? WHERE message_id = 'ignored'",
+                       (time.time() - 86401,))
+        self.run_cli("init")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            self.assertEqual(db.execute("SELECT message_id, state, body FROM messages WHERE state='queued'"
+                                        " ORDER BY message_id").fetchall(),
+                             [("ignored", "queued", ""), ("recent", "queued", "hello")])
+        result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient",
+                              "claude", "--id", "ignored", "--body", "hello", ok=False)
+        self.assertIn("retired", json.loads(result.stderr)["error"])
+
+    def test_non_ascii_output_survives_a_non_utf8_stdout(self):
+        body = "नमस्ते review 🙂"
+        for encoding, ident in (("cp1252", "escaped"), ("utf-8", "readable")):
+            for args in (("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                          "--id", ident, "--body", body),
+                         ("inbox", "--project", "demo", "--agent", "claude")):
+                with self.subTest(encoding=encoding, command=args[0]):
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--root", str(self.root), *args],
+                        capture_output=True, timeout=10, env={**os.environ, "PYTHONIOENCODING": encoding},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    output = result.stdout.decode(encoding)
+                    self.assertEqual(output.isascii(), encoding == "cp1252")
+                    rows = json.loads(output)
+                    self.assertIn(body, [row["body"] for row in (rows if isinstance(rows, list) else [rows])])
+
+    def test_incompatible_existing_layout_is_refused_before_any_write(self):
+        columns = ["project TEXT NOT NULL", "message_id TEXT NOT NULL", "sender TEXT NOT NULL",
+                   "recipient TEXT NOT NULL", "reply_to TEXT", "body TEXT NOT NULL", "created_at REAL NOT NULL",
+                   "expires_at REAL NOT NULL", "state TEXT NOT NULL", "updated_at REAL NOT NULL"]
+        path = self.root / "mailbox.sqlite3"
+        for name, layout in (("reordered", columns[:2] + columns[3:1:-1] + columns[4:]),
+                             ("extra", columns + ["priority INTEGER DEFAULT 0"])):
+            with self.subTest(layout=name):
+                path.unlink(missing_ok=True)
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(f"CREATE TABLE messages ({', '.join(layout)}, PRIMARY KEY (project, message_id),"
+                               " FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id))")
+                for args in (("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                              "--id", "one", "--body", "hello"),
+                             ("inbox", "--project", "demo", "--agent", "codex")):
+                    result = self.run_cli(*args, ok=False)
+                    self.assertIn("incompatible mailbox schema", json.loads(result.stderr)["error"])
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute("SELECT name FROM sqlite_master").fetchall(),
+                                     [("messages",), ("sqlite_autoindex_messages_1",)])
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone(), (0,))
 
     def test_watch_reports_message_without_claiming_it(self):
         self.send()
@@ -167,6 +239,27 @@ class BridgeTests(unittest.TestCase):
                 process.kill()
                 process.communicate()
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX SIGINT delivery")
+    def test_interrupted_watch_reports_json_and_exits_130(self):
+        process = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "--root", str(self.root), "watch", "--project",
+             "demo", "--agent", "claude", "--seconds", "10"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not (self.root / "mailbox.sqlite3").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)  # Inside the watch loop, past interpreter startup.
+            process.send_signal(signal.SIGINT)
+            stdout, stderr = process.communicate(timeout=5)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+        self.assertEqual((process.returncode, stdout), (130, ""), stderr)
+        self.assertEqual(json.loads(stderr), {"error": "interrupted"})
+
     def finish(self, ident, state="completed"):
         for step in ("received", "running", state):
             self.run_cli("ack", "--project", "demo", "--agent", "claude",
@@ -189,6 +282,17 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM acknowledgments").fetchone()[0], 0)
         result = self.run_cli("show", "--project", "demo", "--agent", "codex",
                               "--id", "done", ok=False)
+        self.assertIn("retired", json.loads(result.stderr)["error"])
+
+    def test_repeating_the_terminal_state_stays_harmless_after_retirement(self):
+        self.send()
+        self.finish("one")
+        self.age("one", 86401)
+        self.run_cli("init")
+        base = ["ack", "--project", "demo", "--agent", "claude", "--id", "one", "--state"]
+        row = self.run_cli(*base, "completed")
+        self.assertEqual((row["state"], row["body"]), ("completed", ""))
+        result = self.run_cli(*base, "failed", ok=False)
         self.assertIn("retired", json.loads(result.stderr)["error"])
 
     def test_retention_preserves_recent_finished_and_all_unfinished_work(self):

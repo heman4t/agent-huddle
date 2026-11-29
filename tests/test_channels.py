@@ -80,13 +80,28 @@ class ChannelTests(unittest.TestCase):
         self.send("ambiguous", "engine-x-review", "reader-review", "--session", "a", code=2)
         self.send("v1", "engine-x", "reader")           # existing base route still works
 
+    def test_roster_edit_colliding_with_a_live_seat_neither_bricks_nor_aliases_it(self):
+        self.join("builder", "design", "s1")
+        self.send("w1", "builder-design", "reviewer-design", "--session", "s1")
+        self.config("builder", "reviewer", "artist", "reviewer-design")  # new base named like the seat
+        self.assertEqual(self.cli("channels", "--project", "demo", "--agent", "builder"), [])
+        run = subprocess.run([sys.executable, "-B", "-m", "agent_bridge", "--root", str(self.root), "channels",
+                              "--project", "demo"], env={**os.environ, "PYTHONPATH": str(SRC)},
+                             cwd=self.scratch.name, capture_output=True, text=True, timeout=10)
+        self.assertEqual((run.returncode, json.loads(run.stdout)), (0, []), run.stderr)
+        self.assertIn("design", json.loads(run.stderr)["warning"])
+        for state in ("received", "failed"):  # the new base has no session for the seat's mail
+            self.cli("ack", "--project", "demo", "--agent", "reviewer-design", "--id", "w1", "--state", state, code=2)
+        self.assertEqual(self.join("builder", "design", "s1", cmd="leave"), {"identity": "builder-design", "left": True})
+        self.join("builder", "design", "s1", cmd="leave", code=2)
+
     def test_offline_prompt_and_capabilities_do_not_open_the_mailbox(self):
         result = self.cli("prompt", "--project", "demo", "--channel", "relay", "--agent", "reviewer")
         self.assertIn("reviewer", result["prompt"])
         self.assertIn(str(self.root), result["prompt"])
         self.assertIn("session", result["prompt"])
         join = result["commands"]["reviewer"]["join"]
-        self.assertEqual(join, [sys.executable, "-m", "agent_bridge", "--root", str(self.root.resolve()),
+        self.assertEqual(join, [sys.executable, "-I", "-m", "agent_bridge", "--root", str(self.root.resolve()),
                                 "join", "--project", "demo", "--agent", "reviewer", "--channel", "relay",
                                 "--session", "YOUR_REAL_SESSION_ID"])
         self.assertEqual(json.loads(result["prompt"].split("\n", 1)[1]), result["commands"])

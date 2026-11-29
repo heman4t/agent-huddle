@@ -49,8 +49,8 @@ Acknowledgement does not execute a task. When the reviewer starts, acknowledge `
 | --- | --- | --- |
 | `team-info` / `team-join` | Which bridge belongs to this workspace, and which seat is assigned? | Info reads the descriptor; join claims exactly one seat transactionally. |
 | `capabilities` | What commands does this installed CLI expose? | No mailbox required. |
-| `doctor` | Is this portable store readable and compatible, with valid SQLite and foreign-key checks? | Opens the existing database read-only; no init, migration, or message retirement. Does not prove write permissions or peer liveness. |
-| `channels --project P [--agent BASE]` | Which active channel seats are occupied or waiting? | Normal mailbox startup and retention apply. |
+| `doctor` | Is this portable store readable and compatible, with valid SQLite and foreign-key checks? | Opens the existing database read-only; no init, migration, or message retirement. Does not prove write permissions or peer liveness. Ordinary commands also refuse an incompatible existing layout before writing. |
+| `channels --project P [--agent BASE]` | Which active channel seats are occupied or waiting? A channel whose seats collide with the current roster is skipped with a warning on stderr. | Normal mailbox startup and retention apply. |
 | `prompt --project P --channel C` | What instructions identify this channel for a partner? | No mailbox maintenance. Optional output file for handoff; see help. |
 | `backup --out NEW_DIR` | Can I create and validate a separate portable mailbox snapshot? | Writes only to the explicit new backup destination; contains message data. |
 
@@ -67,10 +67,10 @@ Use a trusted local disk and a new private destination outside the mailbox. Paus
 
 ## Delivery and data lifetime
 
-- Status: queued → received → running → completed or failed; received → failed also allows rejection. Repeating a state is harmless. The actual holder supplies its session ID on channel send/ack. New work and replies stay within their channel.
+- Status: queued → received → running → completed or failed; queued → failed and received → failed also allow rejection, even after expiry. Repeating a state is harmless. The actual holder supplies its session ID on channel send/ack. New work and replies stay within their channel.
 - Retries reuse the same project, message ID, sender, recipient, reply link and body. Changing payload under that ID fails. TTL (default one hour; maximum 24 hours) is never refreshed on retry. No exactly-once guarantee for external work: inspect effects after a crash.
-- Messages are limited to 65,536 UTF-8 bytes. Expired work cannot be claimed or started; running work may finish. Regular mailbox operations retire terminal bodies and acknowledgements after 24 hours; small routing tombstones prevent replay and preserve reply links. Unfinished work is retained even if expired.
-- `watch` shows unexpired queued IDs only and never claims or executes anything. It runs for at most 25 minutes, emitting a given ID once per invocation. Exit 3 means timeout without a notice. Operational failures exit 2; normal success exits 0. CLI arguments and help use argparse; successful operational output is JSON. Capability discovery isn't a host plugin or MCP registration.
+- Messages are limited to 65,536 UTF-8 bytes. Expired work cannot be claimed or started; running work may finish. Regular mailbox operations retire terminal bodies and acknowledgements after 24 hours; small routing tombstones prevent replay and preserve reply links. A never-claimed queued body is retired the same way 24 hours after it expires. Received or running work is retained even if expired.
+- `watch` shows unexpired queued IDs only and never claims or executes anything. It runs for at most 25 minutes, emitting a given ID once per invocation. Exit 3 means timeout without a notice. Operational failures exit 2; an interrupt (Ctrl-C) exits 130; normal success exits 0. CLI arguments and help use argparse; successful operational output is JSON, with non-ASCII text escaped when stdout is not UTF-8. Capability discovery isn't a host plugin or MCP registration.
 
 ## Migration and compatibility
 
