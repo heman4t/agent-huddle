@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import hmac
 from functools import wraps
@@ -85,9 +85,15 @@ def binding(env):
 
 
 class _ExistingMailbox(Mailbox):
-    """Reuse protocol operations without bootstrapping or maintaining other projects."""
+    """Reuse protocol operations without bootstrapping the store."""
     def __init__(self, db, routes):
         self.db, self.routes = db, routes
+
+    def transaction(self):
+        # Retention and the protocol operation share the one write transaction opened by _mail.
+        if not self.db.in_transaction:
+            raise RuntimeError("adapter writes must hold the write transaction")
+        return nullcontext()
 
 
 @contextmanager
@@ -106,11 +112,17 @@ def _mail(bound, *, read_only):
             db.execute("BEGIN")
             # Same read snapshot for checking current holder and retrieving its messages.
             box.require_session(bound.project, bound.identity, bound.session)
+            yield box
         else:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA synchronous=FULL")
-            # The protocol's send/ack implementation checks current holder inside its write transaction.
-        yield box
+            db.execute("PRAGMA secure_delete=ON")  # as the CLI: retired bodies must not linger in free pages
+            # The CLI's 24-hour retention pass (store-wide: it has no project filter), then the
+            # protocol operation, which checks the current holder inside this write transaction.
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                box.retire_finished()
+                yield box
 
 
 def build(env):

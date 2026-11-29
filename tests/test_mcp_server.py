@@ -139,3 +139,23 @@ class TransportTests(unittest.TestCase):
         with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
             self.assertEqual(sorted(db.execute("SELECT identity,session FROM seats WHERE identity LIKE 'reviewer-%'")),
                              [("reviewer-issue-9", "new-chat"), ("reviewer-payroll", "held-chat")])
+
+    def test_mcp_writes_retire_finished_bodies_after_retention(self):
+        from agent_bridge.mcp_server import build
+        send = {**self.settings, "AGENT_BRIDGE_MCP_ALLOW_SEND": "1"}
+        author = build({**send, "BRIDGE_AGENT": "author", "BRIDGE_SESSION": "author-chat"})
+        reviewer = build(send)
+        for server in (author, reviewer):
+            self.call(server, "bridge_join")
+        body = "retire-me " * 2000  # spans overflow pages, which must be scrubbed too
+        self.call(author, "bridge_send", {"recipient_role": "reviewer", "message_id": "m1", "body": body})
+        for state in ("received", "running", "completed"):
+            self.call(reviewer, "bridge_ack", {"message_id": "m1", "state": state})
+        database = self.root/"mailbox.sqlite3"
+        with sqlite3.connect(database) as db:  # 25 hours pass
+            db.execute("UPDATE messages SET updated_at=updated_at-90000")
+        self.call(author, "bridge_send", {"recipient_role": "reviewer", "message_id": "m2", "body": "next"})
+        with sqlite3.connect(database) as db:
+            self.assertEqual(db.execute("SELECT body FROM messages WHERE message_id='m1'").fetchone(), ("",))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM acknowledgments WHERE message_id='m1'").fetchone(), (0,))
+        self.assertNotIn(b"retire-me", database.read_bytes())
