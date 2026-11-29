@@ -1,6 +1,7 @@
 """Workspace discovery tests use independent synthetic projects and disposable mail."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -117,6 +118,18 @@ class DiscoveryTests(unittest.TestCase):
         with patch('pathlib.Path.home', return_value=self.project):
             with self.assertRaisesRegex(ValueError, 'bind'):
                 self.discover()
+
+    def test_inner_store_with_nonportable_name_is_bound_absolute(self):
+        names = ['~mail'] + ([] if os.name == 'nt' else ['mail\\box'])
+        for name in names:
+            with self.subTest(name=name):
+                inner = self.project / name
+                self.mail.rename(inner)
+                result = self.bind(root=inner)
+                self.assertEqual(json.loads(self.marker.read_bytes())['root'], str(inner))
+                self.assertEqual(self.discover(), result)
+                self.marker.unlink()
+                inner.rename(self.mail)
 
     def test_concurrent_publish_is_exclusive_and_same_descriptor_is_idempotent(self):
         def select(channel):

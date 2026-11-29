@@ -71,17 +71,22 @@ def _read(team_file: Path) -> dict:
     return obj
 
 
+def _portable(raw: str) -> bool:
+    """Whether a relative mailbox root means the same location on every host."""
+    # Never interpret ~ as a local user's home in a portable relative binding.
+    # Windows drive-relative, rooted, and backslash traversal are not portable.
+    windows = PureWindowsPath(raw)
+    return not (raw.startswith("~") or "\\" in raw or windows.drive or windows.root or ".." in Path(raw).parts)
+
+
 def _resolve(team_file: Path, obj: dict) -> dict:
     workspace = team_file.parent.parent
     raw = obj["root"]
     if not isinstance(raw, str) or not raw or "\x00" in raw:
         raise ProtocolError("team descriptor needs a nonempty mailbox root")
-    # Never interpret ~ as a local user's home in a portable relative binding.
     path = Path(raw)
     if not path.is_absolute():
-        # Windows drive-relative, rooted, and backslash traversal are not portable.
-        windows = PureWindowsPath(raw)
-        if raw.startswith("~") or "\\" in raw or windows.drive or windows.root or ".." in path.parts:
+        if not _portable(raw):
             raise ProtocolError("team descriptor has an unsafe relative mailbox root")
         root = _plain(workspace / path)
         if not root.is_relative_to(workspace):
@@ -152,6 +157,8 @@ def bind(workspace: Path, root: Path, project: str, default_channel: str | None,
     team_file = directory / _TEAM
     actual = _plain(root)
     stored = actual.relative_to(directory).as_posix() if actual.is_relative_to(directory) else str(actual)
+    if not Path(stored).is_absolute() and not _portable(stored):
+        stored = str(actual)  # A name such as ~mail is valid here but not as a portable relative root.
     obj = {"version": 1, "root": stored, "project": project,
            "default_channel": default_channel, "aliases": aliases}
     resolved = _resolve(team_file, obj)
