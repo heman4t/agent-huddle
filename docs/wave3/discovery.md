@@ -232,6 +232,8 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
   `git worktree repair` from that spelling rewrites the backlink.
 - A worktree still has no `.agent-huddle/join.py` launcher (it is untracked in the main checkout). Use
   `team-info`/`team-join`, the MCP server, or the main checkout's launcher by absolute path.
+- `config.worktree` is read whenever it exists, also when `extensions.worktreeConfig` is off and git ignores the
+  file, so a stale `core.bare = true` left there is refused. The reader never decides whether the extension is on.
 - On Windows the ownership and mode checks are skipped, as for every other discovery check.
 - A worktree that is itself below a shared or foreign-owned ancestor is unaffected: the walk rules are unchanged.
 
