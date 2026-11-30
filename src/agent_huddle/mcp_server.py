@@ -165,7 +165,7 @@ def build(env):
 
     @tool(read)
     def huddle_info() -> dict:
-        """Show this adapter's role, verified feature flags and the owner's project brief (reference data). Does not claim a seat."""
+        """Show this adapter's role, verified feature flags and the project brief (reference data). Does not claim a seat."""
         from .foundation import team_foundation
         return {"version": __version__, "project": bound.project, "role": bound.role,
                 "channel": bound.channel, "last_joined_identity": bound.identity,

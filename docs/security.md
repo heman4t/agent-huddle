@@ -92,8 +92,9 @@ same session. See [PROVIDERS.md](../PROVIDERS.md).
 
 `.agents/huddle/brief.json` is a file anyone who can edit the project can change, including the agents. Agent
 Huddle validates its shape, refuses one that another account owns or may write, and returns it marked as
-reference data. Its routes choose a channel; they grant nothing. Review changes to it as you review any other
-change to the project's instructions.
+reference data. Nothing checks who wrote it, so its `notice` does not call it the owner's, and in a linked
+worktree it is whatever that worktree has checked out. Its routes choose a channel; they grant nothing. Review
+changes to it as you review any other change to the project's instructions.
 
 ## Reporting a problem
 

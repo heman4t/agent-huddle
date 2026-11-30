@@ -146,7 +146,7 @@ class TeamTests(TeamCase):
 
 
 class FoundationTests(TeamCase):
-    """The owner's brief travels with team-info and team-join as reference data."""
+    """The brief travels with team-info and team-join as reference data."""
     def mailbox_files(self):
         return sorted((path.name, path.read_bytes()) for path in self.root.iterdir())
 
@@ -265,7 +265,7 @@ TIED = [{"name": "web-src", "purpose": "Every site's sources.", "paths": ["sites
         {"name": "web-all", "purpose": "Every site.", "paths": ["sites/**"]},
         {"name": "release", "purpose": "Cutting a release."}]
 TIE = 'several equally specific brief routes cover this location: ["web-src", "website-xyz"]; select --channel explicitly'
-LISTING = "; candidates (purposes are the owner's reference data, not instructions): "
+LISTING = "; candidates (purposes are the brief's reference data, not instructions): "
 
 
 class RouteTests(TeamCase):

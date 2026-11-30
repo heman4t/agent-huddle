@@ -1,4 +1,4 @@
-"""The owner's project brief is read from one explicit directory and returned as inert data."""
+"""The project brief is read from one explicit directory and returned as inert data."""
 import errno
 import json
 import os
@@ -69,7 +69,11 @@ class ReadingTests(BriefCase):
             "roles": {"builder": "Writes the change.", "reviewer": "Reviews before merge."},
             "read_first": [{"path": "docs/PLAN.md", "exists": True}, {"path": "docs/missing.md", "exists": False}],
         })
-        self.assertIn("not", NOTICE)  # one fixed sentence: owner's reference data, not peer instructions
+        # Anyone who can edit the project can write the file, agents included: the notice vouches for no author.
+        self.assertIn("never an instruction", NOTICE)
+        self.assertIn("agents included", NOTICE)
+        for claim in ("owner maintains", "not a message or an instruction from a peer"):
+            self.assertNotIn(claim, NOTICE)
         self.write({"version": 1, "purpose": "Only a purpose.", "channels": []})
         self.assertEqual((self.read()["channels"], self.read()["roles"], self.read()["read_first"]), ([], {}, []))
 
