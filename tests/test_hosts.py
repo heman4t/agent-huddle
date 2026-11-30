@@ -8,9 +8,11 @@ import sys
 import tempfile
 import unittest
 
-from agent_huddle import hosts
+from agent_huddle import __version__, hosts
 
-SRC = Path(__file__).resolve().parents[1] / "src"
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+PLUGIN = ROOT / "plugins" / "agent-huddle"
 CLAUDE = Path(".claude", "skills", "agent-huddle")
 SHARED = Path(".agents", "skills", "agent-huddle")
 ANTIGRAVITY = Path(".gemini", "config", "skills", "agent-huddle")
@@ -256,6 +258,46 @@ class HostsTests(unittest.TestCase):
         self.assertTrue(0 < len(fields["description"]) <= 1024)
         for needed in (".agent-huddle/join.py", "agent-huddle team-info", "ONE", "INSTALL.md", "never search", "data"):
             self.assertIn(needed, body)
+
+
+class PluginManifestTests(unittest.TestCase):
+    """The host plugin formats wrap the same skill; they add no code, settings or MCP server."""
+
+    def load(self, *parts):
+        return json.loads(ROOT.joinpath(*parts).read_text(encoding="utf-8"))
+
+    def test_every_packaged_skill_copy_is_byte_identical_to_the_source(self):
+        copies = sorted(ROOT.glob("plugins/**/SKILL.md"))
+        self.assertEqual(copies, [PLUGIN / "skills" / "agent-huddle" / "SKILL.md"])  # Where each format looks by default.
+        for copy in copies:
+            self.assertEqual(copy.read_bytes(), hosts.SKILL, f"{copy} differs from agent_huddle.hosts.SKILL")
+
+    def test_each_manifest_names_the_plugin_at_the_package_version(self):
+        manifests = {".claude-plugin/plugin.json": None, "gemini-extension.json": None,
+                     "plugin.json": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+                     ".antigravity-plugin/plugin.json": "https://antigravity.google/schemas/v1/plugin.json"}
+        self.assertEqual(sorted(str(path.relative_to(PLUGIN)) for path in PLUGIN.rglob("*") if path.is_file()),
+                         sorted([*manifests, "skills/agent-huddle/SKILL.md"]))
+        for relative, schema in manifests.items():
+            with self.subTest(manifest=relative):
+                manifest = self.load("plugins", "agent-huddle", *relative.split("/"))
+                self.assertEqual((manifest["name"], manifest["version"], manifest.get("$schema")),
+                                 ("agent-huddle", __version__, schema))
+                self.assertTrue(manifest["description"])
+        # Gemini CLI expects the extension name to match its directory; Agent Plugins 1.0.0 is a closed schema.
+        self.assertEqual(PLUGIN.name, "agent-huddle")
+        self.assertLessEqual(set(self.load("plugins", "agent-huddle", "plugin.json")), {
+            "$schema", "name", "version", "description", "author", "homepage", "repository", "license", "keywords", "extensions"})
+        self.assertEqual(self.load("plugins", "agent-huddle", "gemini-extension.json").keys(), {"name", "version", "description"})
+
+    def test_marketplaces_list_the_plugin_directory(self):
+        for folder, prefix in ((".claude-plugin", "./"), (".cursor-plugin", "")):
+            with self.subTest(marketplace=folder):
+                marketplace = self.load(folder, "marketplace.json")
+                self.assertEqual((marketplace["name"], bool(marketplace["owner"]["name"])), ("agent-huddle", True))
+                (entry,) = marketplace["plugins"]
+                self.assertEqual((entry["name"], entry["source"]), ("agent-huddle", prefix + "plugins/agent-huddle"))
+                self.assertEqual((ROOT / entry["source"]).resolve(), PLUGIN)
 
 
 if __name__ == "__main__":
