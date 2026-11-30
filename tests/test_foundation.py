@@ -464,7 +464,8 @@ class TrustTests(BriefCase):
                 path.chmod(restored)
         self.assertEqual(self.read()["status"], "present")
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    # The class's own skip applies only after its body has run, and Windows has no os.geteuid.
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root reads any file")
     def test_an_unreadable_brief_is_invalid_not_fatal(self):
         self.write()
         self.file.chmod(0o000)
