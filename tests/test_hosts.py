@@ -259,6 +259,17 @@ class HostsTests(unittest.TestCase):
         for needed in (".agent-huddle/join.py", "agent-huddle team-info", "ONE", "INSTALL.md", "never search", "data"):
             self.assertIn(needed, body)
 
+    def test_install_guide_is_where_the_skill_points_and_pipes_no_download_into_a_shell(self):
+        self.assertIn(b"https://github.com/heman4t/agent-huddle/blob/main/INSTALL.md", hosts.SKILL)
+        guide = (ROOT / "INSTALL.md").read_text(encoding="utf-8")
+        piped = r"\|\s*(sudo\s+)?(sh|bash|zsh|python3?)\b"
+        self.assertRegex("curl -fsSL https://example.invalid/install.sh | sh", piped)
+        for line in guide.splitlines():
+            self.assertNotRegex(line, piped)
+        for needed in ("releases/latest", "SHA256SUMS.txt", "bootstrap.py", "hosts plan", "hosts install --yes",
+                       "--bind-workspace", ".agent-huddle/join.py", "hosts uninstall", "plugins/agent-huddle"):
+            self.assertIn(needed, guide)
+
 
 class PluginManifestTests(unittest.TestCase):
     """The host plugin formats wrap the same skill; they add no code, settings or MCP server."""
