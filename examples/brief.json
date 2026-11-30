@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "purpose": "Run the xyz shop: a public website and the orders API behind it.",
+  "channels": [
+    {
+      "name": "website-xyz",
+      "purpose": "The xyz marketing website: pages, styling and content.",
+      "paths": ["sites/xyz"],
+      "keywords": ["xyz", "website", "landing page"]
+    },
+    {
+      "name": "orders-api",
+      "purpose": "The orders API and its database migrations.",
+      "paths": ["services/orders", "migrations/**"],
+      "keywords": ["orders", "api", "checkout"]
+    },
+    {
+      "name": "release",
+      "purpose": "Cutting, checking and announcing a release."
+    }
+  ],
+  "roles": {
+    "claude": "Integrates the change and keeps the plan current.",
+    "codex": "Reviews code before it is merged.",
+    "gemini": "Researches and reads long documents."
+  },
+  "read_first": ["AGENTS.md", "docs/PLAN.md"]
+}
