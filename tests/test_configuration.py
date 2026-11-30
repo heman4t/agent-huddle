@@ -90,9 +90,12 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_deeply_nested_config_is_a_clean_error(self):
         self.root.mkdir()
-        (self.root / "config.json").write_text('{"version": 1, "projects": ' + "[" * 100000 + "]" * 100000 + "}")
-        self.assertIn("invalid config JSON", self.cli("init", code=2)["error"])
-        self.assertFalse((self.root / "mailbox.sqlite3").exists())
+        # Measured before json, whose own limit differs by version (3.14 parses 100000 levels): one reason everywhere.
+        for depth in (100000, 40):
+            with self.subTest(depth=depth):
+                (self.root / "config.json").write_text('{"version": 1, "projects": ' + "[" * depth + "]" * depth + "}")
+                self.assertEqual("invalid config JSON: nested too deeply", self.cli("init", code=2)["error"])
+                self.assertFalse((self.root / "mailbox.sqlite3").exists())
 
     def test_init_does_not_overwrite_existing_configuration(self):
         self.cli("init", "--project", "sample", "--agents", "a", "b")

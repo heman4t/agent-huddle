@@ -293,9 +293,12 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_deeply_nested_descriptor_is_a_protocol_error(self):
         self.marker.parent.mkdir()
-        self.marker.write_text('[' * 30000 + ']' * 30000)
-        with self.assertRaisesRegex(ValueError, 'nested'):
-            self.discover()
+        # Measured before json, whose own limit differs by version (3.14 parses 30000 levels): one reason everywhere.
+        for depth in (30000, 40):
+            with self.subTest(depth=depth):
+                self.marker.write_text('[' * depth + ']' * depth)
+                with self.assertRaisesRegex(ValueError, 'workspace descriptor is nested too deeply'):
+                    self.discover()
 
     def worktree(self, relative=False, name='lane', inside=False):
         """Hand-build a linked worktree of the project as git writes one, without running git.

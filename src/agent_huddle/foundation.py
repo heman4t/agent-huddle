@@ -12,7 +12,7 @@ import sqlite3
 import stat
 import unicodedata
 
-from .channels import ProtocolError, channel_seats, roster
+from .channels import MAX_NESTING, ProtocolError, channel_seats, nesting, roster
 from .cli import load_configuration, unique_object
 from .discovery import _mode, _private, linked_worktree
 
@@ -25,7 +25,6 @@ _MAX_CHANNELS = 64
 _MAX_ITEMS = 32
 _MAX_TEXT = 2000
 _MAX_NAME = 200
-_MAX_DEPTH = 8  # a valid brief nests four deep: the file, channels, a channel and its paths
 
 
 def brief_directory(registration: dict) -> Path | None:
@@ -95,23 +94,6 @@ def _relative(value, name) -> tuple[str, ...]:
     return parts
 
 
-def _depth(data: bytes) -> int:
-    """The deepest nesting of [ and { outside JSON strings."""
-    depth = deepest = 0
-    quoted = escaped = False
-    for byte in data:
-        if quoted:
-            quoted, escaped = escaped or byte != 0x22, not escaped and byte == 0x5C  # 0x22 ", 0x5C \
-        elif byte == 0x22:
-            quoted = True
-        elif byte in b"[{":
-            depth += 1
-            deepest = max(deepest, depth)
-        elif byte in b"]}":
-            depth -= 1
-    return deepest
-
-
 def _load(directory: Path):
     """The brief's parsed JSON, or None when this workspace has none."""
     path = directory / BRIEF
@@ -133,7 +115,7 @@ def _load(directory: Path):
         data = stream.read(_MAX_BRIEF + 1)
     if len(data) > _MAX_BRIEF:
         raise ProtocolError("brief exceeds 64 KiB")
-    if _depth(data) > _MAX_DEPTH:  # before json, whose recursion limit differs by Python version
+    if nesting(data) > MAX_NESTING:  # a valid brief nests four deep: the file, channels, a channel and its paths
         raise ProtocolError("brief is nested too deeply")
     try:
         obj = json.loads(data.decode("utf-8"), object_pairs_hook=_object)

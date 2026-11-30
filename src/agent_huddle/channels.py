@@ -16,6 +16,28 @@ class ProtocolError(ValueError):
     """An explicit routing, identity, or lifecycle violation."""
 
 
+# A valid brief, config.json or team.json nests at most four deep. Checked before json.loads, whose own
+# limit differs by Python version (3.14 parses 100000 levels), so a deep file is refused for one reason everywhere.
+MAX_NESTING = 8
+
+
+def nesting(data: bytes) -> int:
+    """The deepest nesting of [ and { outside JSON strings."""
+    depth = deepest = 0
+    quoted = escaped = False
+    for byte in data:
+        if quoted:
+            quoted, escaped = escaped or byte != 0x22, not escaped and byte == 0x5C  # 0x22 ", 0x5C \
+        elif byte == 0x22:
+            quoted = True
+        elif byte in b"[{":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif byte in b"]}":
+            depth -= 1
+    return deepest
+
+
 def roster(routes, project):
     if project not in routes:
         raise ProtocolError("unknown project")

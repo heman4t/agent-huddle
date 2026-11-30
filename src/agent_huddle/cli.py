@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
-from .channels import ChannelStore, ProtocolError, channel_seats, parse_seat, prompt, roster
+from .channels import MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting, parse_seat, prompt, roster
 from .diagnostics import _schema
 
 TRANSITIONS = {
@@ -399,12 +399,13 @@ def unique_object(pairs: list[tuple[str, object]]) -> dict:
 
 def load_configuration(root: Path) -> dict[str, frozenset[str]]:
     path = root / "config.json"
+    data = path.read_bytes()
+    if nesting(data) > MAX_NESTING:
+        raise ProtocolError("invalid config JSON: nested too deeply")
     try:
-        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
     except json.JSONDecodeError as error:
         raise ProtocolError(f"invalid config JSON: {error}") from error
-    except RecursionError:
-        raise ProtocolError("invalid config JSON: nested too deeply") from None
     return configuration_routes(value)
 
 
