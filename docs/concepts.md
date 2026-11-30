@@ -85,18 +85,37 @@ case on a case-insensitive disk, say) is refused until `git worktree repair` is 
 
 The **brief** is an optional file the owner writes at `.agents/huddle/brief.json`, next to `.agent-huddle/`. It
 tells agents what the project is for, which channels exist and what each is for, what each role owes the
-team, and which files to read first. `examples/brief.json` is a complete example:
+team, and which files to read first. `examples/brief.json` is a complete example, written for the roster
+`claude`, `codex` and `gemini` of `examples/config.json`; with another roster, change or drop the roles it
+lacks, or the brief is invalid:
 
 ```json
 {
   "version": 1,
   "purpose": "Run the xyz shop: a public website and the orders API behind it.",
   "channels": [
-    {"name": "website-xyz", "purpose": "The xyz marketing website.", "paths": ["sites/xyz"], "keywords": ["xyz", "website"]},
-    {"name": "orders-api", "purpose": "The orders API and its migrations.", "paths": ["services/orders", "migrations/**"]},
-    {"name": "release", "purpose": "Cutting, checking and announcing a release."}
+    {
+      "name": "website-xyz",
+      "purpose": "The xyz marketing website: pages, styling and content.",
+      "paths": ["sites/xyz"],
+      "keywords": ["xyz", "website", "landing page"]
+    },
+    {
+      "name": "orders-api",
+      "purpose": "The orders API and its database migrations.",
+      "paths": ["services/orders", "migrations/**"],
+      "keywords": ["orders", "api", "checkout"]
+    },
+    {
+      "name": "release",
+      "purpose": "Cutting, checking and announcing a release."
+    }
   ],
-  "roles": {"claude": "Integrates the change.", "codex": "Reviews code before it is merged."},
+  "roles": {
+    "claude": "Integrates the change and keeps the plan current.",
+    "codex": "Reviews code before it is merged.",
+    "gemini": "Researches and reads long documents."
+  },
   "read_first": ["AGENTS.md", "docs/PLAN.md"]
 }
 ```

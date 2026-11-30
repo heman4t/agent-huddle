@@ -93,6 +93,11 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(command=title):
                 self.assertEqual([option for option in options if option not in sections[title]], [])
 
+    def test_the_brief_concepts_shows_is_the_shipped_example(self):
+        concepts = (ROOT / "docs" / "concepts.md").read_text(encoding="utf-8")
+        (shown,) = re.findall(r"`examples/brief\.json` is a complete example.*?:\n\n```json\n(.*?)```", concepts, re.S)
+        self.assertEqual(json.loads(shown), json.loads((ROOT / "examples" / "brief.json").read_text(encoding="utf-8")))
+
     def test_the_changelog_starts_with_this_version(self):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertEqual(re.search(r"(?m)^## \[?([0-9][^\]\s]*)", changelog)[1], __version__)
