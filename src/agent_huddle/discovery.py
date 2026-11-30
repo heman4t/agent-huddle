@@ -236,16 +236,24 @@ def _marker(directory: Path) -> Path:
 
 def discover(workspace: Path) -> dict:
     """Stop at the closest descriptor even if broken; never silently pick a parent."""
+    start = None
     for directory, boundary in _scope(workspace):
+        start = start or directory
         team_file = _marker(directory)
         if team_file.exists():
             return _resolve(team_file, _read(team_file))
         # A fresh linked worktree lacks the untracked .agent-huddle/; without its own, use its main checkout's.
         linked = linked_worktree(directory) if boundary else None
         if linked is not None:
-            team_file = _marker(linked[1])
-            if team_file.exists():
-                return {**_resolve(team_file, _read(team_file)), "via_worktree": str(linked[0])}
+            # Walk the same subdirectory of the main checkout (its closest existing part) as discover() walks it there.
+            # That walk ends at the main checkout's .git at the latest and follows no gitfile.
+            mirror = linked[1] / start.relative_to(directory)
+            while not mirror.is_dir():
+                mirror = mirror.parent
+            for candidate, _ in _scope(mirror):
+                team_file = _marker(candidate)
+                if team_file.exists():
+                    return {**_resolve(team_file, _read(team_file)), "via_worktree": str(linked[0])}
     raise ProtocolError("no workspace team binding; ask the owner to run bind with the existing mailbox root and project")
 
 

@@ -17,7 +17,8 @@ main checkout's team when the worktree has no descriptor of its own:
 - The result is the main checkout's binding, with one extra field: `"via_worktree": "<worktree root>"`. The field is
   present only when the binding was reached through a linked worktree. A plain repository or an unversioned tree
   returns exactly what it returned before, without the field. Read it with `.get("via_worktree")`.
-- `team_file` names the main checkout's `.agent-huddle/team.json`.
+- `team_file` names the main checkout's `.agent-huddle/team.json`, or a nested binding inside the main checkout:
+  a subdirectory of the worktree gets the same binding as the same subdirectory of the main checkout (see below).
 - A relative mailbox root (for example `.huddle`) resolves against the main checkout, never against the worktree.
 - A worktree that has its own `.agent-huddle/team.json` still uses it, as before.
 - `team-bind` is unchanged: run from a worktree, it binds the worktree itself.
@@ -79,6 +80,28 @@ $ agent-huddle team-info
 [exit 0]
 ```
 
+A nested binding inside the main checkout applies to the same subdirectory of every worktree. Here `web/` was bound
+before `git init`, the root afterwards, and `web/index.html` is tracked:
+
+```console
+$ agent-huddle --root .huddle init --project app --agents planner reviewer
+{"ready": true, "root": "/work/mono/.huddle", "protocol_version": 1, "retention": {"retired_messages": 0, "removed_acknowledgments": 0}}
+$ (cd web) agent-huddle --root /work/mono/.huddle team-bind --project app --default-channel web
+{"root": "/work/mono/.huddle", "project": "app", "aliases": {}, "default_channel": "web", "team_file": "/work/mono/web/.agent-huddle/team.json"}
+$ agent-huddle --root .huddle team-bind --project app --default-channel api
+{"root": "/work/mono/.huddle", "project": "app", "aliases": {}, "default_channel": "api", "team_file": "/work/mono/.agent-huddle/team.json"}
+$ git worktree add -q ../mono-lane
+$ (cd /work/mono/web) agent-huddle team-info
+{"root": "/work/mono/.huddle", "project": "app", "aliases": {}, "default_channel": "web", "team_file": "/work/mono/web/.agent-huddle/team.json"}
+[exit 0]
+$ (cd /work/mono-lane/web) agent-huddle team-info
+{"root": "/work/mono/.huddle", "project": "app", "aliases": {}, "default_channel": "web", "team_file": "/work/mono/web/.agent-huddle/team.json", "via_worktree": "/work/mono-lane"}
+[exit 0]
+$ (cd /work/mono-lane) agent-huddle team-info
+{"root": "/work/mono/.huddle", "project": "app", "aliases": {}, "default_channel": "api", "team_file": "/work/mono/.agent-huddle/team.json", "via_worktree": "/work/mono-lane"}
+[exit 0]
+```
+
 A worktree of a repository that has no binding:
 
 ```console
@@ -118,7 +141,14 @@ that directory has no `.agent-huddle/team.json` and its `.git` is a regular file
    `..` steps. Each pointer is normalised lexically and compared with the operating system's resolution of the
    same path; any difference is refused. The macOS `/tmp` and `/var` aliases stay allowed, as elsewhere.
 
-Then the main checkout's `.agent-huddle/` gets the same marker, ownership and field checks as any descriptor.
+Then discovery takes the directory it started from, relative to the worktree root, and maps it into the main checkout
+(`<worktree>/web/deep` becomes `<main>/web/deep`). If that directory does not exist in the main checkout, it uses its
+closest existing parent there. From that directory it walks up exactly as discovery walks in the main checkout: the
+same symlink, marker, ownership and field checks, the same stop below a directory another account may write, and the
+same stop at a `.git`. The first descriptor found wins. The walk ends at the main checkout root at the latest (its
+`.git` is a directory), and it never follows another gitfile, so nothing outside that one main checkout is read. A
+nested repository inside the main checkout with no binding of its own therefore ends the walk with
+`no workspace team binding`, exactly as it does in the main checkout.
 
 Refused, each with `invalid linked worktree binding`: a backlink that names another worktree, a commondir that names
 anything other than `<main>/.git`, a missing entry, commondir or backlink, a malformed, multi-line or oversized
@@ -174,6 +204,10 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
 - `test_linked_worktree_discovers_the_main_checkouts_team`: absolute and relative; result equals the main binding plus
   `via_worktree`; relative root at main; nothing written in the worktree.
 - `test_refused_worktree_never_falls_back_to_the_main_team`: every refusal case, with main bound.
+- `test_worktree_subdirectory_gets_the_same_binding_as_in_the_main_checkout`: a nested binding in the main checkout
+  reached from the matching worktree subdirectory and from a deeper one that exists only in the worktree; sibling
+  subdirectories and the worktree root get the main root binding; a nested repository with no binding stops the walk
+  in the worktree as it does in the main checkout.
 - `test_worktree_own_descriptor_wins_and_bind_targets_the_worktree`.
 - `test_unbound_main_checkout_and_plain_trees_behave_as_before`.
 - `test_team_join_from_a_linked_worktree_joins_the_main_team`.
@@ -198,6 +232,7 @@ tested: removing any one of them makes a test fail.
 
 - README.md line 19 ("Discovery stops at the nearest Git worktree boundary") should say that a linked worktree with
   no binding of its own uses the main checkout's (read from its `.git` file without running git, refused on any
-  mismatch), and that the result then carries `via_worktree`.
+  mismatch), that a subdirectory of the worktree gets the binding of the same subdirectory of the main checkout, so
+  nested bindings apply in every worktree, and that the result then carries `via_worktree`.
 - docs/ALTERNATIVES.md line 20 ("Gap: each linked worktree needs its own bind"), lines 88-89 (the suggestion) and
   line 114 (the open question) are now answered: adopted, read-only and fail-closed, bind unchanged.

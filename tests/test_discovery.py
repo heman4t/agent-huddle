@@ -396,6 +396,26 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertEqual(self.discover(lane)['team_file'], str(self.marker))
                 self.assertFalse((lane / '.agent-huddle').exists())
 
+    def test_worktree_subdirectory_gets_the_same_binding_as_in_the_main_checkout(self):
+        result = self.bind()
+        web = self.project / 'web'
+        (web / '.agent-huddle').mkdir(parents=True)
+        (web / '.agent-huddle' / 'team.json').write_text(json.dumps(
+            {**json.loads(self.marker.read_bytes()), 'root': str(self.mail), 'default_channel': 'web'}))
+        nested = self.discover(web)
+        self.assertEqual(nested['team_file'], str(web / '.agent-huddle' / 'team.json'))
+        (self.project / 'vendored' / '.git').mkdir(parents=True)  # a nested repository with no binding of its own
+        lane, _ = self.worktree()
+        for path in ('web', 'web/deep', 'api', 'src', 'vendored'):
+            (lane / path).mkdir(parents=True, exist_ok=True)
+        for path, expected in (('web', nested), ('web/deep', nested), ('api', result), ('src', result), ('.', result)):
+            with self.subTest(path=path):
+                self.assertEqual(self.discover(lane / path), {**expected, 'via_worktree': str(lane)})
+        # The same walk as in the main checkout: it stops at the nested repository there too.
+        for start in (self.project / 'vendored', lane / 'vendored'):
+            with self.subTest(start=start), self.assertRaisesRegex(ValueError, 'no workspace team binding'):
+                self.discover(start)
+
     def test_refused_worktree_never_falls_back_to_the_main_team(self):
         self.bind()
         for case, lane in self.broken_worktrees():
