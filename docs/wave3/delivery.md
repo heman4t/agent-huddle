@@ -137,9 +137,20 @@ already said is that user's business.
   ```
 - A missing file means "never printed". An unreadable, malformed or oversized (over 256 bytes) file, or one whose
   time lies in the future, makes the line print, and the file is rewritten.
-- The file is opened with `O_NOFOLLOW | O_NONBLOCK` and checked with `fstat`. Anything that is not a regular file
-  (a FIFO, a device, a directory) counts as malformed and is never read or waited on: the line prints and the entry
-  is replaced atomically by a regular file. Captured, after `rm $STATE; mkfifo $STATE`:
+- A directory at the file's place is refused with a JSON error and exit 2, with nothing on stdout: `os.replace`
+  cannot put a file over a directory, so printing first would repeat the line on every call and never record it.
+  The same holds for something other than a directory where `agent-huddle/` or `notices/` belongs (nothing could be
+  written into it). The owner removes the entry; nothing here deletes it. Captured, after `rm $STATE; mkdir $STATE`:
+
+  ```text
+  $ agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 300
+  {"error": "refusing a directory in the notices --cooldown state: $XDG_STATE_HOME/agent-huddle/notices/15b1d4cc...89a9.json"}
+  exit=2                                                   (the same on every call; nothing on stdout)
+  ```
+- The file is opened with `O_NOFOLLOW | O_NONBLOCK` and checked with `fstat`. Any other entry that is not a regular
+  file (a FIFO, a device, a socket) counts as malformed and is never read or waited on: the line prints and the
+  entry is replaced atomically by a regular file. A regular file with bad content keeps the same rule: print and
+  rewrite. Captured, after `rm $STATE; mkfifo $STATE`:
 
   ```text
   prw-r--r--                                               (ls -l $STATE)
@@ -232,6 +243,9 @@ every `OSError` (https://docs.python.org/3/library/pathlib.html, "Querying file 
 `os.lstat`/`os.stat` themselves and treat only `FileNotFoundError` as "nothing there"; an unsearchable `agent-huddle/`
 or mailbox parent is an error (exit 2) on every version, never "no symlink" or "a root that does not exist". The test
 runs natively and with those four methods given the 3.14 behaviour through `unittest.mock`.
+`test_an_entry_record_could_not_replace_or_write_into_is_refused` (a directory at the file's place, a file at
+`notices/`'s) and a directory case in `tests/test_huddle.py::test_unusable_cooldown_state_speaks_and_is_rewritten_but_a_symlink_is_refused`
+(exit 2, nothing on stdout, the directory left in place, then the line once it is removed).
 
 **Finding outside this lane.** `notices` is not strictly read-only on the store today, and was not in 0.4.0 either:
 it opens the store through `Mailbox()`, which creates a missing store and runs the 24-hour retention pass

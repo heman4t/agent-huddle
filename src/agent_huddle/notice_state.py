@@ -77,13 +77,19 @@ def _inside(directory: Path, root: Path) -> bool:
 
 
 def _refuse_unsafe(path: Path) -> None:
-    """No symlink anywhere in the state, and no directory another account owns or may write (the team-file rule)."""
-    found = {part: _status(part, follow=False) for part in (path.parent.parent, path.parent, path)}
-    for part, status in found.items():
-        if status is not None and stat.S_ISLNK(status.st_mode):
+    """No symlink anywhere in the state, no directory another account owns or may write (the team-file rule), and
+    nothing record() could not replace or write into: a directory at the file's place, a non-directory at a directory's.
+    """
+    for part in (path.parent.parent, path.parent, path):
+        status = _status(part, follow=False)
+        if status is None:
+            continue
+        if stat.S_ISLNK(status.st_mode):
             raise ProtocolError(f"refusing a symlink in the notices --cooldown state: {part}")
-    for part in (path.parent.parent, path.parent):
-        if found[part] is not None:
+        if stat.S_ISDIR(status.st_mode) != (part != path):
+            kind = "directory" if part == path else "non-directory"
+            raise ProtocolError(f"refusing a {kind} in the notices --cooldown state: {part}")
+        if part != path:
             _owned(part, "the notices --cooldown state directory")
 
 
@@ -93,8 +99,8 @@ def due(path: Path, marker: list[int], cooldown: float, now: float) -> bool:
     The marker is [st_dev, st_ino, rowid]: the database file's identity and the seat's newest message.
 
     A missing file means never printed. An unreadable, malformed or oversized one is due too, and so is
-    anything but a regular file (a FIFO is never waited on): when in doubt the hook speaks, and record()
-    then replaces it.
+    anything else record() can replace (a FIFO is never waited on): when in doubt the hook speaks, and
+    record() then replaces it. A directory, which it cannot replace, is refused before anything prints.
     """
     _refuse_unsafe(path)
     try:

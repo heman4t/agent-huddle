@@ -475,6 +475,14 @@ class HuddleTests(unittest.TestCase):
                 self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, line, ""))
                 self.assertEqual(set(json.loads(state.read_text())), {"marker", "printed_at"})
                 self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, "", ""))
+        state.unlink()
+        state.mkdir()  # os.replace cannot put a file over a directory: refused, never printed and then failed
+        code, out, err = self.notices_text("claude", "--cooldown", "300")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("refusing a directory", json.loads(err)["error"])
+        self.assertTrue(state.is_dir())
+        state.rmdir()
+        self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, line, ""))
         if os.name == "nt":
             return
         state.unlink()

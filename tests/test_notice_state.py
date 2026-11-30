@@ -177,6 +177,19 @@ class NoticeStateTests(unittest.TestCase):
             record(path, marker, 1.0)
             self.assertFalse(due(path, marker, 300, 1.0))
 
+    def test_an_entry_record_could_not_replace_or_write_into_is_refused(self):
+        path = self.path()
+        path.mkdir(parents=True)  # os.replace cannot put a file over a directory
+        for call in (lambda: due(path, 1, 300, 1.0), lambda: record(path, 1, 1.0)):
+            with self.assertRaisesRegex(ProtocolError, "refusing a directory"):
+                call()
+        self.assertTrue(path.is_dir())
+        path.rmdir()
+        path.parent.rmdir()
+        path.parent.write_text("")  # a file where the notices/ directory belongs
+        with self.assertRaisesRegex(ProtocolError, "refusing a non-directory"):
+            due(path, 1, 300, 1.0)
+
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_record_is_private_and_atomic(self):
         path = self.path()
