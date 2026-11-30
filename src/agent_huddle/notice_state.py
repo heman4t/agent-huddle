@@ -7,6 +7,7 @@ holds one back until new mail arrives or the cooldown passes.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -32,12 +33,18 @@ def state_file(root: Path, project: str, agent: str) -> Path:
     if not Path(base).is_absolute():
         raise ProtocolError("the notices --cooldown state directory must be absolute (XDG_STATE_HOME or LOCALAPPDATA)")
     directory = Path(base, "agent-huddle", "notices")
+    # A symlink loop is found here, not left to Path.resolve(): that raises RuntimeError for one up to Python 3.12
+    # and, from 3.13, nothing in non-strict mode. os.stat follows every link and fails with ELOOP on each version.
     try:
-        root = root.resolve()
-        inside = _inside(directory.resolve(), root)
-    except RuntimeError as error:  # a symlink loop on Python 3.10-3.12; later versions raise OSError or none
-        raise ProtocolError(f"the notices --cooldown state directory cannot be resolved: {error}") from None
-    if inside:
+        os.stat(directory)
+    except FileNotFoundError:
+        pass  # record() creates it
+    except OSError as error:
+        if error.errno != errno.ELOOP and getattr(error, "winerror", None) != 1921:  # ERROR_CANT_RESOLVE_FILENAME
+            raise
+        raise ProtocolError(f"the notices --cooldown state directory is in a symlink loop: {directory}") from None
+    root = root.resolve()
+    if _inside(directory.resolve(), root):
         raise ProtocolError("the notices --cooldown state directory must be outside the mailbox root")
     key = json.dumps([str(root), project, agent]).encode("utf-8")
     return directory / (hashlib.sha256(key).hexdigest() + ".json")

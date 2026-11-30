@@ -1,14 +1,42 @@
 """Caller-side cooldown state for `notices --text --cooldown`: location, naming, refusals, atomic private writes."""
+from contextlib import redirect_stderr, redirect_stdout
+import errno
+import io
 import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from agent_huddle.channels import ProtocolError
+from agent_huddle.cli import entrypoint
 from agent_huddle.notice_state import due, record, state_file
+
+
+def cli(*argv):
+    """The CLI in this process, so a test can stand in another Python version's pathlib."""
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(sys, "argv", ["agent-huddle", *argv]), redirect_stdout(out), redirect_stderr(err):
+        code = entrypoint()
+    return code, out.getvalue(), err.getvalue()
+
+
+def resolve_until_312(path, strict=False):
+    """Path.resolve() on 3.10-3.12: a symlink loop raises RuntimeError, strict or not."""
+    try:
+        os.stat(os.path.realpath(path))
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise RuntimeError(f"Symlink loop from {error.filename!r}") from None
+    return type(path)(os.path.realpath(path, strict=strict))
+
+
+def resolve_from_313(path, strict=False):
+    """Path.resolve() from 3.13 is os.path.realpath(): a loop raises nothing unless strict."""
+    return type(path)(os.path.realpath(path, strict=strict))
 
 
 class NoticeStateTests(unittest.TestCase):
@@ -57,6 +85,23 @@ class NoticeStateTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(variant / "state")}):
             with self.assertRaisesRegex(ProtocolError, "outside the mailbox root"):
                 self.path()
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_symlink_loop_in_the_state_location_is_a_json_error_on_every_python(self):
+        loop = self.top / "loop"
+        loop.symlink_to(loop)
+        root = ("--root", str(self.root))
+        self.assertEqual(cli(*root, "init", "--project", "demo", "--agents", "builder", "reviewer")[0], 0)
+        self.assertEqual(cli(*root, "send", "--project", "demo", "--sender", "builder", "--recipient", "reviewer",
+                             "--id", "one", "--body", "hello")[0], 0)
+        for name, resolve in (("3.10-3.12", resolve_until_312), ("3.13+", resolve_from_313)):
+            with self.subTest(resolve=name), mock.patch.object(Path, "resolve", resolve), \
+                    mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(loop)}):
+                with self.assertRaisesRegex(ProtocolError, "symlink loop"):
+                    self.path()
+                code, out, err = cli(*root, "notices", "--project", "demo", "--agent", "reviewer", "--text", "--cooldown", "300")
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertIn("symlink loop", json.loads(err)["error"])
 
     @unittest.skipUnless(os.name == "nt", "LOCALAPPDATA is the Windows location")
     def test_windows_location_is_local_app_data(self):

@@ -94,8 +94,8 @@ $ XDG_STATE_HOME=$PWD/MAIL/state agent-huddle --root ./mail notices --project de
 exit=2
 $ ln -s loop loop
 $ XDG_STATE_HOME=$PWD/loop agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 300
-{"error": "the notices --cooldown state directory cannot be resolved: Symlink loop from '$PWD/loop/agent-huddle/notices'"}
-exit=2                                     (Python 3.10-3.12 raise RuntimeError here; it is now this JSON error)
+{"error": "the notices --cooldown state directory is in a symlink loop: $PWD/loop/agent-huddle/notices"}
+exit=2                                     (nothing on stdout, the same on Python 3.10-3.14)
 
 $ agent-huddle notices --help
   --cooldown SECONDS  with --text: repeat the line only for new mail or after
@@ -152,6 +152,10 @@ already said is that user's business.
   ```
 - A symlinked `agent-huddle/` or `notices/` directory or a symlinked state file is refused with a clear error and
   exit 2, with nothing on stdout. (`~/.local/state` itself may be a symlink; dotfile setups do that.)
+- A symlink loop anywhere in the state location is found by `os.stat` of the state directory (`ELOOP`, or Windows
+  error 1921) before the store opens, and refused the same way. It is not left to `Path.resolve()`, which raises
+  `RuntimeError` for a loop up to Python 3.12 and, from 3.13, nothing in non-strict mode
+  (https://docs.python.org/3/library/pathlib.html#pathlib.Path.resolve, "Changed in version 3.13").
 - An existing `agent-huddle/` or `notices/` directory that another account owns, or that another account may write,
   is refused the same way (exit 2, nothing on stdout, nothing written). The rule is the one team files use, through
   the same function (`discovery._owned`): owned by the caller, never writable by others, and writable by the group
@@ -216,6 +220,11 @@ system), `test_a_state_directory_another_account_owns_or_may_write_is_refused` a
 `[st_dev, st_ino, rowid]` rules in `test_due_unless_the_same_marker_was_said_inside_the_cooldown`
 (`tests/test_notice_state.py`); `test_a_symlink_loop_in_the_state_location_is_the_usual_json_error`
 (`tests/test_huddle.py`). Each was seen to fail before its fix.
+
+Round-4 review fixes added, in `tests/test_notice_state.py` (each seen to fail before its fix):
+`test_a_symlink_loop_in_the_state_location_is_a_json_error_on_every_python` runs `state_file` and the CLI in-process
+under both `Path.resolve()` behaviours (3.10-3.12 and 3.13+, the one not native to the runner stood in with
+`unittest.mock`), and expects exit 2, the JSON error and nothing on stdout from each.
 
 **Finding outside this lane.** `notices` is not strictly read-only on the store today, and was not in 0.4.0 either:
 it opens the store through `Mailbox()`, which creates a missing store and runs the 24-hour retention pass
