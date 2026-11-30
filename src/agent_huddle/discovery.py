@@ -149,8 +149,12 @@ def _not_bare(common: Path) -> None:
             data = inp.read(_MAX_CONFIG + 1)
         if len(data) > _MAX_CONFIG:
             raise ProtocolError(f"repository config exceeds 64 KiB: {path}")
+        if data[:1] == b"\xef" and data[:3] != b"\xef\xbb\xbf":  # git skips a whole UTF-8 BOM and refuses part of one
+            raise ProtocolError(f"repository config starts with part of a UTF-8 byte order mark: {path}")
         core = False
-        for line in data.decode("utf-8-sig").split("\n"):  # git skips a UTF-8 BOM at the start of a config file
+        # Git config is bytes, in any encoding: an undecodable byte (a Latin-1 user.name, say) stays one unmatched
+        # character, and only ASCII can spell core.bare.
+        for line in data.decode("utf-8-sig", "surrogateescape").split("\n"):
             line = line.strip(" \t\r")  # git's spaces; str.strip() would also drop \v, \f and Unicode spaces
             header = _HEADER.fullmatch(line) if line.startswith("[") else None
             # Continued lines, includes and anything else this reader cannot place could hide core.bare.

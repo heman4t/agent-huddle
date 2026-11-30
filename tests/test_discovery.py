@@ -444,7 +444,9 @@ class DiscoveryTests(unittest.TestCase):
         config, extra = self.project / '.git' / 'config', self.project / '.git' / 'config.worktree'
         accepted = (b'[core]\n\tbare = false\n\tbarely = 3\n', b'[Core] ; c\n\tBARE=Off # c\n[core "x"]\n\tbare = true\n[core.y]\n\tbare\n',
                     b'[core]\r\n\tbare = no\r\n[remote "o"]\n\turl = /x\n\tfetch = +refs/*:refs/*\n',
-                    b'\xef\xbb\xbf[core]\n\tbare = false\n')  # git skips a UTF-8 BOM at the start, as Notepad writes it
+                    b'\xef\xbb\xbf[core]\n\tbare = false\n',  # git skips a UTF-8 BOM at the start, as Notepad writes it
+                    # git config is bytes: a Latin-1 name, or any byte in a comment, leaves core.bare as plain as before.
+                    b'[user]\n\tname = Jos\xe9\n[core]\n\tbare = false\n# \xff\n')
         for text in accepted:
             with self.subTest(text=text):
                 config.write_bytes(text)
@@ -452,7 +454,8 @@ class DiscoveryTests(unittest.TestCase):
         refused = {
             'bare = true': (b'[core]\n\tbare = true\n', 'bare repository'),
             'bare = true after a BOM': (b'\xef\xbb\xbf[core]\n\tbare = true\n', 'bare repository'),
-            'a partial BOM': (b'\xef\xbb[core]\n\tbare = false\n', 'utf-8'),
+            'a partial BOM': (b'\xef\xbb[core]\n\tbare = false\n', 'byte order mark'),  # git refuses one too
+            'a partial BOM on its own line': (b'\xef\n[core]\n\tbare = false\n', 'byte order mark'),
             'bare alone means true': (b'[core]\n\tbare\n', 'bare repository'),
             'a later true': (b'[core]\n\tbare = false\n[core]\n\tbare = yes\n', 'bare repository'),
             'core.bare unset': (b'[core]\n\tfilemode = true\n', 'core.bare'),
@@ -467,7 +470,7 @@ class DiscoveryTests(unittest.TestCase):
             'a key on the header line': (b'[core] bare = true\n\tbare = false\n', 'core.bare'),
             'include': (b'[core]\n\tbare = false\n[include]\n\tpath = more\n', 'core.bare'),
             'includeIf': (b'[core]\n\tbare = false\n[includeIf "gitdir:/x/"]\n\tpath = more\n', 'core.bare'),
-            'not UTF-8': (b'[core]\n\tbare = false\n# \xff\n', 'utf-8'),
+            'a non-UTF-8 byte in the key': (b'[core]\n\tbare\xe9 = 1\n\tbare = false\n', 'core.bare'),
             'over 64 KiB': (b'[core]\n\tbare = false\n' + b'#' * 65536 + b'\n', '64 KiB'),
         }
         for case, (text, reason) in refused.items():
