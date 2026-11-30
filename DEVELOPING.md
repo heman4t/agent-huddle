@@ -1,17 +1,70 @@
 # Develop and reproduce a handoff
 
-Use a separate checkout and disposable mailbox. The core is src/agent_huddle/cli.py, with diagnostics and snapshot helpers alongside it. The source entry point is huddle.py; `python3 huddle.py capabilities` needs no installation. bootstrap.py installs the wheel and writes a per-agent operating context. bundle.py verifies and packages the source and built distributions.
+Use a separate checkout and a disposable mailbox. Never point a test or an experiment at a live mailbox. The
+source entry point is `huddle.py`; `python3 huddle.py capabilities` needs no installation. `bootstrap.py`
+installs the wheel and writes a per-agent operating context. `bundle.py` verifies and packages the source and
+built distributions.
 
-From the source or extracted ZIP, run:
+## Modules
+
+| File | Holds |
+| --- | --- |
+| `src/agent_huddle/cli.py` | The mailbox (`Mailbox`), the message protocol, retention, and every CLI command. |
+| `src/agent_huddle/channels.py` | Rosters, channel seats, joining and leaving, `channels` and `prompt`. |
+| `src/agent_huddle/discovery.py` | Finding and writing a workspace binding, linked git worktrees. |
+| `src/agent_huddle/team.py` | `team-join`: channel selection and taking a seat in one transaction. |
+| `src/agent_huddle/foundation.py` | The brief, its routes and the `foundation` block. |
+| `src/agent_huddle/notice_state.py` | The caller-side state of `notices --cooldown`. |
+| `src/agent_huddle/hosts.py` | `hosts plan|install|uninstall` and the user-level skill text (`SKILL`). |
+| `src/agent_huddle/diagnostics.py`, `snapshot.py` | `doctor` and `backup`. |
+| `src/agent_huddle/mcp_server.py` | The optional MCP adapter. |
+| `bootstrap.py` | Verified install, the workspace launcher (`LAUNCHER`) and the project skill (`BOUND_SKILL`). |
+
+The SQLite indexes are still named `bridge_*`, from the project's first name. Renaming them would change the
+mailbox format for no gain, so they stay.
+
+## Build and test
+
+From the source or the extracted ZIP:
 
 ```sh
 uv build --offline --no-cache
 PYTHONPATH=src python3 -B -m unittest discover -s tests -v
-python3 bundle.py --output /absolute/path/agent-huddle-0.4.0-release.zip
+python3 bundle.py --output /absolute/path/agent-huddle-0.5.0-release.zip
 ```
 
-Use uv with its compatible 0.13 build backend or make the declared build dependency available offline. The wheel needs only Python and SQLite. Build before testing: the bootstrap tests exercise the real wheel. After source changes rebuild before shipping; bundle.py rejects differences between source and built artifacts. Include only reviewed source, public guides, examples and tests. Never add a runtime environment, generated context, mailbox, snapshot, or machine-specific prompt to a release.
+Use uv with its compatible 0.13 build backend, or make the declared build dependency available offline. The
+wheel needs only Python and SQLite. Build before testing: the bootstrap and documentation tests use the real
+wheel in `dist/`. After source changes rebuild before shipping; `bundle.py` rejects differences between source
+and built artifacts.
 
-When changing the MCP adapter, run the suite in an environment with the declared MCP extra installed so the transport tests actually execute. Core-only environments explicitly skip these tests. PROVIDERS.md covers the supported client transports and the remaining checks that need a real account.
+When changing the MCP adapter, run the suite in an environment with the `mcp` extra installed, so the
+transport tests run; core-only environments skip them. PROVIDERS.md covers the client transports and the checks
+that need a real account.
 
-Before distribution, extract the ZIP to a fresh directory, run the installer twice, check the emitted commands from outside the source tree, and verify a channel lifecycle in a disposable root. A local simulation is not proof that a live agent host will wake up or that a peer is connected.
+The documents are tested too (`tests/test_docs.py`): the README quickstart and the tutorial run in a temporary
+home, `docs/commands.md` must show every command and option of the real `--help`, every relative link must
+resolve, and no tracked file may contain a machine path. Change the documentation with the code.
+
+## Adding a file
+
+Two hand-kept lists decide what ships, and `tests/test_bootstrap.py` (`ReleaseListTests`) fails until a new
+tracked file is in both: `SOURCE` in `bundle.py`, and `source-include` in `pyproject.toml` (the package, the
+readme, the licence and `pyproject.toml` itself are included by uv). Only `.github/` and `.gitignore` stay
+behind. Never add a runtime environment, a generated context, a mailbox, a snapshot or a machine-specific
+prompt to a release.
+
+## Release checklist
+
+1. Set the version in `pyproject.toml`, `src/agent_huddle/__init__.py`, `bootstrap.py`, `bundle.py`, the four
+   plugin manifests under `plugins/agent-huddle/`, the wheel name in `tests/test_bootstrap.py`, and the
+   quickstart in `README.md` and `docs/tutorial.md`. `test_one_version_everywhere` and the plugin tests check
+   most of them.
+2. Add the release to `CHANGELOG.md` (its first heading must be the version) and to `docs/upgrading.md`.
+3. If the launcher or the project skill changed, keep the previous release's bytes recognised in `bootstrap.py`
+   so a rebind replaces them, with a test.
+4. `uv build --no-cache`, run the whole suite, then `bundle.py`.
+5. Extract the ZIP to a fresh directory, run the installer twice, run the emitted commands from outside the
+   source tree, and go through a channel lifecycle in a disposable root. A local run does not prove that a live
+   host wakes up or that a peer is connected.
+6. Tag the release and attach the ZIP and its `SHA256SUMS.txt`.

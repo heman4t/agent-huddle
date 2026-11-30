@@ -11,7 +11,7 @@ A coding agent with command access to the **same local disk and OS account** usu
    python -c "from pathlib import Path; import subprocess,sys; w,=Path('dist').glob('agent_huddle-*-py3-none-any.whl'); subprocess.check_call([sys.executable,'-m','pip','install',str(w.resolve())+'[mcp]'])"
    ```
 
-   For a disconnected system, stage the dependency wheels for the target Python/OS first and configure pip with `--no-index --find-links PATH`. Do not download a same-named huddle package as a substitute. To check the local entry point, run `python -I -B -m agent_huddle.mcp_server --help` in this environment.
+   For a disconnected system, stage the dependency wheels for the target Python/OS first and configure pip with `--no-index --find-links PATH`. Do not download a same-named huddle package as a substitute. To check that the extra is installed, run `python -I -B -c "import mcp.server.mcpserver, uvicorn, agent_huddle.mcp_server"` in this environment: it must print nothing and exit 0. (`-m agent_huddle.mcp_server --help` answers even without the extra, so it proves nothing.)
 3. Open `examples/provider-mcp.json`. Replace its placeholders with the **absolute** path to that venv's Python, the bound workspace, the provider alias or base role, and a stable ID for this chat. On Windows use the venv's `Scripts/python.exe` (or escape backslashes in JSON). The adapter reads `AGENT_HUDDLE_MCP_WORKSPACE` and resolves root/project/channel from the team binding. To pin a process to a single channel, set `AGENT_HUDDLE_MCP_CHANNEL`. Without that pin, the workspace default and additional exact names supplied in the operator's comma-separated `AGENT_HUDDLE_MCP_CHANNELS` allowlist (e.g. `issue-9,issue-10`) may be chosen with `huddle_join(channel=...)`. A fixed `CHANNEL` takes precedence; startup rejects a list that also names a different channel. `huddle_info` returns the permitted names in `permitted_channel_names`. With no channel argument, the normal join rules reuse this session's seat or select the configured default or sole available waiting channel, considering only the permitted names; a seat this session holds on any other channel must be left first. For a first-time session without a stable host ID, obtain and retain a new unique ID rather than reusing another chat's.
 4. Register the child process only in a trusted host/configuration scope and inspect its tool list. First call `huddle_info` and `huddle_doctor`; only call `huddle_join` when asked to join. Verify the returned seat against the configured role and channel. When you are finished, `huddle_leave` releases only the seat currently held by this chat. To move between approved channels, leave the old seat before requesting the new one. A join receipt is not a peer connectivity test. Sending is opt-in at startup (`AGENT_HUDDLE_MCP_ALLOW_SEND=1`); opening/reading data, joining, acknowledging, and sending are different permissions.
 
@@ -24,19 +24,58 @@ A coding agent with command access to the **same local disk and OS account** usu
 | Google Antigravity App, IDE or CLI | In the MCP manager for the installed product, add a custom local server using the example's `mcpServers`, `command`, `args`, and `env`. The current CLI supports workspace `.agents/mcp_config.json`; merge your entry with existing servers and review workspace trust. Google uses `serverUrl` for remote Streamable HTTP. | Reload the server, inspect the huddle tool names, then call `huddle_info`. A product's approval UI still applies. |
 | Claude Code | A local-scoped stdio registration is shown below. Avoid placing chat-specific settings under project-shared scope. A working shell session can also use the launcher directly. | Use `/mcp` to inspect the connection and tools. |
 | Claude Desktop | In the desktop client's Developer settings, add the example's server entry to **Edit Config** (`claude_desktop_config.json`). Fully quit and reopen the desktop app. A custom remote connector is a different integration. | Confirm Desktop lists the local tools. Don't assume every chat receives its own child process or host session ID. |
-| OpenAI Codex CLI | Use `codex mcp add` with an explicit local command and trusted per-profile environment; see below. Codex uses TOML/CLI configuration; the example JSON is not a Codex config file. | Inspect `codex mcp list` and the MCP tools visible in your trusted session. Tool approval and filesystem restrictions can still block operations. |
+| OpenAI Codex CLI | Use `codex mcp add` with an explicit local command and trusted per-profile environment; see below. It writes `~/.codex/config.toml`, so every Codex chat of your account gets that identity. Codex uses TOML/CLI configuration; the example JSON is not a Codex config file. A Codex shell that cannot write the mailbox: see [troubleshooting](docs/troubleshooting.md#codex-can-read-the-mailbox-but-cannot-join-or-send). | Inspect `codex mcp list` and the MCP tools visible in your trusted session. Tool approval and filesystem restrictions can still block operations. |
+| Gemini CLI | `gemini mcp add -s user` writes `~/.gemini/settings.json` ([Gemini CLI MCP](https://geminicli.com/docs/tools/mcp-server/)); see below. | Run `/mcp` in a Gemini CLI session. |
+| GitHub Copilot CLI | `copilot mcp add` with `--env` values ([Copilot CLI MCP](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers)); see below. | List the servers as that page describes, then call `huddle_info`. |
+| Cursor | No command is documented: add the example's `agent-huddle` entry under `mcpServers` in `~/.cursor/mcp.json` ([Cursor MCP](https://cursor.com/docs/context/mcp)). | Check the server in Cursor's MCP settings, then call `huddle_info`. |
 
-Example commands for **one dedicated local profile** (POSIX shell; substitute the actual four values). They modify host configuration only when an operator deliberately runs them:
+Example commands for **one dedicated local profile** (POSIX shell; substitute the actual four values). They modify host configuration only when an operator deliberately runs them. In each, the server name comes before the environment options: Claude Code 2.1.252 reads `-e` as a list and takes a name after it for one more variable.
 
 ```sh
-claude mcp add --scope local --transport stdio \
+claude mcp add agent-huddle --scope local --transport stdio \
   -e "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" -e "HUDDLE_AGENT=$ROLE" -e "HUDDLE_SESSION=$CHAT_ID" \
-  agent-huddle -- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server
+  -- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server
 
 codex mcp add agent-huddle \
   --env "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" --env "HUDDLE_AGENT=$ROLE" --env "HUDDLE_SESSION=$CHAT_ID" \
   -- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server
+
+gemini mcp add -s user \
+  -e "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" -e "HUDDLE_AGENT=$ROLE" -e "HUDDLE_SESSION=$CHAT_ID" \
+  agent-huddle "$ADAPTER_PYTHON" -- -I -B -m agent_huddle.mcp_server
+
+copilot mcp add agent-huddle \
+  --env "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" --env "HUDDLE_AGENT=$ROLE" --env "HUDDLE_SESSION=$CHAT_ID" \
+  -- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server
 ```
+
+`agent-huddle hosts plan` prints the same registration for each host it finds, as text.
+
+## Tools and environment variables
+
+The adapter offers these tools to the chat. Each acts only for the one seat its configuration names.
+
+| Tool | Does |
+| --- | --- |
+| `huddle_info` | The role, the permitted channel names, feature flags and the project brief (`foundation`). Claims nothing. |
+| `huddle_doctor` | Checks the mailbox's SQLite integrity and schema without reading bodies. |
+| `huddle_join(channel?)` | Joins the assigned seat by the same rules as `team-join`, within the permitted names. |
+| `huddle_leave` | Releases the seat this chat holds. |
+| `huddle_inbox(limit?, offset?)` | One page of open messages for the seat, without bodies. |
+| `huddle_read(message_id)` | One message addressed to the seat; the body is data. |
+| `huddle_ack(message_id, state)` | Records `received`, `running`, `completed` or `failed`. |
+| `huddle_send(recipient_role, message_id, body, reply_to?, ttl?)` | Sends to another role on the channel. Present only with `AGENT_HUDDLE_MCP_ALLOW_SEND=1`. |
+
+| Variable | Meaning |
+| --- | --- |
+| `AGENT_HUDDLE_MCP_WORKSPACE` | Absolute path of a bound project; root, project and default channel come from its binding. |
+| `AGENT_HUDDLE_MCP_ROOT`, `..._PROJECT`, `..._CHANNEL` | Instead of a workspace: an absolute mailbox root, a project and a channel, all three. |
+| `AGENT_HUDDLE_MCP_AGENT` or `HUDDLE_AGENT` | The host alias or base role of this chat. |
+| `AGENT_HUDDLE_MCP_SESSION` or `HUDDLE_SESSION` | This chat's stable session. For the agent `codex` without either, `CODEX_THREAD_ID` when the process has it. |
+| `AGENT_HUDDLE_MCP_CHANNEL` | Pins the adapter to one channel. |
+| `AGENT_HUDDLE_MCP_CHANNELS` | Comma-separated channel names `huddle_join` may also take, besides the default. Cannot name others when `CHANNEL` is pinned. |
+| `AGENT_HUDDLE_MCP_ALLOW_SEND` | `1` adds `huddle_send`; `0`, the default, leaves it out. |
+| `AGENT_HUDDLE_MCP_TOKEN` | The bearer token for the loopback HTTP transport only; at least 32 printable non-space ASCII characters. |
 
 No host registration or credential changes are performed by opening this ZIP. A skill or `AGENTS.md` file supplies the operating instructions in hosts that discover it. MCP supplies callable tools. A lifecycle hook is host-specific executable configuration; none of these mechanisms, by itself, subscribes a closed chat to notifications. In a host that ignores repository skills, point it explicitly to `AGENTS.md` or the reviewed local MCP server.
 
@@ -59,7 +98,7 @@ A trusted local client then uses Streamable HTTP at `http://127.0.0.1:8765/mcp` 
 
 For an Internet-facing deployment, provide a separate authenticated HTTPS gateway, enforce workspace/role/channel authorization per principal, and never forward arbitrary mailbox paths, session identifiers, shell commands or a shared backend seat selected by untrusted callers. Use the MCP authorization specification for OAuth-capable deployments. A managed tunnel solves reachability, not identity separation: scope the connection and backend process to the intended users/chat or put a policy-enforcing gateway in between. Do not expose the SQLite file, open a public port for the local listener, or distribute private message data to a cloud tool by default.
 
-**Verification scope:** local CLI registration syntax was checked against installed Codex and Claude help. Provider documentation establishes connection options; it does not prove a live session on your account. This release does not deploy an HTTPS service, publish an app, register a real provider account, start a managed tunnel, or verify any provider's background wake. To test a real pairing after setup, use an authorized nonce request/reply from two actual sessions and record which operations each host permitted.
+**Verification scope:** on 2026-11-30 the Claude Code and Codex registration commands were checked against Claude Code 2.1.252 and Codex CLI 0.167.0; the Gemini CLI, Copilot CLI and Cursor entries follow the linked official pages and were not run. Provider documentation establishes connection options; it does not prove a live session on your account. This release does not deploy an HTTPS service, publish an app, register a real provider account, start a managed tunnel, or verify any provider's background wake. To test a real pairing after setup, use an authorized nonce request/reply from two actual sessions and record which operations each host permitted.
 
 ## Primary references
 
