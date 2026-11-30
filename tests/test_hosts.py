@@ -174,7 +174,7 @@ class HostsTests(unittest.TestCase):
         # The same text edited by its owner is not.
         skill.write_bytes(earlier + b"My own note.\n")
         edited = self.snapshot()
-        self.assertTrue(self.actions(hosts.install(self.home))["claude-code"].startswith("refuse: an unrelated skill"))
+        self.assertEqual(self.actions(hosts.install(self.home))["claude-code"], "refuse: changed since it was installed")
         self.assertEqual(edited, self.snapshot())
         # An interrupted install leaves our exact text without a receipt; the next run completes it.
         skill.write_bytes(hosts.SKILL)

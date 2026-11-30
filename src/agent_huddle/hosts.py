@@ -159,7 +159,9 @@ def _install_action(home, skills):
     data, recorded = file.read_bytes(), _recorded(directory)
     if data == SKILL:  # Ours already; without its receipt an earlier install was interrupted.
         return "unchanged" if recorded == _digest(SKILL) else "install"
-    return "update" if recorded == _digest(data) else UNRELATED
+    if recorded is None:
+        return UNRELATED
+    return "update" if recorded == _digest(data) else "refuse: changed since it was installed"
 
 
 def _uninstall_action(home, skills):
