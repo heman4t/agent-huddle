@@ -453,6 +453,8 @@ def parser() -> argparse.ArgumentParser:
         elif name == "team-join":
             team.add_argument("--agent", help="your base agent or registered provider alias (or HUDDLE_AGENT)")
             team.add_argument("--channel", help="choose a specific assigned channel")
+            team.add_argument("--path", type=Path, default=Path.cwd(),
+                              help="where you are working, matched against the brief's channel paths (default: current directory)")
             group = team.add_mutually_exclusive_group()
             group.add_argument("--session", help="stable chat ID (or HUDDLE_SESSION)")
             group.add_argument("--new-session", action="store_true", help="first join for a chat without a stable host ID; keep returned ID")
@@ -483,7 +485,7 @@ def main() -> int:
                    or (host_thread if agent == "codex" else None))
         if not session:
             raise ProtocolError("pass a stable chat ID with --session, or use --new-session on this chat's first join")
-        result = team_join(args.workspace, agent, session, args.channel)
+        result = team_join(args.workspace, agent, session, args.channel, path=args.path)
         # Provide usable argv even for the installation-free source launcher.
         launcher = Path(sys.argv[0]).resolve()
         prefix = ([sys.executable, "-I", str(launcher)] if launcher.name == "huddle.py" else

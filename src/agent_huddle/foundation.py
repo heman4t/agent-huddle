@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import closing
+from fnmatch import fnmatchcase
+from functools import lru_cache
 import json
 from pathlib import Path, PureWindowsPath
 import sqlite3
@@ -132,8 +134,11 @@ def _validate(obj, directory: Path, agents) -> dict:
     return {"purpose": purpose, "channels": channels, "roles": roles, "read_first": pointers}
 
 
-def foundation(directory: Path | None, agents) -> dict:
-    """Read the brief of one explicit workspace directory. A missing or refused brief is stated, not raised."""
+def foundation(directory: Path | None, agents, allowed=None) -> dict:
+    """Read the brief of one explicit workspace directory. A missing or refused brief is stated, not raised.
+
+    allowed, when given, is an operator's channel allowlist: no channel outside it is listed, routed or seated.
+    """
     found = {"status": "absent", "file": BRIEF.as_posix()}
     if directory is None:
         return found
@@ -141,7 +146,9 @@ def foundation(directory: Path | None, agents) -> dict:
         obj = _load(directory)
         if obj is None:
             return found
-        return {**found, "status": "present", "notice": NOTICE, **_validate(obj, directory, agents)}
+        brief = _validate(obj, directory, agents)
+        brief["channels"] = [c for c in brief["channels"] if allowed is None or c["name"] in allowed]
+        return {**found, "status": "present", "notice": NOTICE, **brief}
     except ProtocolError as error:
         return {**found, "status": "invalid", "notice": NOTICE, "error": str(error)}
     except OSError as error:
@@ -149,18 +156,40 @@ def foundation(directory: Path | None, agents) -> dict:
                 "error": "brief cannot be read: " + (error.strerror or type(error).__name__)}
 
 
-def seated(found: dict, agents, held, allowed=None) -> dict:
+def _covers(glob: tuple[str, ...], parts: tuple[str, ...]) -> bool:
+    """Whether a glob matches a location or a directory above it. * stays in one segment; ** spans any."""
+    @lru_cache(maxsize=None)  # each (glob, location) position is judged once, however many ** there are
+    def at(g: int, p: int) -> bool:
+        if g == len(glob):
+            return True
+        if glob[g] == "**":
+            return any(at(g + 1, rest) for rest in range(p, len(parts) + 1))
+        return p < len(parts) and fnmatchcase(parts[p], glob[g]) and at(g + 1, p + 1)
+    return at(0, 0)
+
+
+def routed(found: dict, directory: Path | None, location: Path | None) -> list[str]:
+    """The listed channels whose path globs cover where the caller works, in brief order."""
+    if found["status"] != "present" or directory is None or location is None:
+        return []
+    base, where = directory.resolve(), Path(location).resolve()
+    if where != base and base not in where.parents:
+        return []
+    parts = where.relative_to(base).parts
+    return [channel["name"] for channel in found["channels"]
+            if any(_covers(tuple(glob.split("/")), parts) for glob in channel["paths"])]
+
+
+def seated(found: dict, agents, held) -> dict:
     """Add who holds each listed channel's seats. held is None when the mailbox could not be read.
 
-    allowed, when given, is an operator's channel allowlist: nothing outside it is listed.
     A seat's session is its only credential, so the roster carries identities and never sessions.
     """
     if found["status"] != "present":
         return found
     channels = [{**channel, "seats": [
         {"agent": agent, "identity": identity, "held": None if held is None else identity in held}
-        for agent, identity in channel_seats(agents, channel["name"]).items()]}
-        for channel in found["channels"] if allowed is None or channel["name"] in allowed]
+        for agent, identity in channel_seats(agents, channel["name"]).items()]} for channel in found["channels"]]
     return {**found, "channels": channels, "roster": "unavailable" if held is None else "live"}
 
 
@@ -179,5 +208,5 @@ def team_foundation(registration: dict, allowed=None) -> dict:
     """The brief and live roster of a discovered team, for commands that look without joining."""
     root, project = Path(registration["root"]), registration["project"]
     agents = roster(load_configuration(root), project)
-    found = foundation(brief_directory(registration), agents)
-    return seated(found, agents, held_seats(root, project) if found["status"] == "present" else None, allowed)
+    found = foundation(brief_directory(registration), agents, allowed)
+    return seated(found, agents, held_seats(root, project) if found["status"] == "present" else None)

@@ -188,9 +188,16 @@ class RosterTests(BriefCase):
         unknown = seated(found, AGENTS, None)
         self.assertEqual(unknown["roster"], "unavailable")
         self.assertEqual({seat["held"] for c in unknown["channels"] for seat in c["seats"]}, {None})
-        self.assertEqual([c["name"] for c in seated(found, AGENTS, set(), frozenset(("api",)))["channels"]], ["api"])
         absent = {"status": "absent", "file": ".agents/huddle/brief.json"}
         self.assertEqual(seated(absent, AGENTS, set()), absent)
+
+    def test_an_operator_allowlist_hides_every_other_channel(self):
+        from agent_huddle.foundation import foundation, routed
+        self.write()
+        found = foundation(self.work, AGENTS, frozenset(("api", "unlisted")))
+        self.assertEqual([c["name"] for c in found["channels"]], ["api"])
+        self.assertEqual(routed(found, self.work, self.work / "sites" / "xyz"), [])
+        self.assertEqual(found["purpose"], "Ship the demo shop.")
 
     def bound(self):
         from agent_huddle.cli import Mailbox, create_configuration, load_configuration
@@ -226,6 +233,83 @@ class RosterTests(BriefCase):
                 self.assertIsNone(found["channels"][0]["seats"][0]["held"])
         self.file.unlink()
         self.assertEqual(team_foundation(registration), {"status": "absent", "file": ".agents/huddle/brief.json"})
+
+
+class RouteTests(BriefCase):
+    def routes(self, paths, location):
+        from agent_huddle.foundation import routed
+        self.write({**VALID, "channels": [channel(paths=paths)]})
+        return routed(self.read(), self.work, self.work / location) == ["api"]
+
+    def test_a_glob_covers_its_match_and_everything_below_it(self):
+        cases = [
+            (["sites/xyz"], "sites/xyz", True),
+            (["sites/xyz"], "sites/xyz/src/components", True),
+            (["sites/xyz"], "sites/xyzzy", False),
+            (["sites/xyz"], "sites", False),
+            (["sites/xyz"], "", False),
+            (["docs", "sites/xyz"], "sites/xyz", True),
+            (["sites/*"], "sites/abc/deep", True),
+            (["sites/*"], "sites", False),
+            (["sites/x?z"], "sites/xyz", True),
+            (["*/xyz"], "sites/xyz", True),
+            (["s*z"], "sites/xyz", False),  # * stays inside one segment
+            (["Sites/xyz"], "sites/xyz", False),  # exact case, on every file system
+            (["*"], "sites", True),
+            (["*"], "", False),
+            (["**"], "", True),
+            (["**"], "any/where", True),
+            (["**/tests"], "tests", True),
+            (["**/tests"], "pkg/sub/tests/unit", True),
+            (["**/tests"], "pkg/sub", False),
+            (["src/**/gen"], "src/gen", True),
+            (["src/**/gen"], "src/a/b/gen/x", True),
+            (["src/**/gen"], "src/a/b", False),
+        ]
+        for paths, location, expected in cases:
+            with self.subTest(paths=paths, location=location):
+                self.assertEqual(self.routes(paths, location), expected)
+
+    def test_every_covering_channel_is_named_in_brief_order(self):
+        from agent_huddle.foundation import routed
+        self.write({**VALID, "channels": [channel(name="web-all", paths=["sites"]), channel(paths=["services"]),
+                                          channel(name="website-xyz", paths=["sites/xyz"]), channel(name="chat")]})
+        found = self.read()
+        self.assertEqual(routed(found, self.work, self.work / "sites" / "xyz" / "src"), ["web-all", "website-xyz"])
+        self.assertEqual(routed(found, self.work, self.work / "sites" / "abc"), ["web-all"])
+        self.assertEqual(routed(found, self.work, self.work / "docs"), [])
+
+    def test_no_route_without_a_brief_a_location_or_a_place_inside_the_workspace(self):
+        from agent_huddle.foundation import routed
+        self.write({**VALID, "channels": [channel(paths=["**"])]})
+        found = self.read()
+        self.assertEqual(routed(found, self.work, self.work), ["api"])
+        self.assertEqual(routed(found, self.work, None), [])
+        self.assertEqual(routed(found, None, self.work), [])
+        self.assertEqual(routed(found, self.work, self.work.parent), [])
+        self.assertEqual(routed(found, self.work, self.work.parent / "repo-two" / "sites"), [])
+        self.assertEqual(routed({"status": "absent", "file": ".agents/huddle/brief.json"}, self.work, self.work), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks")
+    def test_a_location_reached_through_a_symlink_is_judged_where_it_really_is(self):
+        from agent_huddle.foundation import routed
+        self.write({**VALID, "channels": [channel(paths=["sites/xyz"])]})
+        (self.work / "sites" / "xyz").mkdir(parents=True)
+        (self.work.parent / "outside").mkdir()
+        (self.work / "shortcut").symlink_to(self.work / "sites" / "xyz", target_is_directory=True)
+        (self.work / "sites" / "away").symlink_to(self.work.parent / "outside", target_is_directory=True)
+        found = self.read()
+        self.assertEqual(routed(found, self.work, self.work / "shortcut"), ["api"])
+        self.assertEqual(routed(found, self.work, self.work / "sites" / "away"), [])
+
+    def test_many_wildcards_cannot_stall_a_join(self):
+        import threading
+        answer = []
+        deep = "/".join(["a"] * 40)
+        worker = threading.Thread(target=lambda: answer.append(self.routes(["**/a/" * 30 + "x"], deep)), daemon=True)
+        worker.start()
+        worker.join(10)
+        self.assertEqual(answer, [False])
 
 
 @unittest.skipIf(os.name == "nt", "POSIX symlinks, ownership and permission bits")
