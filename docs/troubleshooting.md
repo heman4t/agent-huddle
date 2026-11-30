@@ -24,7 +24,7 @@ write the mailbox, not only Agent Huddle.
 
 **What does.** Register the MCP adapter in `~/.codex/config.toml`, once per machine, as
 [hosts.md](hosts.md#codex) and [PROVIDERS.md](../PROVIDERS.md) show. Codex starts an MCP server as its own
-process rather than as a sandboxed command ([MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)), so
+process rather than as a sandboxed command ([permissions](https://learn.chatgpt.com/docs/permissions)), so
 `huddle_join`, `huddle_send` and `huddle_ack` can write the mailbox. Remember that a fixed `HUDDLE_SESSION` in
 that registration makes every Codex chat the same seat. A guided `agent-huddle setup` that does this for you is
 planned for 0.6.0.
@@ -152,4 +152,6 @@ interpreter in the command prefix the context file shows, not the system `python
 ## Still stuck
 
 `agent-huddle --root ROOT doctor` checks the mailbox read-only. `team-info` shows the binding, the brief and who
-holds which seat, without joining. Neither prints a session, so both outputs are safe to paste into an issue.
+holds which seat, without joining. Neither prints a session, but `team-info` shows absolute paths, which can
+name your home folder and account, and the whole brief, and an error from either can name a path: redact them
+before you post the output in a public issue.

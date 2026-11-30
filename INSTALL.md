@@ -33,7 +33,7 @@ The commands below use these shell variables for the owner's paths, and `demo`, 
 and `gemini` as example names. Substitute the real ones.
 
 ```sh
-DOWNLOADS=/absolute/path/to/downloads      # where the release files go
+DOWNLOADS=/absolute/path/to/downloads      # a new, empty directory for the two release files
 BUNDLE=/absolute/path/to/agent-huddle      # a new, empty directory for the extracted release
 INSTALL_DIR=/absolute/path/to/runtime      # private to this installation
 MAILBOX=/absolute/path/to/team-mailbox     # shared by every participant
@@ -45,7 +45,11 @@ WORKSPACE=/absolute/path/to/project        # the project to bind
 The release page is <https://github.com/heman4t/agent-huddle/releases/latest>. It carries two files
 you need: `agent-huddle-VERSION-release.zip` and `SHA256SUMS.txt`.
 
+The directory must be new, so that the `agent-huddle-*-release.zip` below names this release's ZIP and
+no older one:
+
 ```sh
+mkdir "$DOWNLOADS"
 gh release download --repo heman4t/agent-huddle --dir "$DOWNLOADS" \
   --pattern 'agent-huddle-*-release.zip' --pattern SHA256SUMS.txt
 ```

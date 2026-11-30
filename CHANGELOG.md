@@ -38,8 +38,9 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
 - Plugin and marketplace manifests for Claude Code, Codex, Cursor, Gemini CLI, Antigravity and Copilot CLI
   under `plugins/`.
 - `notices --text --cooldown SECONDS`, with state under `$XDG_STATE_HOME/agent-huddle/notices` (or
-  `%LOCALAPPDATA%` on Windows), never in the mailbox. Verified notice hook recipes for Claude Code, Codex,
-  Gemini CLI and Antigravity ([docs/hosts.md](docs/hosts.md)).
+  `%LOCALAPPDATA%` on Windows), never in the mailbox. Notice hook recipes for Claude Code, Codex,
+  Gemini CLI and Antigravity ([docs/hosts.md](docs/hosts.md)); each command was run through `sh -c` against a
+  test mailbox, not inside the hosts.
 - `capabilities` reports `"seat_ownership": "cooperative"`; see [docs/security.md](docs/security.md).
 - The documentation set in `docs/`, shipped in the sdist and the release ZIP, with tests that run the README
   quickstart and the tutorial and check the command reference against `--help`.

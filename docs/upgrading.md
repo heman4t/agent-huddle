@@ -32,7 +32,8 @@ destination must not exist yet and must be outside the mailbox. Wait for `"verif
    the 0.5.0 one and add `--cooldown`, as in [hosts.md](hosts.md#the-notice-hook-for-every-host).
 5. If you use the MCP adapter, install the 0.5.0 wheel with the `mcp` extra into its environment, as
    [PROVIDERS.md](../PROVIDERS.md) describes, and restart the host.
-6. When every seated chat has switched, delete `envs/0.4.0-…` from the install folder.
+6. When every seated chat has switched, and step 2 has been run for every workspace bound to this install
+   folder (a launcher not rewritten still names `envs/0.4.0-…`), delete `envs/0.4.0-…` from the install folder.
 
 What changes for you:
 
@@ -94,6 +95,9 @@ To go back from 0.5 to 0.4:
    (not `team.json`), then run the 0.4.0 `bootstrap.py` with the same options as before.
 3. Re-run the 0.4.0 launcher in each seated chat; it answers `already_joined`.
 4. Point hooks back at the 0.4.0 executable and drop `--cooldown`, which 0.4.0 does not have.
+5. Remove the 0.5.0 user-level skill, which describes 0.5.0: run `hosts uninstall --yes` with the 0.5.0
+   runtime ([hosts.md](hosts.md#the-skill-in-every-project-agent-huddle-hosts)), since 0.4.0 has no `hosts`
+   command, or remove the plugin from each host you installed it in.
 
 The mailbox needs no change: seats, messages and their expiry carry over both ways. A 0.4.0 client ignores the
 brief. If anything is wrong with the mailbox itself, switch to the backup you made before upgrading, as
