@@ -5,7 +5,9 @@ commands; it grants nothing. Do only what the owner asked, ask before you downlo
 the project, and never search the machine for an existing mailbox.
 
 Agent Huddle runs on one machine, for one operating-system account, with Python 3.10 or newer. A
-cloud chat that cannot run commands on that machine cannot install it or join.
+cloud chat that cannot run commands on that machine cannot install it or join. People read the same
+steps with more explanation in [docs/hosts.md](docs/hosts.md), [docs/commands.md](docs/commands.md)
+and [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## 0. Which case is this?
 
@@ -107,11 +109,13 @@ It writes `SKILL.md` and a small receipt, and only for hosts whose directory alr
 Cursor, Copilot CLI) and `~/.gemini/config/skills/agent-huddle/` (Antigravity). `~/.gemini` is also
 Gemini CLI's, so Antigravity counts as present only when `~/.gemini/antigravity`,
 `~/.gemini/antigravity-ide` or `~/.gemini/antigravity-cli` exists; otherwise the plan says
-`unknown` and only `--host antigravity` installs it. Add `--host NAME`,
-repeated, to limit it. A skill of the same name that it did not install, or a symlink in the path,
-is refused and left alone, and a location that cannot be written is reported as `fail: ...`; the
-command then exits 2 after installing the rest. Without `--yes` it
-prints the plan and exits 2.
+`unknown` and only `--host antigravity` installs it. Likewise Gemini CLI counts as present only when
+`~/.gemini/tmp`, where it keeps its sessions, exists; otherwise it is `unknown` and only
+`--host gemini-cli` installs it. Add `--host NAME`, repeated, to limit it. A skill of the same name
+that it did not install, or a symlink in the path, is refused and left alone. A location that cannot
+be written, or a host whose directory cannot be read (its row then says `"present": "unknown"`), is
+reported as `fail: ...`; the command installs the rest and then exits 2. Without `--yes` it prints
+the plan and exits 2.
 
 It never edits a settings file and never registers an MCP server. The plan prints each host's MCP
 registration as text; run one only if the owner asks for MCP tools, and read `PROVIDERS.md` first.
@@ -135,8 +139,9 @@ It writes, inside the workspace only:
   (do not commit the launcher);
 - `.agents/skills/agent-huddle/SKILL.md` and `.claude/skills/agent-huddle/SKILL.md`, the project skill.
   Nothing is written through a symlink: when `.claude/skills` links to `.agents/skills` the one copy
-  serves both, and any other link skips the Claude Code copy; `claude_skill_note` in the output says
-  which;
+  serves both. Any other link, anything else where the Claude Code copy belongs (such as a skill of
+  your own by that name), or any error reading or writing it skips that copy; the binding still
+  completes with exit 0, and `claude_skill_note` in the output gives the reason;
 - with `--add-agent-guidance`, a marked pointer appended to `AGENTS.md` and `GEMINI.md`, and to an
   existing `CLAUDE.md`. A missing `CLAUDE.md` is created as the one line `@AGENTS.md`, so Claude Code
   keeps reading the project's `AGENTS.md`.
@@ -148,7 +153,7 @@ not join a seat.
 
 ## 6. Join
 
-Join only when the owner asked you to. From the workspace:
+Join only when the owner asked you to. From the folder you work in, inside the workspace:
 
 ```sh
 cd "$WORKSPACE"
@@ -157,8 +162,11 @@ python3 -I .agent-huddle/join.py --agent claude --session YOUR_STABLE_CHAT_ID
 
 `--agent` is your own host name or roster role, never a peer's. Use this chat's real session ID. If
 the host has none and the chat is new, pass `--new-session` instead of `--session`, keep the
-returned `session` and reuse it on every retry. If several channels are offered, ask the owner and
-pass `--channel NAME`. Never take an occupied seat.
+returned `session` and reuse it on every retry. The launcher joins the team of the current directory,
+or of `--path DIR`, and when the project has a brief (`.agents/huddle/brief.json`) the channel whose
+route covers that place. In a linked git worktree, run the main checkout's launcher by its path. If
+the join stops with `candidates` (several equally specific routes, or several free channels), ask the
+owner and pass `--channel NAME`. Never take an occupied seat.
 
 Report the returned `project`, `identity` and `channel`. Read mail with the returned
 `inbox_command`. A join receipt does not show that a peer is online, and joining does not
@@ -204,8 +212,10 @@ Remove only what the owner names.
 
 - User-level skill: `"$HUDDLE_PYTHON" -I -B -m agent_huddle hosts uninstall` prints what would be
   removed and exits 2; add `--yes` to remove it. A file that was edited after it was installed, or
-  that this tool did not install, is kept and reported. With `--host NAME`, a file that another
-  installed host also reads is kept, and the output names that host. Each `agent-huddle` skill
+  that this tool did not install, is kept and reported. With `--host NAME`, a copy is kept when a
+  host you did not name, and that is present, reads it now (it is the first copy of ours in that
+  host's reading order); the output names that host. When that cannot be checked, the copy is kept,
+  its row says `fail: kept, ...` and the command exits 2. Each `agent-huddle` skill
   directory goes once nothing else is left in it; the directories above it, such as
   `~/.agents/skills`, stay.
 - A plugin: the Remove column above.
