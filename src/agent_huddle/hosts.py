@@ -244,15 +244,21 @@ def plan(home: Path, names=None, command: str = "plan") -> dict:
 
 def install(home: Path, names=None) -> dict:
     result = plan(home, names, "install")
-    written = []
+    written, failed = [], {}
     for row in result["hosts"]:
         file = Path(row["skill_file"])
-        if row["action"] in ("install", "update") and str(file) not in written:
-            _write(home, file, SKILL)  # The skill first: our exact text without a receipt is completed by a rerun.
-            receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
-            _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
-            for leftover in _leftovers(file.parent):
-                leftover.unlink(missing_ok=True)
+        if str(file) in failed:  # Another host's row for this location already failed.
+            row["action"] = failed[str(file)]
+        elif row["action"] in ("install", "update") and str(file) not in written:
+            try:
+                _write(home, file, SKILL)  # The skill first: our exact text without a receipt is completed by a rerun.
+                receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
+                _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
+                for leftover in _leftovers(file.parent):
+                    leftover.unlink(missing_ok=True)
+            except OSError as error:  # Reported in its row; the other locations are still installed.
+                row["action"] = failed[str(file)] = f"fail: {error}"
+                continue
             written.append(str(file))
     return {**result, "applied": True, "written": written}
 
@@ -294,5 +300,9 @@ def run(home: Path, action: str, names, yes: bool):
         result = plan(home, names, "install") if action == "install" else uninstall(home, names)
         return result, f"hosts {action} changes host skill directories; review the printed plan, then repeat with --yes"
     result = install(home, names) if action == "install" else uninstall(home, names, remove=True)
-    refused = [row["host"] for row in result["hosts"] if row["action"].startswith("refuse: ")]
-    return result, f"refused for {', '.join(refused)}; see each host's action" if refused else None
+    unfinished = []
+    for word, prefix in (("refused", "refuse: "), ("failed", "fail: ")):
+        named = [row["host"] for row in result["hosts"] if row["action"].startswith(prefix)]
+        if named:
+            unfinished.append(f"{word} for {', '.join(named)}")
+    return result, f"{'; '.join(unfinished)}; see each host's action" if unfinished else None

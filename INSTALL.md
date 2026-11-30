@@ -109,7 +109,8 @@ Gemini CLI's, so Antigravity counts as present only when `~/.gemini/antigravity`
 `~/.gemini/antigravity-ide` or `~/.gemini/antigravity-cli` exists; otherwise the plan says
 `unknown` and only `--host antigravity` installs it. Add `--host NAME`,
 repeated, to limit it. A skill of the same name that it did not install, or a symlink in the path,
-is refused and left alone; the command then exits 2 after installing the rest. Without `--yes` it
+is refused and left alone, and a location that cannot be written is reported as `fail: ...`; the
+command then exits 2 after installing the rest. Without `--yes` it
 prints the plan and exits 2.
 
 It never edits a settings file and never registers an MCP server. The plan prints each host's MCP

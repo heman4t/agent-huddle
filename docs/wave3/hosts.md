@@ -56,7 +56,9 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   removes everything it installed.
 - A host that reads two of these directories (Cursor) is served from one when that is possible:
   from `~/.claude/skills` when only Claude Code needs a copy, or when our copy is already there.
-- When a location is refused, the others are still installed and the command exits 2.
+- When a location is refused, or writing it fails with an operating-system error (its row says
+  `fail: ` and the error), the others are still installed, the whole result is printed on stdout
+  and the command exits 2.
 
 ### Captured output
 
@@ -437,7 +439,8 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
    staged beside its target as `.agent-huddle-staging-*` and renamed into place; a staged file that a
    killed run left behind is recognised as ours, ignored when classifying the directory, and deleted
    by the next `install` or `uninstall --yes`.
-5. **A refused location does not block the others**, and the exit code is 2 so a script notices.
+5. **A refused or failed location does not block the others**, and the exit code is 2 so a script
+   notices.
 6. **A created `CLAUDE.md` holds only the import**, not the import plus the block. The block is in
    `AGENTS.md` and arrives through the import; repeating it would load it twice.
 7. **`BOUND_SKILL` is unchanged.** Any change would make a rebind of a 0.3.0 or 0.4.0 workspace stop

@@ -347,6 +347,23 @@ class HostsTests(unittest.TestCase):
         self.assertIn("refused", json.loads(run.stderr)["error"])
         self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), b"someone else's\n")
 
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root writes anywhere")
+    def test_a_location_that_cannot_be_written_is_reported_and_the_others_are_still_installed(self):
+        self.roots(".claude/skills", ".codex")
+        locked = self.home / ".claude" / "skills"
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        run = self.cli("install", "--yes", code=2)
+        result = json.loads(run.stdout)  # The whole result, although one location failed.
+        self.assertEqual(result["written"], [str(self.home / SHARED / "SKILL.md")])
+        rows = {row["host"]: row for row in result["hosts"]}
+        self.assertTrue(rows["claude-code"]["action"].startswith("fail: "), rows["claude-code"]["action"])
+        self.assertIn("Permission denied", rows["claude-code"]["action"])
+        self.assertEqual(rows["codex"]["action"], "install")
+        self.assertIn("failed for claude-code", json.loads(run.stderr)["error"])
+        self.assertEqual(list(locked.iterdir()), [])
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+
     def test_skill_text_follows_the_agent_skills_format(self):
         text = hosts.SKILL.decode("utf-8")
         opening, frontmatter, body = text.split("---\n", 2)
