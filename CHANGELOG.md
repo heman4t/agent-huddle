@@ -15,6 +15,8 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
   reads `AGENTS.md` only without a `CLAUDE.md`. A 0.4.0 `CLAUDE.md` holding only the join block should become
   `@AGENTS.md` by hand.
 - A mailbox root in a symlink loop is one JSON error with exit 2 on every Python (`capabilities` still answers).
+- The commands and `bootstrap.py` behave the same on Python 3.10 to 3.14; on 3.14 a path that could not be
+  examined, such as one behind a permission error, used to read as missing.
 
 **Added**
 
