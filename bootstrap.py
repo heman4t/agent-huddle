@@ -332,6 +332,9 @@ GUIDANCE = b"\n".join([
     b"Use your own agent identity and chat ID; do not create a new huddle for a join request.",
     END_GUIDANCE, b"",
 ])
+# Claude Code reads AGENTS.md only while the project has no CLAUDE.md. A CLAUDE.md created here imports it,
+# so the project's own instructions keep loading and the pointer above arrives through AGENTS.md.
+CLAUDE_IMPORT = b"@AGENTS.md"
 
 
 def local_path(workspace, relative):
@@ -369,12 +372,15 @@ def publish_workspace_file(workspace, relative, value, *, guidance=False):
     current = preflight(path, value, guidance)
     if current == value or guidance and current is not None and GUIDANCE in lf(current):
         return
+    imports = guidance and relative == "CLAUDE.md"
+    if imports and current is not None and any(line.strip() == CLAUDE_IMPORT for line in lf(current).split(b"\n")):
+        return
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     local_path(workspace, relative)
     if current is None:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as stream:
-            stream.write(value)
+            stream.write(CLAUDE_IMPORT + b"\n" if imports else value)
     elif not guidance:
         # An earlier generated launcher: replace it whole and atomically, re-checked just before the replace.
         fd, staged = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")

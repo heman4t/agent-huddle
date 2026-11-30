@@ -155,6 +155,39 @@ class BootstrapTests(unittest.TestCase):
         with closing(sqlite3.connect(self.mail / "mailbox.sqlite3")) as con, con:
             self.assertEqual(con.execute("SELECT identity,session FROM seats").fetchall(), [("writer-review", "chat-1")])
 
+    def test_created_claude_md_imports_agents_md_and_an_existing_one_is_only_appended_to(self):
+        # Claude Code reads AGENTS.md only while the project has no CLAUDE.md. A CLAUDE.md created here must
+        # therefore import it, or the project's own instructions stop loading the moment guidance is added.
+        bootstrap = self.module()
+        rules = b"# Project rules\nRun the linter before every commit.\n"
+        for name, existing in (("agents only", {"AGENTS.md": rules}), ("no instruction files", {}),
+                               ("own claude file", {"AGENTS.md": rules, "CLAUDE.md": b"# Claude notes\nUse plan mode.\n"}),
+                               ("already imports", {"AGENTS.md": rules, "CLAUDE.md": b"@AGENTS.md  \r\n\r\n## Claude Code\r\nUse plan mode.\r\n"})):
+            with self.subTest(workspace=name):
+                repo = self.work / name
+                repo.mkdir()
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                for file, data in existing.items():
+                    (repo / file).write_bytes(data)
+                args = ("--bind-workspace", str(repo), "--add-agent-guidance")
+                self.call(*args)
+                agents, claude = (repo / "AGENTS.md").read_bytes(), (repo / "CLAUDE.md").read_bytes()
+                self.assertTrue(agents.startswith(existing.get("AGENTS.md", b"")))
+                self.assertEqual(agents.count(bootstrap.GUIDANCE), 1)  # The pointer reaches Claude through the import.
+                if "CLAUDE.md" not in existing:
+                    self.assertEqual(claude, b"@AGENTS.md\n")
+                elif name == "already imports":
+                    self.assertEqual(claude, existing["CLAUDE.md"])
+                else:  # An existing file is never rewritten: the marked block is appended, as before.
+                    self.assertEqual(claude, existing["CLAUDE.md"] + b"\n\n" + bootstrap.GUIDANCE)
+                self.assertIn(bootstrap.GUIDANCE, (repo / "GEMINI.md").read_bytes())
+                # Lines the owner adds below the import stay, and a rerun changes nothing.
+                if claude.startswith(b"@AGENTS.md"):
+                    (repo / "CLAUDE.md").write_bytes(claude + b"\n## Claude Code\nKeep answers short.\n")
+                before = [(repo / file).read_bytes() for file in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")]
+                self.call(*args)
+                self.assertEqual(before, [(repo / file).read_bytes() for file in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")])
+
     def test_invalid_binding_or_config_fails_cleanly_before_mailbox_init(self):
         for args, reason in ((("--bind-workspace", str(self.work / "absent")), "existing directory"),
                              (("--bind-workspace", str(self.work), "--default-channel", "UPPER"), "channel")):
