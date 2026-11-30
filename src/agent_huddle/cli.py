@@ -89,13 +89,17 @@ class Mailbox(ChannelStore):
         os.umask(0o077)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(root / "mailbox.sqlite3", timeout=30)
-        self.db.execute("PRAGMA foreign_keys = ON")
-        self.db.execute("PRAGMA synchronous = FULL")
-        self.db.execute("PRAGMA secure_delete = ON")
-        # One transaction: an incompatible existing store is refused before anything is created.
-        with self.transaction():
-            self._create_and_check_schema()
-        self.retention = self.retire_finished()
+        try:
+            self.db.execute("PRAGMA foreign_keys = ON")
+            self.db.execute("PRAGMA synchronous = FULL")
+            self.db.execute("PRAGMA secure_delete = ON")
+            # One transaction: an incompatible existing store is refused before anything is created.
+            with self.transaction():
+                self._create_and_check_schema()
+            self.retention = self.retire_finished()
+        except BaseException:
+            self.db.close()  # a refused store leaves no connection behind for the caller to leak
+            raise
 
     def _create_and_check_schema(self) -> None:
         self.db.execute("""CREATE TABLE IF NOT EXISTS messages (

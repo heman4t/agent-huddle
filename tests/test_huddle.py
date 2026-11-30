@@ -321,6 +321,24 @@ class HuddleTests(unittest.TestCase):
                                      [("messages",), ("sqlite_autoindex_messages_1",)])
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone(), (0,))
 
+    def test_a_refused_store_leaves_no_connection_open(self):
+        # In one process (the MCP server, an in-process caller) a leaked connection lingers, and from Python 3.13 it
+        # warns when collected, into whatever stderr is current then.
+        from unittest import mock
+        from agent_huddle import cli
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("CREATE TABLE messages (project TEXT NOT NULL, message_id TEXT NOT NULL, priority INTEGER)")
+        real, opened = sqlite3.connect, []
+        def connect(*args, **kwargs):
+            opened.append(real(*args, **kwargs))
+            return opened[-1]
+        with mock.patch.object(cli.sqlite3, "connect", connect):
+            with self.assertRaisesRegex(ValueError, "incompatible mailbox schema"):
+                cli.Mailbox(self.root, cli.load_configuration(self.root))
+        self.assertEqual(len(opened), 1)
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+            opened[0].execute("SELECT 1")
+
     def test_watch_reports_message_without_claiming_it(self):
         self.send()
         notice = self.run_cli("watch", "--project", "demo", "--agent", "claude",
