@@ -544,7 +544,7 @@ to `pyproject.toml` `source-include`):
 
 - `src/agent_huddle/foundation.py`: the reader, the roster and the route matcher. Standard library
   only. It imports `_private` from `discovery.py` read-only.
-- `tests/test_foundation.py`: 25 tests. One of them reads `examples/brief.json` and
+- `tests/test_foundation.py`: 26 tests. One of them reads `examples/brief.json` and
   `examples/config.json`, so an sdist without `examples/brief.json` fails that test.
 - `examples/brief.json`: the example above. Its roles match `examples/config.json` project
   `my-project`.
@@ -572,21 +572,43 @@ covering channel with its most specific covering path, as `(name, path)` pairs),
 `most_specific(matches)`, `seated(found, agents, held)`, `held_seats(root, project)` and
 `team_foundation(registration, allowed=None)`.
 
+## Hand-off to the integrator
+
+Edits in files this lane does not own:
+
+- `bundle.py` `SOURCE` and `pyproject.toml` `source-include`: the new files listed above.
+- `README.md` line 20 (the `team-join` bullet): its order is still the 0.4 one. Add the route step
+  after the explicit channel (a brief route from the working directory or `--path`, ahead of the
+  registered default), and the tie stop: equally specific routes stop and list only the tied
+  channels, never falling through to the default or a waiting seat. "Channel selection order in
+  `team-join`" above is the full order.
+- The skill, `.agents/skills/agent-huddle/SKILL.md` line 8 ("respect the registered default and an
+  unambiguous waiting seat"): add the same route step and tie stop, and say to join from the
+  directory of the task or pass `--path`. The skill bootstrap writes into a bound workspace is a
+  separate text, `BOUND_SKILL` in `bootstrap.py`: it runs `python3 -I .agent-huddle/join.py` "from
+  that workspace", that is from the root, where no route covers the place. It needs the same
+  route sentence and a launcher call that works from the task's directory.
+- Agent-facing text on route paths (README, skill, `AGENTS.md`, `PROVIDERS.md`): the wildcards are
+  `*`, `?` and `**`; `[` and `]` are refused. The rest of "What an agent should do" above.
+- `.agent-huddle/join.py` has no `--path` (see Limits).
+
 ## Tests
 
-Each test was written first and seen to fail for the right reason. The commits were checked with
-44 mutations of the source: 43 were caught, and the one that survived showed a redundant schema
-check, which I removed.
+Each test was written first and seen to fail for the right reason. The first round of commits was
+checked with 44 mutations of the source: 43 were caught, and the one that survived showed a
+redundant schema check, which I removed. The bracket refusal (commit `91c5211`) was checked with 3
+more (refuse only `[`, refuse only `]`, refuse brackets in `read_first` too); all 3 were caught.
+
+Run at the last source commit, `91c5211` "Refuse [ and ] in brief route paths":
 
 ```text
-PYTHONPATH=src python -B -m unittest tests.test_foundation   -> Ran 23 tests, OK
-PYTHONPATH=src python -B -m unittest tests.test_team         -> Ran 20 tests, OK
-PYTHONPATH=src python -B -m unittest tests.test_mcp_server   -> Ran 13 tests, OK
+PYTHONPATH=src python -B -m unittest tests.test_foundation   -> Ran 26 tests, OK
+PYTHONPATH=src python -B -m unittest tests.test_team         -> Ran 22 tests, OK
+PYTHONPATH=src python -B -m unittest tests.test_mcp_server   -> Ran 15 tests, OK
 uv build --no-cache && PYTHONPATH=src python -B -m unittest discover -s tests
-                                                             -> Ran 147 tests in 51.333s, OK
+                                                             -> Ran 154 tests in 57.782s, OK
 ```
 
-The full suite ran once, before the last source commit ("Treat a location inside a symlink loop as
-nowhere", four lines in `routed()` and one test assertion). After that commit only the three test
-files above were run again. All runs used Python 3.12.13 with `mcp` 2.3.0. I did not run Python
-3.10; the new code uses no syntax or library call newer than 3.10.
+The full suite ran once, with `HOME` and `USERPROFILE` set to an empty scratch directory. The only
+commit after `91c5211` changes this file and nothing else. All runs used Python 3.12.13 with `mcp`
+2.3.0. I did not run Python 3.10; the new code uses no syntax or library call newer than 3.10.
