@@ -16,6 +16,9 @@ from .channels import ProtocolError
 NAME = "agent-huddle"
 # Written beside SKILL.md: the hash this installer wrote, so it replaces and removes nothing else.
 RECEIPT = ".agent-huddle-receipt.json"
+# Prefix of the file each write stages beside its target. One that a killed run left behind is ours: classification
+# ignores it, and the next install or uninstall deletes it.
+STAGING = ".agent-huddle-staging-"
 UNRELATED = "refuse: an unrelated skill of the same name is there"
 
 # The single source of the skill text; plugins/agent-huddle/skills/agent-huddle/SKILL.md is a byte-identical copy.
@@ -171,6 +174,11 @@ def _recorded(directory):
     return digest if isinstance(digest, str) and value == {"package": NAME, "schema": 1, "sha256": digest} else None
 
 
+def _leftovers(directory):
+    """Files staged by a run that was killed before it could rename or delete them."""
+    return [entry for entry in directory.iterdir() if entry.name.startswith(STAGING)] if directory.is_dir() else []
+
+
 def _install_action(home, skills):
     blocked = _blocked(home, skills)
     if blocked:
@@ -178,7 +186,9 @@ def _install_action(home, skills):
     directory = home / skills / NAME
     file = directory / "SKILL.md"
     if not file.exists():
-        return UNRELATED if directory.is_dir() and any(entry.name != RECEIPT for entry in directory.iterdir()) else "install"
+        others = directory.is_dir() and any(entry.name != RECEIPT and not entry.name.startswith(STAGING)
+                                            for entry in directory.iterdir())
+        return UNRELATED if others else "install"
     data, recorded = file.read_bytes(), _recorded(directory)
     if data == SKILL:  # Ours already; without its receipt an earlier install was interrupted.
         return "unchanged" if recorded == _digest(SKILL) else "install"
@@ -194,7 +204,7 @@ def _uninstall_action(home, skills):
     directory = home / skills / NAME
     file, recorded = directory / "SKILL.md", _recorded(directory)
     if recorded is None:
-        return "keep: not installed by agent-huddle" if file.exists() else "absent"
+        return "keep: not installed by agent-huddle" if file.exists() else "remove" if _leftovers(directory) else "absent"
     if file.exists() and _digest(file.read_bytes()) != recorded:
         return "keep: changed since it was installed"
     return "remove"
@@ -206,7 +216,7 @@ def _write(home, file, data):
         directory = directory / part
         if not directory.is_dir():
             directory.mkdir(mode=0o700)
-    fd, staged = tempfile.mkstemp(dir=directory, prefix=file.name + ".")  # Created 0600.
+    fd, staged = tempfile.mkstemp(dir=directory, prefix=STAGING)  # Created 0600.
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -241,6 +251,8 @@ def install(home: Path, names=None) -> dict:
             _write(home, file, SKILL)  # The skill first: our exact text without a receipt is completed by a rerun.
             receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
             _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
+            for leftover in _leftovers(file.parent):
+                leftover.unlink(missing_ok=True)
             written.append(str(file))
     return {**result, "applied": True, "written": written}
 
@@ -264,8 +276,8 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
     for row in rows if remove else ():
         file = Path(row["skill_file"])
         if row["action"] == "remove" and str(file) not in removed:
-            file.unlink(missing_ok=True)
-            file.with_name(RECEIPT).unlink()
+            for path in (file, file.with_name(RECEIPT), *_leftovers(file.parent)):
+                path.unlink(missing_ok=True)
             try:
                 file.parent.rmdir()
             except OSError:

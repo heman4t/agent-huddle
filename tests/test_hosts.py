@@ -210,6 +210,38 @@ class HostsTests(unittest.TestCase):
         hosts.install(self.home)
         self.assertEqual(first, self.snapshot())
 
+    def killed(self, home, at):
+        """Run install in a child that dies like SIGKILL at the at-th os.replace: its staged file stays behind."""
+        code = ("import os, sys; from pathlib import Path; from agent_huddle import hosts\n"
+                "calls = []\n"
+                "def replace(*args):\n"
+                "    calls.append(args)\n"
+                "    if len(calls) == int(sys.argv[2]): os._exit(9)\n"
+                "    real(*args)\n"
+                "real, os.replace = os.replace, replace\n"
+                "hosts.install(Path(sys.argv[1]))\n")
+        run = subprocess.run([sys.executable, "-B", "-c", code, str(home), str(at)], env={**os.environ, "PYTHONPATH": str(SRC)},
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, 9, run.stdout + run.stderr)
+
+    def test_a_killed_install_leaves_nothing_that_is_refused_later(self):
+        self.roots(".claude")
+        directory = self.home / CLAUDE
+        for at in (1, 2):  # Killed while replacing SKILL.md, then while replacing its receipt.
+            with self.subTest(killed_at=at):
+                self.killed(self.home, at)
+                self.assertEqual(len([path for path in directory.iterdir() if path.name not in ("SKILL.md", hosts.RECEIPT)]), 1)
+                self.assertEqual(self.actions(hosts.plan(self.home))["claude-code"], "install")
+                self.assertEqual(hosts.install(self.home)["written"], [str(directory / "SKILL.md")])
+                self.assertEqual(sorted(path.name for path in directory.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
+                self.assertEqual(hosts.uninstall(self.home, remove=True)["removed"], [str(directory / "SKILL.md")])
+                self.assertFalse(directory.exists())
+        # Killed before anything was installed, then uninstalled: the leftover goes and nothing is refused.
+        self.killed(self.home, 1)
+        self.assertEqual(self.actions(hosts.uninstall(self.home, remove=True))["claude-code"], "remove")
+        self.assertFalse(directory.exists())
+        self.assertEqual(self.actions(hosts.install(self.home))["claude-code"], "install")
+
     def test_uninstall_removes_only_files_that_still_match_what_was_installed(self):
         self.roots(".claude", ".codex", ".gemini/antigravity")
         hosts.install(self.home)

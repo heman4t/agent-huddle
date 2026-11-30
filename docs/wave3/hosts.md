@@ -433,7 +433,10 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
    user-level directory this project knows is `~/.agent-huddle`, the default mailbox root, which
    this command must never touch. The receipt is what lets a later release replace this one's text.
 4. **The skill is written before its receipt.** Our exact text without a receipt is completed by a
-   rerun (`install`), so an interrupted run cannot leave a file that is refused forever.
+   rerun (`install`), so an interrupted run cannot leave a file that is refused forever. Each file is
+   staged beside its target as `.agent-huddle-staging-*` and renamed into place; a staged file that a
+   killed run left behind is recognised as ours, ignored when classifying the directory, and deleted
+   by the next `install` or `uninstall --yes`.
 5. **A refused location does not block the others**, and the exit code is 2 so a script notices.
 6. **A created `CLAUDE.md` holds only the import**, not the import plus the block. The block is in
    `AGENTS.md` and arrives through the import; repeating it would load it twice.
