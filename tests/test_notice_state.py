@@ -1,0 +1,121 @@
+"""Caller-side cooldown state for `notices --text --cooldown`: location, naming, refusals, atomic private writes."""
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest import mock
+
+from agent_huddle.channels import ProtocolError
+from agent_huddle.notice_state import due, record, state_file
+
+
+class NoticeStateTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.top = Path(temp.name).resolve()
+        self.root = self.top / "mail"
+        self.root.mkdir()
+        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.top / "state"), "HOME": str(self.top / "home")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def path(self, root=None, project="demo", agent="claude-work"):
+        return state_file(root or self.root, project, agent)
+
+    @unittest.skipIf(os.name == "nt", "XDG_STATE_HOME is the POSIX location")
+    def test_location_is_per_user_and_the_name_hashes_the_store_and_seat(self):
+        path = self.path()
+        self.assertEqual(path.parent, self.top / "state" / "agent-huddle" / "notices")
+        self.assertRegex(path.name, r"\A[0-9a-f]{64}\.json\Z")
+        self.assertEqual(self.path(root=self.root / "sub" / ".."), path)  # the store's resolved path
+        others = {self.path(root=self.top / "mail2"), self.path(project="other"), self.path(agent="claude-other")}
+        self.assertEqual(len(others - {path}), 3)
+        for unset in (True, False):
+            with self.subTest(unset=unset), mock.patch.dict(os.environ, {"XDG_STATE_HOME": ""}):
+                if unset:
+                    del os.environ["XDG_STATE_HOME"]
+                self.assertEqual(self.path().parent, self.top / "home" / ".local" / "state" / "agent-huddle" / "notices")
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": "relative/state"}):
+            with self.assertRaisesRegex(ProtocolError, "absolute"):
+                self.path()
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "inside")}):
+            with self.assertRaisesRegex(ProtocolError, "outside the mailbox root"):
+                self.path()
+        self.assertFalse((self.top / "state").exists())  # naming the file creates nothing
+
+    @unittest.skipUnless(os.name == "nt", "LOCALAPPDATA is the Windows location")
+    def test_windows_location_is_local_app_data(self):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.top / "local")}):
+            self.assertEqual(self.path().parent, self.top / "local" / "agent-huddle" / "notices")
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}):
+            with self.assertRaisesRegex(ProtocolError, "LOCALAPPDATA"):
+                self.path()
+
+    def test_due_unless_nothing_newer_arrived_inside_the_cooldown(self):
+        path = self.path()
+        self.assertTrue(due(path, 5, 300, 1000.0))  # never printed
+        record(path, 5, 1000.0)
+        self.assertEqual(json.loads(path.read_text()), {"marker": 5, "printed_at": 1000.0})
+        self.assertFalse(due(path, 5, 300, 1000.0))
+        self.assertFalse(due(path, 4, 300, 1299.0))  # the newest open message finished: not an arrival
+        self.assertTrue(due(path, 6, 300, 1000.0))  # a newer store marker
+        self.assertTrue(due(path, 5, 300, 1300.0))  # the window has passed
+        self.assertTrue(due(path, 5, 300, 999.0))  # a clock that went back: when in doubt, speak
+
+    def test_unusable_state_is_due_and_record_rewrites_it(self):
+        path = self.path()
+        record(path, 1, 1.0)
+        valid = path.read_bytes()
+        for content in (b"", b"not json", b"\xff\xfe", b"[]", b'{"marker": 1}', b'{"marker": true, "printed_at": 1}',
+                        b'{"marker": 1, "printed_at": NaN}', b'{"marker": 1, "printed_at": "1"}',
+                        b'{"marker": 1, "printed_at": 1, "extra": 2}', valid + b" " * 300):
+            with self.subTest(content=content[:40]):
+                path.write_bytes(content)
+                self.assertTrue(due(path, 1, 300, 1.0))
+                record(path, 1, 1.0)
+                self.assertFalse(due(path, 1, 300, 1.0))
+        if os.name != "nt" and os.geteuid() != 0:
+            path.chmod(0)
+            self.assertTrue(due(path, 1, 300, 1.0))  # unreadable
+            record(path, 1, 1.0)
+            self.assertFalse(due(path, 1, 300, 1.0))
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits")
+    def test_record_is_private_and_atomic(self):
+        path = self.path()
+        record(path, 1, 1.0)
+        record(path, 2, 2.0)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        for directory in (path.parent, path.parent.parent):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])  # no temporary file left
+        with mock.patch("agent_huddle.notice_state.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                record(path, 3, 3.0)
+        self.assertEqual(json.loads(path.read_text()), {"marker": 2, "printed_at": 2.0})
+        self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_symlinked_directory_or_file_is_refused(self):
+        elsewhere = self.top / "elsewhere"
+        elsewhere.mkdir()
+        for name, link in (("file", lambda p: p), ("notices", lambda p: p.parent), ("agent-huddle", lambda p: p.parent.parent)):
+            with self.subTest(link=name), mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.top / ("state-" + name))}):
+                path = self.path()
+                record(path, 1, 1.0)
+                linked = link(path)
+                target = elsewhere / name
+                linked.rename(target)
+                linked.symlink_to(target)
+                for call in (lambda: due(path, 1, 300, 1.0), lambda: record(path, 2, 2.0)):
+                    with self.assertRaisesRegex(ProtocolError, "symlink"):
+                        call()
+                files = [target] if name == "file" else [p for p in target.rglob("*") if p.is_file()]
+                self.assertEqual([json.loads(p.read_text())["marker"] for p in files], [1])  # untouched, nothing added
+
+
+if __name__ == "__main__":
+    unittest.main()

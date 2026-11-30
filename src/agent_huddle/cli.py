@@ -243,6 +243,19 @@ class Mailbox(ChannelStore):
                  "age_seconds": max(0, math.floor(now - m.created_at)), "expired": now >= m.expires_at}
                 for m in self.inbox(project, agent)]
 
+    def newest_open(self, project: str, agent: str) -> int:
+        """Store-assigned rowid of the seat's newest open message, 0 without one.
+
+        Rows are never deleted (retirement only empties a body), so a later arrival always has a
+        larger rowid: "new mail" is judged by the store, never by sender-supplied text or times.
+        """
+        validate_route(self.routes, project, agent)
+        return self.db.execute(
+            """SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE project = ? AND recipient = ?
+               AND state NOT IN ('completed', 'failed') AND body != ''""",
+            (project, agent),
+        ).fetchone()[0]
+
     def notices(self, project: str, agent: str) -> list[Notice]:
         validate_route(self.routes, project, agent)
         return [Notice(*row) for row in self.db.execute(
@@ -436,6 +449,8 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--once", action="store_true")
         if name == "notices":
             sub.add_argument("--text", action="store_true", help="one plain line for a prompt hook; nothing without mail")
+            sub.add_argument("--cooldown", type=float, metavar="SECONDS",
+                             help="with --text: repeat the line only for new mail or after SECONDS (at most 86400)")
     for name in ("join", "leave", "channels", "prompt"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=True)
@@ -533,6 +548,12 @@ def main() -> int:
     # An unreadable, oversized or non-UTF-8 body never opens the mailbox; send itself rejects a blank one.
     if args.command == "send" and args.body_file is not None:
         args.body = read_body(args.body_file)
+    if args.command == "notices" and args.cooldown is not None:
+        if not args.text:
+            raise ProtocolError("--cooldown requires --text")
+        positive_bound(args.cooldown, 86400, "cooldown")
+        from .notice_state import state_file
+        args.state = state_file(args.root, args.project, args.agent)
     mailbox = Mailbox(args.root, routes)
     try:
         if args.command == "init":
@@ -554,15 +575,22 @@ def main() -> int:
         elif args.command == "inbox":
             emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])
         elif args.command == "notices":
+            from .notice_state import due, record
+            # Marker first: a message arriving before the listing is counted now and announced again next time.
+            marker = None if args.cooldown is None else mailbox.newest_open(args.project, args.agent)
             notices = mailbox.inbox_notices(args.project, args.agent)
+            now = time.time()
             if not args.text:
                 emit({"project": args.project, "agent": args.agent, "count": len(notices), "notices": notices})
-            elif notices:  # Only our own words and validated identifiers: no sender-supplied text.
+            elif notices and (marker is None or due(args.state, marker, args.cooldown, now)):
+                # Only our own words and validated identifiers: no sender-supplied text.
                 counts = Counter(notice["state"] for notice in notices)
                 states = ", ".join(f"{counts[state]} {state}" for state in TRANSITIONS if counts[state])
                 one = len(notices) == 1
                 print(f"agent-huddle: {len(notices)} open message{'' if one else 's'} for {args.agent} ({states});"
                       f" read {'it' if one else 'them'} with the inbox command", flush=True)
+                if marker is not None:  # After printing: if remembering fails, the line was still said.
+                    record(args.state, marker, now)
         elif args.command == "show":
             emit(mailbox.show(args.project, args.agent, args.id).payload())
         elif args.command == "ack":

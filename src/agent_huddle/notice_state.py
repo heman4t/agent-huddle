@@ -1,0 +1,80 @@
+"""Caller-side memory for `notices --text --cooldown`: what one user last announced for one seat.
+
+It lives in the user's state directory, never in or under a mailbox root, and nothing here writes a
+store: a mailbox may later be shared or served to other machines. It is a convenience, not a security
+boundary: any process of the same account can edit or delete it, which at worst repeats a line or
+holds one back until new mail arrives or the cooldown passes.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+
+from .channels import ProtocolError
+
+_LIMIT = 256  # bytes: one marker and one time, nothing else
+
+
+def state_file(root: Path, project: str, agent: str) -> Path:
+    """One file per (store, seat). Its name is a hash, so no path or name appears in it."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            raise ProtocolError("LOCALAPPDATA is not set; notices --cooldown keeps its state there")
+    else:
+        base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    if not Path(base).is_absolute():
+        raise ProtocolError("the notices --cooldown state directory must be absolute (XDG_STATE_HOME or LOCALAPPDATA)")
+    directory = Path(base, "agent-huddle", "notices")
+    root = root.resolve()
+    if directory.resolve().is_relative_to(root):
+        raise ProtocolError("the notices --cooldown state directory must be outside the mailbox root")
+    key = json.dumps([str(root), project, agent]).encode("utf-8")
+    return directory / (hashlib.sha256(key).hexdigest() + ".json")
+
+
+def _refuse_symlinks(path: Path) -> None:
+    for part in (path.parent.parent, path.parent, path):
+        if part.is_symlink():
+            raise ProtocolError(f"refusing a symlink in the notices --cooldown state: {part}")
+
+
+def due(path: Path, marker: int, cooldown: float, now: float) -> bool:
+    """Print unless the last printed line already covered this marker and is younger than the cooldown.
+
+    A missing file means never printed. An unreadable, malformed or oversized one is due too:
+    when in doubt the hook speaks, and record() then rewrites it.
+    """
+    _refuse_symlinks(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(_LIMIT + 1)
+        value = json.loads(data) if len(data) <= _LIMIT else None
+    except (OSError, ValueError):
+        return True
+    if not isinstance(value, dict) or set(value) != {"marker", "printed_at"}:
+        return True
+    last, printed_at = value["marker"], value["printed_at"]
+    if type(last) is not int or type(printed_at) not in (int, float) or not math.isfinite(printed_at):
+        return True
+    return marker > last or not 0 <= now - printed_at < cooldown
+
+
+def record(path: Path, marker: int, printed_at: float) -> None:
+    """Remember a printed line: a temporary file in the same private directory, then os.replace."""
+    for directory in (path.parent.parent, path.parent):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _refuse_symlinks(path)
+    fd, temporary = tempfile.mkstemp(prefix=".notice-", dir=path.parent)  # created 0600
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as out:
+            out.write(json.dumps({"marker": marker, "printed_at": printed_at}))
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise

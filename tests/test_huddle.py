@@ -31,11 +31,14 @@ class HuddleTests(unittest.TestCase):
         self.root = pathlib.Path(self.tmp.name) / "store"
         self.root.mkdir()
         (self.root / "config.json").write_text(json.dumps({"version": 1, "projects": {"demo": ["codex", "claude", "gemini"]}}))
+        # notices --cooldown keeps per-user state; never let a test reach the real one.
+        self.state_home = pathlib.Path(self.tmp.name) / "state"
+        self.env = {**os.environ, "XDG_STATE_HOME": str(self.state_home)}
 
     def run_cli(self, *args, ok=True, stdin=None):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--root", str(self.root), *args],
-            capture_output=True, text=True, timeout=10, input=stdin,
+            capture_output=True, text=True, timeout=10, input=stdin, env=self.env,
         )
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -376,6 +379,97 @@ class HuddleTests(unittest.TestCase):
                      "--agent", agent, "--text"], capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, line, ""))
+
+    def notices_text(self, agent, *extra, env=None):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--root", str(self.root), "notices", "--project", "demo",
+             "--agent", agent, "--text", *extra], capture_output=True, text=True, timeout=10, env=env or self.env,
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    def notice_state(self):
+        files = list((self.state_home / "agent-huddle" / "notices").iterdir())
+        self.assertEqual(len(files), 1)
+        return files[0]
+
+    def test_notices_cooldown_repeats_only_for_new_mail_or_after_the_window(self):
+        one = "agent-huddle: 1 open message for claude (1 queued); read it with the inbox command\n"
+        two = "agent-huddle: 2 open messages for claude (2 queued); read them with the inbox command\n"
+        quiet, cool = (0, "", ""), ("--cooldown", "300")
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        self.assertFalse(self.state_home.exists())  # no mail: nothing printed, nothing remembered
+        self.send("b-first")
+        self.assertEqual(self.notices_text("claude", *cool), (0, one, ""))
+        state = self.notice_state()
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        self.send("b-first")  # an idempotent retry adds no message
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        # Each seat keeps its own state: another seat's first line is not held back.
+        self.send("for-gemini", recipient="gemini")
+        self.assertEqual(self.notices_text("gemini", *cool)[1].count("\n"), 1)
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        # A new arrival speaks at once, even with an earlier id and an old creation time:
+        # only the store-assigned order counts, never sender-chosen text.
+        self.send("a-second")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET created_at = 0 WHERE message_id = 'a-second'")
+        self.assertEqual(self.notices_text("claude", *cool), (0, two, ""))
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        self.assertEqual(self.notices_text("claude"), (0, two, ""))  # without --cooldown it always speaks
+        self.finish("a-second")  # finished mail is not an arrival
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        remembered = json.loads(state.read_text())
+        self.assertEqual(set(remembered), {"marker", "printed_at"})
+        state.write_text(json.dumps({**remembered, "printed_at": time.time() - 301}))
+        self.assertEqual(self.notices_text("claude", *cool), (0, one, ""))  # the window has passed
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+
+    def test_notices_cooldown_never_writes_the_store_or_under_its_root(self):
+        self.send("one")
+        def files():
+            return {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        before = files()
+        for _ in range(2):
+            self.notices_text("claude", "--cooldown", "300")
+        self.assertEqual(files(), before)
+        self.assertRegex(self.notice_state().name, r"\A[0-9a-f]{64}\.json\Z")  # no path or name in it
+        inside = {**self.env, "XDG_STATE_HOME": str(self.root / "state")}
+        code, out, err = self.notices_text("claude", "--cooldown", "300", env=inside)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("outside the mailbox root", json.loads(err)["error"])
+        self.assertEqual(files(), before)
+
+    def test_unusable_cooldown_state_speaks_and_is_rewritten_but_a_symlink_is_refused(self):
+        line = "agent-huddle: 1 open message for claude (1 queued); read it with the inbox command\n"
+        self.send("one")
+        self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, line, ""))
+        state = self.notice_state()
+        for content in (b"not json", b'{"marker": 1}', json.dumps(json.loads(state.read_text())).encode() + b" " * 300):
+            with self.subTest(content=content[:20]):
+                state.write_bytes(content)
+                self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, line, ""))
+                self.assertEqual(set(json.loads(state.read_text())), {"marker", "printed_at"})
+                self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, "", ""))
+        if os.name == "nt":
+            return
+        target = pathlib.Path(self.tmp.name) / "elsewhere.json"
+        target.write_text(state.read_text())
+        state.unlink()
+        state.symlink_to(target)
+        code, out, err = self.notices_text("claude", "--cooldown", "300")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("symlink", json.loads(err)["error"])
+
+    def test_notices_cooldown_is_bounded_and_needs_text(self):
+        for value in ("0", "-1", "nan", "inf", "86401"):
+            with self.subTest(value=value):
+                result = self.run_cli("notices", "--project", "demo", "--agent", "claude", "--text",
+                                      "--cooldown", value, ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], "cooldown must be greater than zero and at most 86400")
+        result = self.run_cli("notices", "--project", "demo", "--agent", "claude", "--cooldown", "300", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"], "--cooldown requires --text")
+        self.assertFalse((self.root / "mailbox.sqlite3").exists())  # refused before the store opens
+        self.assertFalse(self.state_home.exists())
 
     def test_watch_timeout_is_not_reported_as_delivery(self):
         result = self.run_cli("watch", "--project", "demo", "--agent", "claude",

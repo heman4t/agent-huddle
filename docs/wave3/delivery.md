@@ -47,3 +47,106 @@ default, and is outside this lane's region, so it stays.
 `ttl=None`, the help text) and
 `tests/test_mcp_server.py::test_send_without_ttl_gets_the_store_default_and_explicit_bounds_hold`.
 The `send` test helper no longer passes `--ttl 3600`, so every other CLI test now runs on the default.
+
+## 2. `notices --text --cooldown SECONDS`
+
+**User-facing behaviour.** A prompt or tool hook fires on every turn. With `--cooldown N` the notice line is
+printed only when the seat has open mail **and** either something new has arrived for that seat since the last
+printed line, or at least N seconds have passed since it. Otherwise nothing is printed and the exit code is still
+0. Without `--cooldown`, `notices --text` behaves exactly as in 0.4.0. Output is still exactly one line or nothing.
+
+- `N` must be greater than zero and at most 86,400 (24 hours), and `--cooldown` is valid only with `--text`.
+  Both refusals happen before the mailbox is opened, so a mistyped hook creates no store.
+- "New" is judged by a value the store assigns: the SQLite `rowid` of the newest open message addressed to the
+  seat. Rows are never deleted (retirement only empties a body), so a later arrival always has a larger rowid.
+  Sender-chosen text (ids, bodies) and sender-process times (`created_at`) play no part. An idempotent retry of
+  the same message adds no row and is not new. Finishing the newest message is not an arrival either.
+- The marker is read before the listing, so a message that arrives between the two reads is counted in this line
+  and announced again on the next call (when in doubt, the hook speaks).
+- The line is printed first and the state written after. If writing fails, the line was still delivered; the
+  command then reports the error on stderr and exits 2 (a hook that discards stderr and ends `|| true` still
+  shows the line).
+
+```text
+$ agent-huddle --root ./mailbox notices --project demo --agent reviewer --text --cooldown 300
+agent-huddle: 1 open message for reviewer (1 queued); read it with the inbox command
+$ agent-huddle --root ./mailbox notices --project demo --agent reviewer --text --cooldown 300
+$ echo $?
+0
+
+$ agent-huddle --root ./mailbox notices --project demo --agent reviewer --cooldown 300
+{"error": "--cooldown requires --text"}                                    (stderr, exit 2)
+$ agent-huddle --root ./mailbox notices --project demo --agent reviewer --text --cooldown 0
+{"error": "cooldown must be greater than zero and at most 86400"}           (stderr, exit 2)
+$ XDG_STATE_HOME=relative agent-huddle --root ./mailbox notices ... --text --cooldown 300
+{"error": "the notices --cooldown state directory must be absolute (XDG_STATE_HOME or LOCALAPPDATA)"}
+$ XDG_STATE_HOME=./mailbox/state agent-huddle --root ./mailbox notices ... --text --cooldown 300
+{"error": "the notices --cooldown state directory must be outside the mailbox root"}
+
+$ agent-huddle notices --help
+  --cooldown SECONDS  with --text: repeat the line only for new mail or after
+                      SECONDS (at most 86400)
+```
+
+**Where the state lives (caller side, never the mailbox).** No new table, no file in or under the mailbox root,
+no write to the store: a mailbox may later be shared or served to other machines, and what one user's hook has
+already said is that user's business.
+
+- POSIX: `${XDG_STATE_HOME:-~/.local/state}/agent-huddle/notices/`. Windows: `%LOCALAPPDATA%\agent-huddle\notices\`.
+  An empty `XDG_STATE_HOME` means unset (the shell `:-` rule); a relative one, a missing `LOCALAPPDATA`, or a
+  location inside the mailbox root is refused (exit 2).
+- One file per (store, seat), named `<sha256>.json`, the hash of the store's resolved path, the project and the
+  seat identity. No path or name appears in the file name.
+- `agent-huddle/` and `notices/` are created 0700, the file 0600. Writes are atomic: a temporary file in the same
+  directory, then `os.replace`.
+- Content is the announced marker and the time it was printed, nothing else (no body, sender, session or path):
+  `{"marker": 1, "printed_at": 1796047353.9878662}`.
+- A missing file means "never printed". An unreadable, malformed or oversized (over 256 bytes) file, or one whose
+  time lies in the future, makes the line print, and the file is rewritten.
+- A symlinked `agent-huddle/` or `notices/` directory or a symlinked state file is refused with a clear error and
+  exit 2, with nothing on stdout. (`~/.local/state` itself may be a symlink; dotfile setups do that.)
+- **The state is a convenience, not a security boundary.** Any process of the same OS account can edit or delete
+  it. The worst it can do is make a hook repeat a line, or hold one back until new mail arrives or the cooldown
+  passes. It never hides mail from `inbox`.
+
+**The store is unchanged (proved once against v0.4.0).** In a scratch directory with a temporary HOME and
+`XDG_STATE_HOME`, `git archive v0.4.0 | tar -x -C v040`, then:
+
+```text
+NEW = python -B huddle.py --root $B/mailbox                 (this branch)
+OLD = python -B -I $B/v040/huddle.py --root $B/mailbox      (v0.4.0)
+$NEW init --project demo --agents builder reviewer                -> {"ready": true, ...}
+$NEW send --project demo --sender builder --recipient reviewer --id review-001 --body "please review"
+                                                                  -> expires_at - created_at = 86400
+$NEW inbox --project demo --agent reviewer                        -> [review-001, queued]
+$NEW notices --project demo --agent reviewer --text --cooldown 300 -> the line
+$NEW notices --project demo --agent reviewer --text --cooldown 300 -> nothing, exit 0
+$OLD capabilities                                                 -> {"package_version": "0.4.0", ...}
+$OLD doctor   -> {"ready": true, "read_only": true, "project_count": 1, "sqlite_version": "3.53.4", "journal_mode": "delete", "sidecars_created": [], "checks": {"configuration": "ok", "channel_schema": "ok", "quick_check": "ok", "foreign_key_check": "ok"}}
+$OLD inbox --project demo --agent reviewer                        -> [review-001, queued, expires_at +86400]
+$OLD show --project demo --agent reviewer --id review-001         -> the message
+$OLD ack --project demo --agent reviewer --id review-001 --state received   -> state received
+$OLD send --project demo --sender reviewer --recipient builder --id reply-001 --reply-to review-001 --body "on it"
+                                                                  -> queued (v0.4.0's own 3600 default)
+$OLD notices --project demo --agent builder --text                -> agent-huddle: 1 open message for builder (1 queued); ...
+$OLD doctor                                                       -> {"ready": true, ... all "ok"}
+ls -la $B/mailbox        -> config.json, mailbox.sqlite3 only
+sqlite_master            -> tables acknowledgments, messages, seats; indexes bridge_ack_message, bridge_open,
+                            bridge_retire, bridge_watch and the autoindexes: the 0.4.0 set, nothing added
+state file               -> $B/home/state/agent-huddle/notices/4bbc99a3...e11b8.json (drwx------ dirs, -rw------- file)
+```
+
+**Tests.** `tests/test_huddle.py`: `test_notices_cooldown_repeats_only_for_new_mail_or_after_the_window`,
+`test_notices_cooldown_never_writes_the_store_or_under_its_root` (byte-identical files under the root before and
+after), `test_unusable_cooldown_state_speaks_and_is_rewritten_but_a_symlink_is_refused`,
+`test_notices_cooldown_is_bounded_and_needs_text`. New `tests/test_notice_state.py` (location, hash naming,
+refusals, due/record rules, unreadable and malformed state, 0600/0700 modes, atomic write that leaves the old file
+on failure; one Windows-only location test that is skipped elsewhere). All `HuddleTests` subprocesses now run with
+a temporary `XDG_STATE_HOME`. Seven mutations of the new code (comparison, size limit, clock check, symlink
+refusal, root check, rowid marker, `--text` requirement) were each killed by these tests.
+
+**Finding outside this lane.** `notices` is not strictly read-only on the store today, and was not in 0.4.0 either:
+it opens the store through `Mailbox()`, which creates a missing store and runs the 24-hour retention pass
+(`retire_finished`, a write transaction that only changes rows when something is due). The cooldown adds no write
+of its own. If `notices` must become strictly read-only (for a served mailbox), it should open the store the way
+`doctor` and the MCP read tools do (`mode=ro`, `query_only`).
