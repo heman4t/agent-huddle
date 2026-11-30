@@ -92,6 +92,10 @@ $ XDG_STATE_HOME=./mailbox/state agent-huddle --root ./mailbox notices ... --tex
 $ XDG_STATE_HOME=$PWD/MAIL/state agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 300
 {"error": "the notices --cooldown state directory must be outside the mailbox root"}      (macOS, case-insensitive)
 exit=2
+$ ln -s loop loop
+$ XDG_STATE_HOME=$PWD/loop agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 300
+{"error": "the notices --cooldown state directory cannot be resolved: Symlink loop from '$PWD/loop/agent-huddle/notices'"}
+exit=2                                     (Python 3.10-3.12 raise RuntimeError here; it is now this JSON error)
 
 $ agent-huddle notices --help
   --cooldown SECONDS  with --text: repeat the line only for new mail or after
@@ -207,13 +211,28 @@ path inside `test_unusable_cooldown_state_speaks_and_is_rewritten_but_a_symlink_
 `tests/test_huddle.py`); `test_a_case_variant_of_the_root_is_still_the_root` (skipped on a case-sensitive file
 system), `test_a_state_directory_another_account_owns_or_may_write_is_refused` and the
 `[st_dev, st_ino, rowid]` rules in `test_due_unless_the_same_marker_was_said_inside_the_cooldown`
-(`tests/test_notice_state.py`). Each was seen to fail before its fix.
+(`tests/test_notice_state.py`); `test_a_symlink_loop_in_the_state_location_is_the_usual_json_error`
+(`tests/test_huddle.py`). Each was seen to fail before its fix.
 
 **Finding outside this lane.** `notices` is not strictly read-only on the store today, and was not in 0.4.0 either:
 it opens the store through `Mailbox()`, which creates a missing store and runs the 24-hour retention pass
 (`retire_finished`, a write transaction that only changes rows when something is due). The cooldown adds no write
 of its own. If `notices` must become strictly read-only (for a served mailbox), it should open the store the way
 `doctor` and the MCP read tools do (`mode=ro`, `query_only`).
+
+**Second finding outside this lane (not fixed here).** A symlink loop in `--root` itself still ends in a Python
+traceback with exit 1 on 3.10-3.12, for every store command, as in 0.4.0: `main()` calls `args.root.resolve()`
+and `entrypoint()` catches only `ValueError`, `sqlite3.Error` and `OSError`. Captured on this branch:
+
+```text
+$ ln -s loop loop; agent-huddle --root ./loop notices --project demo --agent reviewer --text
+RuntimeError: Symlink loop from '$PWD/loop'                      (last traceback line)
+exit=1
+```
+
+This lane fixed only the cooldown state location (`notice_state.state_file`, above). The shared fix belongs in
+`main()` or `entrypoint()` (for example, turn a `RuntimeError` from `resolve()` into a `ProtocolError`), which the
+other lanes also edit; it is left to the integrator.
 
 ## 3. Seat ownership is stated honestly: `"seat_ownership": "cooperative"`
 

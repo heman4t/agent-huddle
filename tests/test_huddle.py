@@ -519,6 +519,15 @@ class HuddleTests(unittest.TestCase):
                                 "agent-huddle: 1 open message for claude (1 queued); read it with the inbox command"})
         self.assertEqual(hook(main), "")  # inside the cooldown
 
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_symlink_loop_in_the_state_location_is_the_usual_json_error(self):
+        self.send("one")
+        loop = pathlib.Path(self.tmp.name) / "loop"
+        loop.symlink_to(loop)
+        code, out, err = self.notices_text("claude", "--cooldown", "300", env={**self.env, "XDG_STATE_HOME": str(loop)})
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertEqual(set(json.loads(err)), {"error"})
+
     def test_notices_cooldown_is_bounded_and_needs_text(self):
         for value in ("0", "-1", "nan", "inf", "86401"):
             with self.subTest(value=value):

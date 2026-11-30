@@ -32,8 +32,12 @@ def state_file(root: Path, project: str, agent: str) -> Path:
     if not Path(base).is_absolute():
         raise ProtocolError("the notices --cooldown state directory must be absolute (XDG_STATE_HOME or LOCALAPPDATA)")
     directory = Path(base, "agent-huddle", "notices")
-    root = root.resolve()
-    if _inside(directory.resolve(), root):
+    try:
+        root = root.resolve()
+        inside = _inside(directory.resolve(), root)
+    except RuntimeError as error:  # a symlink loop on Python 3.10-3.12; later versions raise OSError or none
+        raise ProtocolError(f"the notices --cooldown state directory cannot be resolved: {error}") from None
+    if inside:
         raise ProtocolError("the notices --cooldown state directory must be outside the mailbox root")
     key = json.dumps([str(root), project, agent]).encode("utf-8")
     return directory / (hashlib.sha256(key).hexdigest() + ".json")
