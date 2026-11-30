@@ -5,12 +5,29 @@ build-backend = "uv_build"
 [project]
 name = "agent-huddle"
 version = "0.5.0"
-description = "Offline SQLite mailboxes and session-owned channel seats for local agents"
+description = "A local mailbox that lets AI coding chats on one computer pass work to each other through channels and seats"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = [
+    "ai-agents",
+    "coding-agents",
+    "multi-agent",
+    "coordination",
+    "mailbox",
+    "sqlite",
+    "mcp",
+    "claude-code",
+    "codex",
+]
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/heman4t/agent-huddle"
+Documentation = "https://github.com/heman4t/agent-huddle/tree/main/docs"
+Changelog = "https://github.com/heman4t/agent-huddle/blob/main/CHANGELOG.md"
+Issues = "https://github.com/heman4t/agent-huddle/issues"
 
 [project.optional-dependencies]
 mcp = ["mcp>=2.3.0,<2.4"]
