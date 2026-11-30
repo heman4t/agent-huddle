@@ -64,9 +64,10 @@ printed line, or at least N seconds have passed since it. Otherwise nothing is p
   - Rows are never deleted (retirement only empties a body), so within one database the rowid changes only when
     mail arrives. An idempotent retry of the same message adds no row and is not new. Finishing a message is not
     an arrival either: the newest row stays the newest.
-  - A store restored from `backup` or re-created at the same path starts its rowids again. Its database file is
-    another file (another `st_ino`), and its rowid may also be lower than the remembered one; either difference
-    makes the line speak at once instead of holding it back for up to the cooldown.
+  - A store restored from `backup` or re-created at the same path starts its rowids again. When the restore puts
+    another database file in place (another `st_ino`, as `rm -r mail && cp -Rp snap mail` does), or the newest
+    rowid differs from the remembered one, the line speaks at once instead of being held back for up to the
+    cooldown. A restore that writes into the existing file keeps its `st_ino`: see "Known limits" below.
   - The state file still holds no path or name: the identity is two numbers.
 - The marker is read before the listing, so a message that arrives between the two reads is counted in this line
   and announced again on the next call (when in doubt, the hook speaks).
@@ -395,10 +396,8 @@ Source: https://code.claude.com/docs/en/hooks
   and, through the shared state file, keep the main chat's prompt and tool hooks quiet for the whole cooldown.
   - The recipe therefore reads its whole input (`input=$(cat ...)`) and exits 0 with nothing on stdout when it
     contains the key `"agent_id"`. `cat` returns when the host closes the input after writing it, and the 10 s
-    timeout bounds it otherwise; the command still always exits 0. Inside a JSON string a quote is always escaped (`\"agent_id\"`), so a tool
-    input or result that merely *mentions* `"agent_id"` does not match. A tool whose own input or result is an
-    object with a key named `agent_id` would match: that one main-chat call stays silent, nothing is recorded, and
-    the next call speaks.
+    timeout bounds it otherwise; the command still always exits 0. The match is plain text, so a main-chat call can
+    match too: see "Known limits" below.
   - The page does not say in so many words that the main conversation's input has no `agent_id`. Its
     `PostToolUse` and `UserPromptSubmit` examples carry none, and the field is described only for subagents and
     in-process teammates. If a main-chat call ever carried it, the tool hook would stay silent and the
@@ -654,6 +653,43 @@ No documented Antigravity mechanism wakes an idle session, and no outside messag
   are separate wave-3/0.6.0 items (not done here), and none of the other four hosts documents one.
 - **Not done in this lane.** The Monitor/watch re-arm recipe from the wave-3 plan. It is not a hook, and it was
   not in this lane's item list.
+
+## Known limits (documented, not fixed)
+
+- **An in-place restore can hold back one new-mail line until the cooldown passes.** The cooldown marker is
+  `[st_dev, st_ino, rowid]`. A restore that writes the backup into the existing `mailbox.sqlite3` keeps its inode:
+  SQLite's own `sqlite3 mail/mailbox.sqlite3 ".restore snap/mailbox.sqlite3"`, or `cp snap/mailbox.sqlite3 mail/`.
+  If the seat's newest rowid in the restored store then reaches the remembered one, the marker is identical and
+  that arrival is not announced until the cooldown passes (at most `--cooldown` seconds; 900 or 1800 in the
+  recipes). The mail itself is never hidden: `inbox` lists it, and the next arrival speaks at once. Captured with
+  `cp` (round-3 review case f5b; f5c, with `.restore`, behaved the same):
+
+  ```text
+  (sent m1, m2, m3; backup --out ./snap; sent m4)
+  $ agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 900
+  agent-huddle: 4 open messages for reviewer (4 queued); read them with the inbox command
+  state: {"marker": [16777234, 230664314, 4], ...}
+  $ cp snap/mailbox.sqlite3 mail/mailbox.sqlite3                     (ls -i: 230664314 before and after)
+  (sent "fresh": rowid 4 again)
+  $ agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 900
+  exit=0                                                             (nothing: the same marker)
+  $ agent-huddle --root ./mail inbox --project demo --agent reviewer -> m1, m2, m3, fresh
+  (sent "next": rowid 5)
+  $ agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 900
+  agent-huddle: 5 open messages for reviewer (5 queued); read them with the inbox command
+  ```
+
+  On some file systems (ext4, for example) an `rm`-then-copy restore may also reuse the freed inode, with the same
+  effect; that case was not reproduced here. Restoring with the store's own tools into a new file avoids it.
+- **The Claude Code `PostToolUse` guard matches text, not the `agent_id` field.** The recipe skips any call whose
+  input contains `"agent_id"` with both quotes. Inside a JSON string a quote is escaped (`\"`), so a tool input or
+  result that only *mentions* `"agent_id"` in running text does not match. A main-chat call still matches when its
+  input or result has a key named `agent_id`, a string that is exactly `agent_id` (for example a Grep call whose
+  pattern is `agent_id`, round-3 review case `grep_case.py`), or a string that ends in `"agent_id`. The effect is
+  only that this one hook call is skipped: it prints nothing and records nothing, so the next tool call or the next
+  `UserPromptSubmit` hook still speaks. Narrowing the match (for example to the key form `"agent_id":`) would change
+  the published recipe and its pinned test; this lane leaves the recipe as it is. (Checked by piping each of those
+  inputs, and a quoted and a bare mention, through the recipe's `case` pattern under `sh`.)
 
 ## New files (for `bundle.py` SOURCE)
 
