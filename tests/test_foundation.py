@@ -135,6 +135,18 @@ class ReadingTests(BriefCase):
                     self.write(brief)
                     self.refused("relative path|must be text")
 
+    def test_a_route_path_with_a_bracket_is_refused(self):
+        # fnmatch reads [ab] as a class and an unclosed [ as itself, so a bracket would make "literal" ambiguous.
+        for bad in ("[", "]", "[ab]", "sites/a[b", "sites/[!x]yz", "x[y/q[r"):
+            with self.subTest(bad=bad):
+                self.write({**VALID, "channels": [channel(paths=["docs", bad]), channel(name="any", paths=["sites/*"])]})
+                self.refused(r"channels\[0\].paths entry holds \[ or \]; only \*, \*\* and \? are wildcards")
+        self.write({**VALID, "channels": [channel(paths=["sites/x?z", "sites/*", "src/**/gen", "**"])],
+                    "read_first": ["docs/[draft].md"]})  # a pointer is a file name, never matched as a glob
+        found = self.read()
+        self.assertEqual(found["status"], "present", found)
+        self.assertEqual(found["read_first"], [{"path": "docs/[draft].md", "exists": False}])
+
     def test_unparseable_or_oversized_files_are_refused(self):
         padded = json.dumps({**VALID, "purpose": "x" * 70000}).encode()
         cases = [
@@ -309,8 +321,8 @@ class RouteTests(BriefCase):
             ([("web-all", "sites"), ("website-xyz", "sites/xyz"), ("src", "sites/xyz/src")], [("src", "sites/xyz/src")]),
             ([("a", "sites/*/src"), ("b", "sites/xyz")], [("a", "sites/*/src"), ("b", "sites/xyz")]),
             ([("a", "sites/xyz"), ("b", "sites/xyz")], [("a", "sites/xyz"), ("b", "sites/xyz")]),
-            ([("a", "sites/x?z"), ("b", "sites/[x]yz"), ("c", "*/xyz")], [("a", "sites/x?z"), ("b", "sites/[x]yz"),
-                                                                        ("c", "*/xyz")]),  # one literal each
+            ([("a", "sites/x?z"), ("b", "sites/*yz"), ("c", "*/xyz")], [("a", "sites/x?z"), ("b", "sites/*yz"),
+                                                                       ("c", "*/xyz")]),  # one literal each
         ]
         for matches, expected in cases:
             with self.subTest(matches=matches):

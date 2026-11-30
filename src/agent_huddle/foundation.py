@@ -135,6 +135,8 @@ def _validate(obj, directory: Path, agents) -> dict:
         paths = _items(raw.get("paths", []), f"{where}.paths")
         for path in paths:
             _relative(path, f"{where}.paths entry")
+            if "[" in path or "]" in path:  # fnmatch reads [ab] as a class but an unclosed [ as itself
+                raise ProtocolError(f"brief {where}.paths entry holds [ or ]; only *, ** and ? are wildcards")
         keywords = [_text(keyword, f"{where}.keywords entry", _MAX_NAME)
                     for keyword in _items(raw.get("keywords", []), f"{where}.keywords")]
         channels.append({"name": name, "purpose": _text(raw["purpose"], f"{where}.purpose"),
@@ -192,8 +194,8 @@ def _covers(glob: tuple[str, ...], parts: tuple[str, ...]) -> bool:
 
 
 def _literal(glob: str) -> int:
-    """How specific a path glob is: the number of its segments that hold no wildcard (*, ? or [)."""
-    return sum(not any(mark in part for mark in "*?[") for part in glob.split("/"))
+    """How specific a path glob is: the number of its segments that hold no wildcard (* or ?; [ is refused)."""
+    return sum(not any(mark in part for mark in "*?") for part in glob.split("/"))
 
 
 def routed(found: dict, directory: Path | None, location: Path | None) -> list[tuple[str, str]]:
