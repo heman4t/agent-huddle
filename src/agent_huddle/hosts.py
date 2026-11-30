@@ -288,12 +288,18 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
             action = f"keep: it also serves {', '.join(others)}; name each with --host to remove it"
         rows.append({"host": host, "action": action, "skill_file": str(home / skills / NAME / "SKILL.md"),
                      "location_serves": _readers(skills)})
-    removed = []
+    removed, failed = [], {}
     for row in rows if remove else ():
         file = Path(row["skill_file"])
-        if row["action"] == "remove" and str(file) not in removed:
-            for path in (file, file.with_name(RECEIPT), *_leftovers(file.parent)):
-                path.unlink(missing_ok=True)
+        if row["action"] == "remove" and str(file) in failed:  # Another host's row for this location already failed.
+            row["action"] = failed[str(file)]
+        elif row["action"] == "remove" and str(file) not in removed:
+            try:
+                for path in (file, file.with_name(RECEIPT), *_leftovers(file.parent)):
+                    path.unlink(missing_ok=True)
+            except OSError as error:  # Reported in its row; the other locations are still removed.
+                row["action"] = failed[str(file)] = f"fail: {error}"
+                continue
             try:
                 file.parent.rmdir()
             except OSError:

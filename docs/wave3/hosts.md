@@ -61,7 +61,8 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   from `~/.claude/skills` when only Claude Code needs a copy, or when our copy is already there.
 - When a location is refused, or writing it fails with an operating-system error (its row says
   `fail: ` and the error), the others are still installed, the whole result is printed on stdout
-  and the command exits 2.
+  and the command exits 2. `uninstall --yes` does the same when removing a location fails: the
+  others are still removed, the failed row says `fail: ` and the error, and it exits 2.
 
 ### Captured output
 

@@ -427,6 +427,24 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(list(locked.iterdir()), [])
         self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
 
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root writes anywhere")
+    def test_a_location_that_cannot_be_removed_is_reported_and_the_others_are_still_removed(self):
+        self.roots(".claude", ".codex", ".gemini/antigravity")
+        hosts.install(self.home)
+        locked = self.home / CLAUDE  # The first location uninstall reaches.
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        run = self.cli("uninstall", "--yes", code=2)
+        result = json.loads(run.stdout)  # The whole result, although one location failed.
+        self.assertEqual(sorted(result["removed"]), sorted(str(self.home / location / "SKILL.md") for location in (SHARED, ANTIGRAVITY)))
+        rows = {row["host"]: row for row in result["hosts"]}
+        self.assertTrue(rows["claude-code"]["action"].startswith("fail: "), rows["claude-code"]["action"])
+        self.assertIn("Permission denied", rows["claude-code"]["action"])
+        self.assertEqual((rows["codex"]["action"], rows["antigravity"]["action"]), ("remove", "remove"))
+        self.assertEqual(json.loads(run.stderr)["error"], "failed for claude-code; see each host's action")
+        self.assertEqual(sorted(path.name for path in locked.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
+        self.assertFalse((self.home / SHARED).exists() or (self.home / ANTIGRAVITY).exists())
+
     def test_skill_text_follows_the_agent_skills_format(self):
         text = hosts.SKILL.decode("utf-8")
         opening, frontmatter, body = text.split("---\n", 2)
