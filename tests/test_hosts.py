@@ -1,0 +1,262 @@
+"""User-level host skill: a temporary HOME only; never a mailbox, a settings file or an MCP config."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from agent_huddle import hosts
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+CLAUDE = Path(".claude", "skills", "agent-huddle")
+SHARED = Path(".agents", "skills", "agent-huddle")
+ANTIGRAVITY = Path(".gemini", "config", "skills", "agent-huddle")
+# Every settings and MCP file the hosts keep at user level: none may ever be created or changed.
+SETTINGS = (".claude/settings.json", ".claude.json", ".codex/config.toml", ".gemini/settings.json",
+            ".gemini/config/mcp_config.json", ".cursor/mcp.json", ".copilot/mcp-config.json")
+
+
+class HostsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="huddle hosts ")
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name).resolve() / "home"
+        self.home.mkdir()
+
+    def roots(self, *names):
+        for name in names:
+            (self.home / name).mkdir(parents=True)
+
+    def snapshot(self):
+        """Every entry below the temporary HOME: its kind, permission bits and bytes."""
+        return {str(path.relative_to(self.home)): (path.is_symlink(), path.lstat().st_mode,
+                                                   path.read_bytes() if path.is_file() else None)
+                for path in sorted(self.home.rglob("*"))}
+
+    def actions(self, result):
+        return {row["host"]: row["action"] for row in result["hosts"]}
+
+    def cli(self, *args, code=0):
+        env = {**os.environ, "PYTHONPATH": str(SRC), "HOME": str(self.home), "USERPROFILE": str(self.home)}
+        run = subprocess.run([sys.executable, "-B", "-c", "from agent_huddle.cli import entrypoint; raise SystemExit(entrypoint())",
+                              "hosts", *args], env=env, cwd=self.temp.name, capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+        return run
+
+    def test_plan_names_every_host_and_writes_nothing(self):
+        self.roots(".claude", ".gemini")
+        before = self.snapshot()
+        result = hosts.plan(self.home)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual((result["command"], result["applied"]), ("plan", False))
+        rows = {row["host"]: row for row in result["hosts"]}
+        self.assertEqual(sorted(rows), ["antigravity", "claude-code", "codex", "copilot-cli", "cursor", "gemini-cli"])
+        self.assertEqual(rows["claude-code"], {
+            "host": "claude-code", "root": str(self.home / ".claude"), "present": True, "action": "install",
+            "skill_file": str(self.home / CLAUDE / "SKILL.md"), "location_serves": ["claude-code", "cursor"],
+            "mcp_registration": rows["claude-code"]["mcp_registration"]})
+        self.assertEqual(self.actions(result), {
+            "claude-code": "install", "gemini-cli": "install", "antigravity": "install",
+            "codex": "skip: host not present", "cursor": "skip: host not present", "copilot-cli": "skip: host not present"})
+        # One shared Agent Skills directory serves four hosts; none of them gets a second copy elsewhere.
+        for name in ("codex", "gemini-cli", "cursor", "copilot-cli"):
+            self.assertEqual(rows[name]["skill_file"], str(self.home / SHARED / "SKILL.md"))
+            self.assertEqual(rows[name]["location_serves"], ["codex", "copilot-cli", "cursor", "gemini-cli"])
+        self.assertEqual(rows["antigravity"]["skill_file"], str(self.home / ANTIGRAVITY / "SKILL.md"))
+        # Registration is text for the operator: a command where the host documents one, a sentence otherwise.
+        self.assertTrue(rows["claude-code"]["mcp_registration"].startswith("claude mcp add "))
+        self.assertTrue(rows["codex"]["mcp_registration"].startswith("codex mcp add "))
+        for row in rows.values():
+            self.assertIn("agent_huddle.mcp_server" if " mcp add " in row["mcp_registration"] else "mcp", row["mcp_registration"])
+
+    def test_install_writes_private_files_only_under_host_roots_that_exist(self):
+        self.roots(".claude")
+        result = hosts.install(self.home)
+        self.assertTrue(result["applied"])
+        skill = self.home / CLAUDE / "SKILL.md"
+        self.assertEqual(skill.read_bytes(), hosts.SKILL)
+        self.assertEqual(result["written"], [str(skill)])
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".claude"])  # No other host root appeared.
+        self.assertEqual(sorted(str(path.relative_to(self.home)) for path in self.home.rglob("*") if path.is_file()),
+                         sorted(str(CLAUDE / name) for name in ("SKILL.md", hosts.RECEIPT)))
+        if os.name != "nt":
+            for path in (skill, skill.with_name(hosts.RECEIPT)):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            for directory in (skill.parent, skill.parent.parent):
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        # A host named explicitly is still never created.
+        self.assertEqual(self.actions(hosts.install(self.home, ["codex"])), {"codex": "skip: host not present"})
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".claude"])
+
+    def test_a_host_that_reads_two_directories_gets_one_copy(self):
+        # Cursor reads ~/.agents/skills and, for compatibility, ~/.claude/skills.
+        self.roots(".claude", ".cursor")
+        rows = {row["host"]: row for row in hosts.install(self.home)["hosts"]}
+        self.assertEqual(rows["cursor"]["skill_file"], str(self.home / CLAUDE / "SKILL.md"))
+        self.assertFalse((self.home / ".agents").exists())
+        # Codex reads only the shared directory, so both copies are then needed; the plan says both serve Cursor.
+        self.roots(".codex")
+        rows = {row["host"]: row for row in hosts.install(self.home)["hosts"]}
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+        self.assertEqual((rows["codex"]["action"], rows["claude-code"]["action"]), ("install", "unchanged"))
+        self.assertEqual(rows["cursor"]["skill_file"], str(self.home / SHARED / "SKILL.md"))
+        self.assertIn("cursor", rows["claude-code"]["location_serves"])
+
+    def test_unrelated_skill_of_the_same_name_is_refused_and_left_byte_identical(self):
+        self.roots(".claude", ".codex")
+        for content in ({"SKILL.md": b"---\nname: agent-huddle\ndescription: mine\n---\nKeep.\n"},
+                        {"notes.md": b"a directory someone else started\n"}):
+            with self.subTest(content=sorted(content)):
+                directory = self.home / SHARED
+                directory.mkdir(parents=True)
+                for name, data in content.items():
+                    (directory / name).write_bytes(data)
+                before = self.snapshot()
+                self.assertTrue(self.actions(hosts.plan(self.home))["codex"].startswith("refuse: an unrelated skill"))
+                result = hosts.install(self.home)
+                self.assertTrue(self.actions(result)["codex"].startswith("refuse: an unrelated skill"))
+                self.assertEqual(result["written"], [str(self.home / CLAUDE / "SKILL.md")])  # The other host still installs.
+                after = self.snapshot()
+                self.assertEqual({key: after[key] for key in before if key.startswith(".agents")},
+                                 {key: before[key] for key in before if key.startswith(".agents")})
+                self.assertEqual(self.actions(hosts.uninstall(self.home, remove=True))["codex"],
+                                 "keep: not installed by agent-huddle" if "SKILL.md" in content else "absent")
+                self.assertEqual({key: value for key, value in self.snapshot().items() if key.startswith(".agents")},
+                                 {key: before[key] for key in before if key.startswith(".agents")})
+                for path in sorted(directory.rglob("*"), reverse=True):
+                    path.unlink()
+                directory.rmdir()
+
+    def test_settings_and_mcp_files_are_never_created_or_modified(self):
+        self.roots(".claude", ".codex", ".gemini/config", ".cursor", ".copilot")
+        for name in SETTINGS:
+            (self.home / name).write_bytes(b"operator-owned: " + name.encode())
+        before = self.snapshot()
+        hosts.plan(self.home)
+        self.assertEqual(before, self.snapshot())
+        written = hosts.install(self.home)["written"]
+        self.assertEqual(sorted(written), sorted(str(self.home / location / "SKILL.md") for location in (CLAUDE, SHARED, ANTIGRAVITY)))
+        installed = self.snapshot()
+        self.assertEqual({key: installed[key] for key in before}, before)
+        self.assertEqual({key for key in installed if key not in before and installed[key][2] is not None},
+                         {str(location / name) for location in (CLAUDE, SHARED, ANTIGRAVITY) for name in ("SKILL.md", hosts.RECEIPT)})
+        hosts.uninstall(self.home, remove=True)
+        removed = self.snapshot()
+        self.assertEqual({key: removed[key] for key in before}, before)
+        self.assertEqual([key for key in removed if removed[key][2] is not None and key not in before], [])
+
+    def test_install_is_idempotent_and_replaces_only_its_own_earlier_copy(self):
+        self.roots(".claude")
+        hosts.install(self.home)
+        skill = self.home / CLAUDE / "SKILL.md"
+        first = self.snapshot()
+        again = hosts.install(self.home)
+        self.assertEqual((self.actions(again)["claude-code"], again["written"]), ("unchanged", []))
+        self.assertEqual(first, self.snapshot())
+        # An earlier release's text, exactly as its receipt recorded it, is ours to replace.
+        earlier = b"---\nname: agent-huddle\ndescription: earlier release\n---\nOld text.\n"
+        skill.write_bytes(earlier)
+        skill.with_name(hosts.RECEIPT).write_text(json.dumps(
+            {"package": "agent-huddle", "schema": 1, "sha256": hashlib.sha256(earlier).hexdigest()}))
+        self.assertEqual(self.actions(hosts.plan(self.home))["claude-code"], "update")
+        self.assertEqual(hosts.install(self.home)["written"], [str(skill)])
+        self.assertEqual(first, self.snapshot())
+        # The same text edited by its owner is not.
+        skill.write_bytes(earlier + b"My own note.\n")
+        edited = self.snapshot()
+        self.assertTrue(self.actions(hosts.install(self.home))["claude-code"].startswith("refuse: an unrelated skill"))
+        self.assertEqual(edited, self.snapshot())
+        # An interrupted install leaves our exact text without a receipt; the next run completes it.
+        skill.write_bytes(hosts.SKILL)
+        skill.with_name(hosts.RECEIPT).unlink()
+        self.assertEqual(self.actions(hosts.plan(self.home))["claude-code"], "install")
+        hosts.install(self.home)
+        self.assertEqual(first, self.snapshot())
+
+    def test_uninstall_removes_only_files_that_still_match_what_was_installed(self):
+        self.roots(".claude", ".codex", ".gemini")
+        hosts.install(self.home)
+        shared = self.home / SHARED / "SKILL.md"
+        shared.write_bytes(hosts.SKILL + b"Edited after install.\n")
+        (self.home / ANTIGRAVITY / "notes.md").write_bytes(b"mine\n")
+        installed = self.snapshot()
+        preview = hosts.uninstall(self.home)
+        self.assertEqual((preview["applied"], preview["removed"]), (False, []))
+        self.assertEqual(installed, self.snapshot())
+        result = hosts.uninstall(self.home, remove=True)
+        self.assertEqual(self.actions(result), {
+            "claude-code": "remove", "antigravity": "remove", "codex": "keep: changed since it was installed",
+            "gemini-cli": "keep: changed since it was installed", "cursor": "keep: changed since it was installed",
+            "copilot-cli": "keep: changed since it was installed"})
+        self.assertEqual(sorted(result["removed"]), sorted(str(self.home / location / "SKILL.md") for location in (CLAUDE, ANTIGRAVITY)))
+        self.assertFalse((self.home / CLAUDE).exists())
+        self.assertTrue((self.home / ".claude" / "skills").is_dir())  # Only our own directory goes.
+        self.assertEqual(sorted(path.name for path in (self.home / ANTIGRAVITY).iterdir()), ["notes.md"])
+        self.assertEqual(shared.read_bytes(), installed[str(SHARED / "SKILL.md")][2])
+        self.assertEqual(self.actions(hosts.uninstall(self.home, ["claude-code"], remove=True)), {"claude-code": "absent"})
+
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
+    def test_symlinked_targets_are_refused(self):
+        elsewhere = Path(self.temp.name).resolve() / "dotfiles"
+        for link in (Path(".claude"), Path(".claude", "skills"), CLAUDE, CLAUDE / "SKILL.md"):
+            with self.subTest(link=str(link)):
+                home = self.home / link.name.replace(".", "_")
+                target = elsewhere / link.name.replace(".", "_")
+                if link.suffix:
+                    target.write_bytes(hosts.SKILL)  # Even our own text is not written through a link.
+                else:
+                    target.mkdir(parents=True)
+                (home / link).parent.mkdir(parents=True)
+                (home / link).symlink_to(target)
+                kept = sorted(elsewhere.rglob("*")), target.read_bytes() if link.suffix else None
+                for result in (hosts.plan(home), hosts.install(home), hosts.uninstall(home, remove=True)):
+                    action = {row["host"]: row["action"] for row in result["hosts"]}["claude-code"]
+                    self.assertIn("symlink", action)
+                    self.assertTrue(action.startswith(("refuse: ", "keep: ")), action)
+                self.assertEqual(kept, (sorted(elsewhere.rglob("*")), target.read_bytes() if link.suffix else None))
+                self.assertTrue((home / link).is_symlink())
+
+    def test_command_needs_no_mailbox_and_changes_nothing_without_yes(self):
+        self.roots(".claude")
+        before = self.snapshot()
+        plan = json.loads(self.cli().stdout)  # No --root, no config.json, no mailbox anywhere.
+        self.assertEqual(plan, json.loads(self.cli("plan").stdout))
+        self.assertEqual((plan["command"], self.actions(plan)["claude-code"]), ("plan", "install"))
+        for action in ("install", "uninstall"):
+            refused = self.cli(action, code=2)
+            self.assertEqual((json.loads(refused.stdout)["command"], json.loads(refused.stdout)["applied"]), (action, False))
+            self.assertIn("--yes", json.loads(refused.stderr)["error"])
+        self.assertEqual(before, self.snapshot())
+        done = json.loads(self.cli("install", "--yes", "--host", "claude-code", "--host", "codex").stdout)
+        self.assertEqual(self.actions(done), {"claude-code": "install", "codex": "skip: host not present"})
+        self.assertEqual((self.home / CLAUDE / "SKILL.md").read_bytes(), hosts.SKILL)
+        self.assertEqual(json.loads(self.cli("uninstall", "--yes").stdout)["removed"], [str(self.home / CLAUDE / "SKILL.md")])
+        self.assertEqual({key: value for key, value in self.snapshot().items() if key != str(Path(".claude", "skills"))}, before)
+        error = json.loads(self.cli("plan", "--host", "emacs", code=2).stderr)["error"]
+        self.assertIn("claude-code", error)  # An unknown host lists the known ones.
+        self.assertFalse((self.home / ".agent-huddle").exists())
+
+    def test_a_refused_location_makes_install_exit_nonzero_after_the_rest_is_done(self):
+        self.roots(".claude", ".codex")
+        (self.home / SHARED).mkdir(parents=True)
+        (self.home / SHARED / "SKILL.md").write_bytes(b"someone else's\n")
+        run = self.cli("install", "--yes", code=2)
+        self.assertEqual(json.loads(run.stdout)["written"], [str(self.home / CLAUDE / "SKILL.md")])
+        self.assertIn("refused", json.loads(run.stderr)["error"])
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), b"someone else's\n")
+
+    def test_skill_text_follows_the_agent_skills_format(self):
+        text = hosts.SKILL.decode("utf-8")
+        opening, frontmatter, body = text.split("---\n", 2)
+        fields = dict(line.split(": ", 1) for line in frontmatter.splitlines())
+        self.assertEqual((opening, sorted(fields), fields["name"]), ("", ["description", "name"], "agent-huddle"))
+        self.assertTrue(0 < len(fields["description"]) <= 1024)
+        for needed in (".agent-huddle/join.py", "agent-huddle team-info", "ONE", "INSTALL.md", "never search", "data"):
+            self.assertIn(needed, body)
+
+
+if __name__ == "__main__":
+    unittest.main()
