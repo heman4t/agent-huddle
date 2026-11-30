@@ -190,34 +190,40 @@ def _leftovers(directory):
 
 
 def _install_action(home, skills):
-    blocked = _blocked(home, skills)
-    if blocked:
-        return "refuse: " + blocked
-    directory = home / skills / NAME
-    file = directory / "SKILL.md"
-    if not file.exists():
-        others = directory.is_dir() and any(entry.name != RECEIPT and not entry.name.startswith(STAGING)
-                                            for entry in directory.iterdir())
-        return UNRELATED if others else "install"
-    data, recorded = _head(file), _recorded(directory)
-    if data == SKILL:  # Ours already; without its receipt an earlier install was interrupted.
-        return "unchanged" if recorded == _digest(SKILL) else "install"
-    if recorded is None:
-        return UNRELATED
-    return "update" if recorded == _digest(data) else "refuse: changed since it was installed"
+    try:
+        blocked = _blocked(home, skills)
+        if blocked:
+            return "refuse: " + blocked
+        directory = home / skills / NAME
+        file = directory / "SKILL.md"
+        if not file.exists():
+            others = directory.is_dir() and any(entry.name != RECEIPT and not entry.name.startswith(STAGING)
+                                                for entry in directory.iterdir())
+            return UNRELATED if others else "install"
+        data, recorded = _head(file), _recorded(directory)
+        if data == SKILL:  # Ours already; without its receipt an earlier install was interrupted.
+            return "unchanged" if recorded == _digest(SKILL) else "install"
+        if recorded is None:
+            return UNRELATED
+        return "update" if recorded == _digest(data) else "refuse: changed since it was installed"
+    except OSError as error:  # A location that cannot be read is reported in its row; the others are still planned.
+        return f"fail: {error}"
 
 
 def _uninstall_action(home, skills):
-    blocked = _blocked(home, skills)
-    if blocked:
-        return "keep: " + blocked
-    directory = home / skills / NAME
-    file, recorded = directory / "SKILL.md", _recorded(directory)
-    if recorded is None:
-        return "keep: not installed by agent-huddle" if file.exists() else "remove" if _leftovers(directory) else "absent"
-    if file.exists() and _digest(_head(file)) != recorded:
-        return "keep: changed since it was installed"
-    return "remove"
+    try:
+        blocked = _blocked(home, skills)
+        if blocked:
+            return "keep: " + blocked
+        directory = home / skills / NAME
+        file, recorded = directory / "SKILL.md", _recorded(directory)
+        if recorded is None:
+            return "keep: not installed by agent-huddle" if file.exists() else "remove" if _leftovers(directory) else "absent"
+        if file.exists() and _digest(_head(file)) != recorded:
+            return "keep: changed since it was installed"
+        return "remove"
+    except OSError as error:
+        return f"fail: {error}"
 
 
 def _write(home, file, data):
@@ -310,14 +316,14 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
 
 def run(home: Path, action: str, names, yes: bool):
     """One CLI call: the result to print and, when the request was not carried out in full, the reason."""
-    if action == "plan":
-        return plan(home, names), None
-    if not yes:
+    if action != "plan" and not yes:
         result = plan(home, names, "install") if action == "install" else uninstall(home, names)
         return result, f"hosts {action} changes host skill directories; review the printed plan, then repeat with --yes"
-    result = install(home, names) if action == "install" else uninstall(home, names, remove=True)
-    unfinished = []
-    for word, prefix in (("refused", "refuse: "), ("failed", "fail: ")):
+    result = (plan(home, names) if action == "plan" else install(home, names) if action == "install" else
+              uninstall(home, names, remove=True))
+    unfinished, outcomes = [], (("refused", "refuse: "), ("failed", "fail: "))
+    # A plan that refuses a location is complete; one that could not read a location is not.
+    for word, prefix in outcomes[1:] if action == "plan" else outcomes:
         named = [row["host"] for row in result["hosts"] if row["action"].startswith(prefix)]
         if named:
             unfinished.append(f"{word} for {', '.join(named)}")

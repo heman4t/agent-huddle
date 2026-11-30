@@ -63,6 +63,10 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   `fail: ` and the error), the others are still installed, the whole result is printed on stdout
   and the command exits 2. `uninstall --yes` does the same when removing a location fails: the
   others are still removed, the failed row says `fail: ` and the error, and it exits 2.
+- A location that cannot even be read (for example `~/.claude/skills` with mode 000) gets a
+  `fail: ` row in `plan`, `install` and `uninstall`; every other location is planned, installed or
+  removed as usual. `plan` then prints the whole plan and exits 2 (`failed for HOST; see each
+  host's action`); a `plan` whose only problem is a refused location still exits 0.
 
 ### Captured output
 

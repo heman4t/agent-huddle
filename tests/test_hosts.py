@@ -445,6 +445,24 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in locked.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
         self.assertFalse((self.home / SHARED).exists() or (self.home / ANTIGRAVITY).exists())
 
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads anywhere")
+    def test_a_location_that_cannot_be_read_is_reported_and_the_others_are_still_planned_and_installed(self):
+        self.roots(".claude/skills", ".codex")
+        locked = self.home / ".claude" / "skills"
+        locked.chmod(0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        for args in (("plan",), ("install", "--yes"), ("uninstall", "--yes")):
+            with self.subTest(command=args):
+                run = self.cli(*args, code=2)
+                result = json.loads(run.stdout)  # The whole result, although one location could not be read.
+                rows = {row["host"]: row for row in result["hosts"]}
+                self.assertTrue(rows["claude-code"]["action"].startswith("fail: "), rows["claude-code"]["action"])
+                self.assertIn("Permission denied", rows["claude-code"]["action"])
+                self.assertEqual(rows["codex"]["action"], "remove" if args[0] == "uninstall" else "install")
+                self.assertEqual(json.loads(run.stderr)["error"], "failed for claude-code; see each host's action")
+                self.assertEqual(result.get("written", result.get("removed")), None if args[0] == "plan" else [str(self.home / SHARED / "SKILL.md")])
+        self.assertFalse((self.home / SHARED).exists())
+
     def test_skill_text_follows_the_agent_skills_format(self):
         text = hosts.SKILL.decode("utf-8")
         opening, frontmatter, body = text.split("---\n", 2)
