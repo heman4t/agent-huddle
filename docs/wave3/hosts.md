@@ -305,6 +305,7 @@ written. A common layout links `.claude/skills` to `../.agents/skills`.
 | a symlink that resolves to `.agents/skills/agent-huddle/SKILL.md`, the file bootstrap writes | not written again; `claude_skill` is its path and `claude_skill_note` says `served through the symlink LINK: ...` |
 | any other symlink | not written; `claude_skill` is `null` and `claude_skill_note` says `not written: symlink in the path: LINK; ...` |
 | a different `SKILL.md`, such as the project's own skill of that name, or a directory in its place | left untouched; `claude_skill` is `null` and `claude_skill_note` says `not written: PATH exists and is not this binding's skill; it was left untouched` |
+| a file where a directory belongs: `.claude`, `.claude/skills` or `.claude/skills/agent-huddle` | left untouched; `claude_skill` is `null` and `claude_skill_note` says `not written: PATH is not a directory; it was left untouched` |
 
 0.4.0 binds and rebinds a repository that has its own `.claude/skills/agent-huddle/SKILL.md`; so
 does this branch (a test binds such a repository fresh and over a 0.4.0 binding).

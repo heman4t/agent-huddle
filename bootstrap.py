@@ -428,6 +428,8 @@ def claude_skill_note(workspace, skill, claude_skill):
             if served:
                 return f"served through the symlink {path}: it resolves to {workspace / skill}"
             return f"not written: symlink in the path: {path}; bootstrap never writes through a symlink"
+        if part != "SKILL.md" and path.exists() and not path.is_dir():  # Below it nothing "exists": check each step.
+            return f"not written: {path} is not a directory; it was left untouched"
     if path.exists() and (not path.is_file() or path.read_bytes() != BOUND_SKILL):
         return f"not written: {path} exists and is not this binding's skill; it was left untouched"
     return None

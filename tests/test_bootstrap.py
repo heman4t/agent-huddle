@@ -358,6 +358,23 @@ class BootstrapTests(unittest.TestCase):
                 self.assertNotIn(b"runtime 0.4.0", launch.read_bytes())
                 self.assertTrue((repo / ".agent-huddle" / "team.json").is_file())
 
+    def test_a_file_on_the_way_to_the_claude_code_skill_skips_it_before_anything_is_written(self):
+        # Below a regular file nothing "exists", so only a check of every step finds it before team-bind runs.
+        bootstrap = self.module()
+        for step in (".claude", ".claude/skills", ".claude/skills/agent-huddle"):
+            with self.subTest(file=step):
+                repo = self.work / step.replace("/", " ")
+                (repo / step).parent.mkdir(parents=True)
+                (repo / step).write_bytes(b"a file, not a directory\n")
+                binding = self.call("--bind-workspace", str(repo))["workspace_binding"]  # Exit 0.
+                self.assertEqual((repo / step).read_bytes(), b"a file, not a directory\n")
+                self.assertIsNone(binding["claude_skill"])
+                self.assertEqual(binding["claude_skill_note"],
+                                 f"not written: {repo.resolve() / step} is not a directory; it was left untouched")
+                self.assertEqual((repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md").read_bytes(), bootstrap.BOUND_SKILL)
+                self.assertTrue((repo / ".agent-huddle" / "join.py").is_file())
+                self.assertTrue((repo / ".agent-huddle" / "team.json").is_file())
+
     @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
     def test_a_symlinked_claude_code_skill_path_is_never_written_through_and_never_fails_the_bind(self):
         # A common layout points .claude/skills at .agents/skills; then the Claude Code copy is the project skill.
