@@ -189,8 +189,8 @@ def build(env):
                                         allowed_channels=bound.named_channels,
                                         path=Path(workspace) if workspace else None)
         bound.channel, bound.identity = result["channel"], result["identity"]
-        return {k: result[k] for k in ("status", "selection", "identity", "channel", "project", "identity_claimed",
-                                       "foundation")}
+        return {k: result[k] for k in ("status", "selection", "route_path", "identity", "channel", "project",
+                                       "identity_claimed", "foundation")}
 
     @tool(ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
     def huddle_leave() -> dict:

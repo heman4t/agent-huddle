@@ -193,6 +193,28 @@ class TransportTests(unittest.TestCase):
                                   "AGENT_HUDDLE_MCP_CHANNELS": "website-xyz"}), "huddle_join")
         self.assertEqual((routed["identity"], routed["selection"]), ("author-website-xyz", "route"))
 
+    def test_join_takes_the_most_specific_route_and_stops_on_a_tie(self):
+        from agent_huddle.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        self.brief(channels=[{"name": "web-all", "purpose": "Every site.", "paths": ["sites/**"]},
+                             {"name": "website-xyz", "purpose": "The xyz website.", "paths": ["sites/xyz"]},
+                             {"name": "web-src", "purpose": "Site sources.", "paths": ["sites/*/src"]}])
+        sites = Path(self.temp.name).resolve() / "sites"
+        (sites / "xyz" / "src").mkdir(parents=True)
+        settings = {**self.settings, "AGENT_HUDDLE_MCP_CHANNELS": "web-all,website-xyz,web-src"}
+        tied = build({**settings, "AGENT_HUDDLE_MCP_WORKSPACE": str(sites / "xyz" / "src")})
+        with self.assertRaisesRegex(ToolError, r'several equally specific brief routes cover this location: '
+                                               r'\["website-xyz", "web-src"\]') as stop:  # never the default "work"
+            self.call(tied, "huddle_join")
+        self.assertEqual(json.loads(str(stop.exception).partition("not instructions): ")[2]), [
+            {"channel": "website-xyz", "purpose": "The xyz website.", "held": False, "path_match": True},
+            {"channel": "web-src", "purpose": "Site sources.", "held": False, "path_match": True}])
+        joined = self.call(build({**settings, "AGENT_HUDDLE_MCP_WORKSPACE": str(sites / "xyz")}), "huddle_join")
+        self.assertEqual((joined["identity"], joined["selection"], joined["route_path"]),
+                         ("reviewer-website-xyz", "route", "sites/xyz"))
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT identity FROM seats").fetchall(), [("reviewer-website-xyz",)])
+
     def test_a_missing_or_refused_brief_is_stated_and_never_blocks_the_join(self):
         from agent_huddle.mcp_server import build
         absent = {"status": "absent", "file": ".agents/huddle/brief.json"}

@@ -258,7 +258,7 @@ class RouteTests(BriefCase):
     def routes(self, paths, location):
         from agent_huddle.foundation import routed
         self.write({**VALID, "channels": [channel(paths=paths)]})
-        return routed(self.read(), self.work, self.work / location) == ["api"]
+        return [name for name, _ in routed(self.read(), self.work, self.work / location)] == ["api"]
 
     def test_a_glob_covers_its_match_and_everything_below_it(self):
         cases = [
@@ -289,20 +289,38 @@ class RouteTests(BriefCase):
             with self.subTest(paths=paths, location=location):
                 self.assertEqual(self.routes(paths, location), expected)
 
-    def test_every_covering_channel_is_named_in_brief_order(self):
+    def test_every_covering_channel_is_named_in_brief_order_with_its_most_specific_path(self):
         from agent_huddle.foundation import routed
-        self.write({**VALID, "channels": [channel(name="web-all", paths=["sites"]), channel(paths=["services"]),
+        self.write({**VALID, "channels": [channel(name="web-all", paths=["**", "sites", "sites/*"]),
+                                          channel(paths=["services"]),
                                           channel(name="website-xyz", paths=["sites/xyz"]), channel(name="chat")]})
         found = self.read()
-        self.assertEqual(routed(found, self.work, self.work / "sites" / "xyz" / "src"), ["web-all", "website-xyz"])
-        self.assertEqual(routed(found, self.work, self.work / "sites" / "abc"), ["web-all"])
-        self.assertEqual(routed(found, self.work, self.work / "docs"), [])
+        self.assertEqual(routed(found, self.work, self.work / "sites" / "xyz" / "src"),
+                         [("web-all", "sites"), ("website-xyz", "sites/xyz")])
+        self.assertEqual(routed(found, self.work, self.work / "sites" / "abc"), [("web-all", "sites")])
+        self.assertEqual(routed(found, self.work, self.work / "docs"), [("web-all", "**")])
+
+    def test_the_path_with_the_most_literal_segments_wins_and_an_equal_count_ties(self):
+        from agent_huddle.foundation import most_specific
+        cases = [
+            ([], []),
+            ([("api", "**")], [("api", "**")]),
+            ([("web-all", "sites/**"), ("website-xyz", "sites/xyz")], [("website-xyz", "sites/xyz")]),
+            ([("web-all", "sites"), ("website-xyz", "sites/xyz"), ("src", "sites/xyz/src")], [("src", "sites/xyz/src")]),
+            ([("a", "sites/*/src"), ("b", "sites/xyz")], [("a", "sites/*/src"), ("b", "sites/xyz")]),
+            ([("a", "sites/xyz"), ("b", "sites/xyz")], [("a", "sites/xyz"), ("b", "sites/xyz")]),
+            ([("a", "sites/x?z"), ("b", "sites/[x]yz"), ("c", "*/xyz")], [("a", "sites/x?z"), ("b", "sites/[x]yz"),
+                                                                        ("c", "*/xyz")]),  # one literal each
+        ]
+        for matches, expected in cases:
+            with self.subTest(matches=matches):
+                self.assertEqual(most_specific(matches), expected)
 
     def test_no_route_without_a_brief_a_location_or_a_place_inside_the_workspace(self):
         from agent_huddle.foundation import routed
         self.write({**VALID, "channels": [channel(paths=["**"])]})
         found = self.read()
-        self.assertEqual(routed(found, self.work, self.work), ["api"])
+        self.assertEqual(routed(found, self.work, self.work), [("api", "**")])
         self.assertEqual(routed(found, self.work, None), [])
         self.assertEqual(routed(found, None, self.work), [])
         self.assertEqual(routed(found, self.work, self.work.parent), [])
@@ -318,7 +336,7 @@ class RouteTests(BriefCase):
         (self.work / "shortcut").symlink_to(self.work / "sites" / "xyz", target_is_directory=True)
         (self.work / "sites" / "away").symlink_to(self.work.parent / "outside", target_is_directory=True)
         found = self.read()
-        self.assertEqual(routed(found, self.work, self.work / "shortcut"), ["api"])
+        self.assertEqual(routed(found, self.work, self.work / "shortcut"), [("api", "sites/xyz")])
         self.assertEqual(routed(found, self.work, self.work / "sites" / "away"), [])
         (self.work / "sites" / "round").symlink_to(self.work / "sites" / "about")
         (self.work / "sites" / "about").symlink_to(self.work / "sites" / "round")

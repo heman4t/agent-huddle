@@ -9,7 +9,7 @@ import sqlite3
 from .channels import SESSION, ChannelStore, ProtocolError, channel_seats, parse_seat, roster
 from .cli import load_configuration
 from .diagnostics import _schema
-from .foundation import brief_directory, foundation, routed, seated
+from .foundation import brief_directory, foundation, most_specific, routed, seated
 
 
 class _JoiningStore(ChannelStore):
@@ -53,8 +53,9 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
 
     allowed_channels, when given, is the operator's allowlist: no selection, including a
     resumed, routed or waiting seat, may land outside it. None keeps the unrestricted CLI rules.
-    path, when given, is where the caller works: the one brief channel whose globs cover it is
-    selected ahead of the registered default. Several covering channels select nothing.
+    path, when given, is where the caller works: a brief channel whose globs cover it is selected
+    ahead of the registered default. Of several, the one whose covering glob has the most literal
+    segments wins; a tie for the most stops with the tied channels, never falling through.
     """
     root = Path(registration["root"]).resolve()
     project = registration["project"]
@@ -70,7 +71,7 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
     # Reference data only: a missing or refused brief is reported in the receipt and never blocks the join.
     directory = brief_directory(registration)
     found = foundation(directory, agents, allowed_channels)
-    matched = routed(found, directory, path)
+    best = most_specific(routed(found, directory, path))
     # mode=rw cannot create a database at a mistyped root. Use the schema guard
     # on this same connection; full integrity/foreign-key scans belong to doctor.
     uri = (root / "mailbox.sqlite3").as_uri() + "?mode=rw"
@@ -80,6 +81,7 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
         _schema(db)
         store = _JoiningStore(db, routes)
         held = db.execute("SELECT identity FROM seats WHERE project=? AND session=?", (project, session)).fetchone()
+        route_path = None
         if held is not None:
             base, name = parse_seat(agents, held[0])
             if base != role or name is None or (channel is not None and channel != name) or (
@@ -88,8 +90,14 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
             selection = "existing"
         elif channel is not None:
             name, selection = channel, "explicit"
-        elif len(matched) == 1:
-            name, selection = matched[0], "route"
+        elif len(best) == 1:
+            (name, route_path), selection = best[0], "route"
+        elif best:  # routes matched, so neither the default nor a waiting seat may stand in for them
+            tied = [name for name, _ in best]
+            seats = [r for r in store.channels(project, role, None) if r["channel"] in tied]
+            raise ChannelChoice("several equally specific brief routes cover this location: " + json.dumps(tied)
+                                + "; select --channel explicitly",
+                                [row for row in _candidates(found, tied, seats) if row["channel"] in tied])
         elif registration["default_channel"] is not None:
             name, selection = registration["default_channel"], "default"
         else:
@@ -103,7 +111,7 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
                                + json.dumps(occupied) + "; obtain an assigned --channel")
                 else:
                     problem = "multiple vacant channels: " + json.dumps(choices) + "; select --channel explicitly"
-                candidates = _candidates(found, matched, seats)
+                candidates = _candidates(found, [], seats)  # no route covers this place
                 raise ChannelChoice(problem, candidates) if candidates else ProtocolError(problem)
             name, selection = choices[0], "waiting"
         if allowed_channels is not None and name not in allowed_channels:
@@ -115,6 +123,6 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
             store.membership(project, role, name, session, leave=False)
         taken = {row[0] for row in db.execute("SELECT identity FROM seats WHERE project=?", (project,))}
         return {"status": "already_joined" if held is not None else "joined", "selection": selection,
-                "identity": identity, "agent": role, "channel": name, "project": project, "root": str(root),
-                "session": session, "identity_claimed": True, "peer_connection_verified": False,
+                "route_path": route_path, "identity": identity, "agent": role, "channel": name, "project": project,
+                "root": str(root), "session": session, "identity_claimed": True, "peer_connection_verified": False,
                 "foundation": seated(found, agents, taken)}

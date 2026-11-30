@@ -191,8 +191,14 @@ def _covers(glob: tuple[str, ...], parts: tuple[str, ...]) -> bool:
     return at(0, 0)
 
 
-def routed(found: dict, directory: Path | None, location: Path | None) -> list[str]:
-    """The listed channels whose path globs cover where the caller works, in brief order."""
+def _literal(glob: str) -> int:
+    """How specific a path glob is: the number of its segments that hold no wildcard (*, ? or [)."""
+    return sum(not any(mark in part for mark in "*?[") for part in glob.split("/"))
+
+
+def routed(found: dict, directory: Path | None, location: Path | None) -> list[tuple[str, str]]:
+    """The listed channels whose path globs cover where the caller works, in brief order, each with its
+    most specific covering glob (the first of equals)."""
     if found["status"] != "present" or directory is None or location is None:
         return []
     try:
@@ -202,8 +208,18 @@ def routed(found: dict, directory: Path | None, location: Path | None) -> list[s
     if where != base and base not in where.parents:
         return []
     parts = where.relative_to(base).parts
-    return [channel["name"] for channel in found["channels"]
-            if any(_covers(tuple(glob.split("/")), parts) for glob in channel["paths"])]
+    matches = []
+    for channel in found["channels"]:
+        covering = [glob for glob in channel["paths"] if _covers(tuple(glob.split("/")), parts)]
+        if covering:
+            matches.append((channel["name"], max(covering, key=_literal)))
+    return matches
+
+
+def most_specific(matches: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The routed matches whose glob has the most literal segments: one is the route, several are a tie."""
+    best = max((_literal(glob) for _, glob in matches), default=0)
+    return [match for match in matches if _literal(match[1]) == best]
 
 
 def seated(found: dict, agents, held) -> dict:
