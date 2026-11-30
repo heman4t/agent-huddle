@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import stat
 import sys
 import tempfile
@@ -17,6 +18,7 @@ _TEAM = Path(".agent-huddle", "team.json")
 _KEYS = {"version", "root", "project", "default_channel", "aliases"}
 _MAX_DESCRIPTOR = 64 * 1024
 _MAX_ANCESTORS = 64
+_MAX_POINTER = 4096
 
 
 def _plain(path: Path) -> Path:
@@ -93,6 +95,59 @@ def _scope(start: Path):
         yield directory, boundary
         if boundary:
             break
+
+
+def _line(path: Path, name: str, prefix: str = "") -> str:
+    """The path in one of git's small pointer files, in its exact format: prefix, path, one optional newline."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ProtocolError(f"{name} is not a regular file: {path}")
+    _owned(path, name)
+    with path.open("rb") as inp:
+        data = inp.read(_MAX_POINTER + 1)
+    match = re.fullmatch(re.escape(prefix) + "([^\x00\r\n]+)\n?", os.fsdecode(data))
+    if len(data) > _MAX_POINTER or match is None:
+        raise ProtocolError(f"{name} is not one '{prefix}<path>' line of at most 4 KiB: {path}")
+    return match.group(1)
+
+
+def _follow(base: Path, raw: str) -> Path:
+    """A git pointer, absolute or relative to base, that no symlink anywhere along the way redirects."""
+    joined = base / raw
+    target = _plain(Path(os.path.normpath(joined)))
+    if Path(os.path.realpath(joined)) != target:
+        raise ProtocolError(f"a symlink redirects {raw!r} from {base}")
+    return target
+
+
+def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
+    """Read a linked git worktree's pointer to its main checkout without running git.
+
+    Returns (worktree root, main checkout root, main checkout's .git directory) when root/.git is a
+    gitfile, "gitdir: <path>" with the path absolute or relative to root, naming <main>/.git/worktrees/<name>
+    whose commondir resolves to <main>/.git and whose gitdir backlink names root/.git again. Returns None
+    when root/.git is missing or a directory. Raises ProtocolError for everything else: a submodule or any
+    other layout, a commondir or backlink mismatch, a symlink anywhere in the chain, a file, the entry or
+    the main checkout failing the ownership rule, or a missing, unreadable or malformed file. It reads
+    only those three small files and needs no team descriptor.
+    """
+    worktree = _plain(root)
+    git = worktree / ".git"
+    if not git.is_symlink() and (git.is_dir() or not git.exists()):
+        return None
+    try:
+        entry = _follow(worktree, _line(git, "gitfile", "gitdir: "))
+        common = entry.parent.parent
+        if entry.parent.name != "worktrees" or common.name != ".git":
+            raise ProtocolError(f"{entry} is not <main>/.git/worktrees/<name>, such as a submodule's")
+        main = _owned(common.parent, "main checkout")
+        _owned(entry, "worktree entry")
+        if _follow(entry, _line(entry / "commondir", "commondir")) != common:
+            raise ProtocolError(f"commondir does not name {common}")
+        if _follow(entry, _line(entry / "gitdir", "gitdir backlink")) != git:
+            raise ProtocolError(f"gitdir backlink does not name {git}")
+    except (OSError, ValueError) as error:
+        raise ProtocolError(f"invalid linked worktree binding at {worktree}: {error}") from error
+    return worktree, main, common
 
 
 def _file(path: Path, name: str) -> Path:

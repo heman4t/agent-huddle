@@ -275,6 +275,114 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'nested'):
             self.discover()
 
+    def worktree(self, relative=False, name='lane'):
+        """Hand-build a linked worktree of the project as git writes one, without running git."""
+        entry = self.project / '.git' / 'worktrees' / name
+        entry.mkdir(parents=True)
+        lane = self.base / name
+        (lane / 'src').mkdir(parents=True)
+        pointer, backlink = ((f'../{self.project.name}/.git/worktrees/{name}', f'../../../../{name}/.git') if relative
+                             else (str(entry), str(lane / '.git')))
+        (lane / '.git').write_bytes(f'gitdir: {pointer}\n'.encode())
+        (entry / 'gitdir').write_bytes(f'{backlink}\n'.encode())
+        (entry / 'commondir').write_bytes(b'../..\n')
+        return lane, entry
+
+    def broken_worktrees(self):
+        """Yield (case, worktree root) for each linked worktree that must be refused."""
+        def write(path, text):
+            path.write_bytes(text.encode())
+        def submodule(lane, entry):
+            module = self.project / '.git' / 'modules' / lane.name
+            module.mkdir(parents=True)
+            for name in ('commondir', 'gitdir'):
+                (module / name).write_bytes((entry / name).read_bytes())
+            write(lane / '.git', f'gitdir: {module}\n')
+        def submodule_worktree(lane, entry):
+            nested = self.project / '.git' / 'modules' / 'sub' / 'worktrees' / lane.name
+            nested.mkdir(parents=True)
+            for name in ('commondir', 'gitdir'):
+                (nested / name).write_bytes((entry / name).read_bytes())
+            write(lane / '.git', f'gitdir: {nested}\n')
+        def symlinked_gitfile(lane, entry):
+            target = self.base / f'{lane.name}.gitfile'
+            (lane / '.git').rename(target)
+            (lane / '.git').symlink_to(target)
+        def symlinked_commondir(lane, entry):
+            target = self.base / f'{lane.name}.commondir'
+            (entry / 'commondir').rename(target)
+            (entry / 'commondir').symlink_to(target)
+        def symlinked_main(lane, entry):
+            alias = self.base / f'{lane.name}-alias'
+            alias.symlink_to(self.project, target_is_directory=True)
+            write(lane / '.git', f'gitdir: {alias / ".git" / "worktrees" / lane.name}\n')
+        def relative_through_symlink(lane, entry):
+            # Read lexically, hop/../.. is the lane's parent; git follows hop to a deeper directory instead.
+            deep = self.base / 'd1' / 'd2' / 'd3'
+            deep.mkdir(parents=True, exist_ok=True)
+            (lane / 'hop').symlink_to(deep, target_is_directory=True)
+            write(lane / '.git', f'gitdir: hop/../../{self.project.name}/.git/worktrees/{lane.name}\n')
+        cases = {
+            'backlink names another worktree': lambda lane, entry: write(entry / 'gitdir', f'{self.base / "x" / ".git"}\n'),
+            'commondir names the worktrees directory': lambda lane, entry: write(entry / 'commondir', '..\n'),
+            'missing commondir': lambda lane, entry: (entry / 'commondir').unlink(),
+            'missing backlink': lambda lane, entry: (entry / 'gitdir').unlink(),
+            'missing entry': lambda lane, entry: write(lane / '.git', f'gitdir: {entry}-gone\n'),
+            'no gitdir prefix': lambda lane, entry: write(lane / '.git', f'{entry}\n'),
+            'two lines': lambda lane, entry: write(lane / '.git', f'gitdir: {entry}\ngitdir: {entry}\n'),
+            'over 4 KiB': lambda lane, entry: write(lane / '.git', f'gitdir: {entry}' + '/' * 4096 + '\n'),
+            'submodule': submodule,
+            'worktree of a submodule': submodule_worktree,
+            'symlinked gitfile': symlinked_gitfile,
+            'symlinked commondir': symlinked_commondir,
+            'symlinked main checkout': symlinked_main,
+            'relative pointer through a symlink': relative_through_symlink,
+        }
+        for index, (case, breaks) in enumerate(cases.items()):
+            lane, entry = self.worktree(name=f'lane{index}')
+            breaks(lane, entry)
+            yield case, lane
+
+    def test_linked_worktree_reads_the_pointer_without_a_team_binding(self):
+        from agent_huddle.discovery import linked_worktree
+        for relative in (False, True):
+            with self.subTest(relative=relative):
+                lane, _ = self.worktree(relative, f'lane-{relative}')
+                self.assertEqual(linked_worktree(lane), (lane, self.project, self.project / '.git'))
+        self.assertFalse(self.marker.exists())
+        self.assertIsNone(linked_worktree(self.project))  # .git is a directory
+        self.assertIsNone(linked_worktree(self.sub))  # no .git at all
+
+    def test_linked_worktree_refuses_every_broken_or_redirected_pointer(self):
+        from agent_huddle.discovery import linked_worktree
+        for case, lane in self.broken_worktrees():
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+                linked_worktree(lane)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_linked_worktree_refuses_entries_another_account_could_plant(self):
+        from agent_huddle.discovery import linked_worktree
+        lane, entry = self.worktree()
+        for path, mode, name in ((lane / '.git', 0o644, 'gitfile'), (entry / 'commondir', 0o644, 'commondir'),
+                                 (entry, 0o755, 'worktree entry'), (self.project, 0o755, 'main checkout')):
+            with self.subTest(name=name):
+                path.chmod(mode | 0o002)
+                with self.assertRaisesRegex(ValueError, f'invalid linked worktree binding.*{name} is writable'):
+                    linked_worktree(lane)
+                path.chmod(mode)
+        real = Path.stat
+        def stat(path, *args, **kwargs):
+            status = real(path, *args, **kwargs)
+            if path != entry:
+                return status
+            fields = list(status)
+            fields[4] = os.getuid() + 1  # st_uid
+            return os.stat_result(fields)
+        with patch.object(Path, 'stat', stat):
+            with self.assertRaisesRegex(ValueError, 'worktree entry is not owned'):
+                linked_worktree(lane)
+        self.assertEqual(linked_worktree(lane)[1], self.project)
+
 
 if __name__ == '__main__':
     unittest.main()
