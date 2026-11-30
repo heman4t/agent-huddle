@@ -82,10 +82,11 @@ HOSTS = {
     "copilot-cli": (".copilot", (".agents/skills",)),
     "antigravity": (".gemini", (".gemini/config/skills",)),
 }
-# A root another host shares proves nothing: ~/.gemini is also Gemini CLI's. Antigravity counts as present when a
-# directory its documentation names for its own data exists (docs/wave3/hosts.md, Sources). The documentation does
-# not say when these are created, so without one it is "unknown", installed only when named with --host.
-OWN_DATA = {"antigravity": (".gemini/antigravity", ".gemini/antigravity-ide", ".gemini/antigravity-cli")}
+# A root another host shares proves nothing: Gemini CLI and Antigravity both keep their data in ~/.gemini. Each counts
+# as present when a directory its own documentation names for its data exists (docs/wave3/hosts.md, Sources); without
+# one it is "unknown", installed only when named with --host.
+OWN_DATA = {"gemini-cli": (".gemini/tmp",),  # Where Gemini CLI records every session.
+            "antigravity": (".gemini/antigravity", ".gemini/antigravity-ide", ".gemini/antigravity-cli")}
 
 
 def _registration(command, flag, server='-- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server'):
@@ -133,8 +134,8 @@ def _presence(home, host):
 
 def _unknown(host):
     data = ", ".join(f"~/{directory}" for directory in OWN_DATA[host])
-    return (f"skip: unknown whether {host} is installed: ~/{HOSTS[host][0]} is shared with another host and none of"
-            f" {data} exists; name it with --host {host} to install")
+    return (f"skip: unknown whether {host} is installed: ~/{HOSTS[host][0]} is shared with another host and holds none"
+            f" of {host}'s own data directories ({data}); name it with --host {host} to install")
 
 
 def _served(home, names, named=()):
@@ -282,7 +283,7 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
     for host in selected:
         skills = HOSTS[host][1][0]
         action = _uninstall_action(home, skills)
-        others = [other for other in _readers(skills) if other not in selected and _presence(home, other)]
+        others = [other for other in _readers(skills) if other not in selected and _presence(home, other) is True]
         if action == "remove" and others:
             action = f"keep: it also serves {', '.join(others)}; name each with --host to remove it"
         rows.append({"host": host, "action": action, "skill_file": str(home / skills / NAME / "SKILL.md"),

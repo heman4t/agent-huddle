@@ -49,7 +49,7 @@ class HostsTests(unittest.TestCase):
         return run
 
     def test_plan_names_every_host_and_writes_nothing(self):
-        self.roots(".claude", ".gemini/antigravity")  # Gemini CLI's root, and Antigravity's own data directory in it.
+        self.roots(".claude", ".gemini/tmp", ".gemini/antigravity")  # Gemini CLI's and Antigravity's own data in ~/.gemini.
         before = self.snapshot()
         result = hosts.plan(self.home)
         self.assertEqual(before, self.snapshot())
@@ -95,14 +95,14 @@ class HostsTests(unittest.TestCase):
 
     def test_antigravity_is_unknown_on_a_gemini_cli_machine_and_installed_only_when_named(self):
         # ~/.gemini is Gemini CLI's own directory too; only Antigravity's documented data directories show it is there.
-        self.roots(".gemini")
+        self.roots(".gemini/tmp")
         rows = {row["host"]: row for row in hosts.plan(self.home)["hosts"]}
         self.assertEqual((rows["gemini-cli"]["present"], rows["gemini-cli"]["action"]), (True, "install"))
         self.assertEqual(rows["antigravity"]["present"], "unknown")
         self.assertTrue(rows["antigravity"]["action"].startswith("skip: unknown"), rows["antigravity"]["action"])
         self.assertIn("--host antigravity", rows["antigravity"]["action"])
         self.assertEqual(hosts.install(self.home)["written"], [str(self.home / SHARED / "SKILL.md")])
-        self.assertEqual(sorted(path.name for path in (self.home / ".gemini").iterdir()), [])  # No ~/.gemini/config.
+        self.assertEqual(sorted(path.name for path in (self.home / ".gemini").iterdir()), ["tmp"])  # No ~/.gemini/config.
         # Named by the owner, it is installed.
         (row,) = hosts.install(self.home, ["antigravity"])["hosts"]
         self.assertEqual((row["present"], row["action"]), ("unknown", "install"))
@@ -119,6 +119,44 @@ class HostsTests(unittest.TestCase):
                 (home / ".gemini" / data).mkdir(parents=True)
                 (row,) = [row for row in hosts.plan(home)["hosts"] if row["host"] == "antigravity"]
                 self.assertEqual((row["present"], row["action"]), (True, "install"))
+
+    def test_gemini_cli_is_present_only_when_its_own_data_directory_exists(self):
+        # Antigravity keeps its data under ~/.gemini too. Gemini CLI records every session in ~/.gemini/tmp.
+        layouts = {"antigravity only": ((".gemini/antigravity",), {"gemini-cli": "unknown", "antigravity": True}),
+                   "gemini cli only": ((".gemini/tmp",), {"gemini-cli": True, "antigravity": "unknown"}),
+                   "both": ((".gemini/tmp", ".gemini/antigravity"), {"gemini-cli": True, "antigravity": True}),
+                   "bare ~/.gemini": ((".gemini",), {"gemini-cli": "unknown", "antigravity": "unknown"})}
+        for name, (directories, expected) in layouts.items():
+            with self.subTest(layout=name):
+                home = self.home / name
+                for directory in (*directories, ".codex"):
+                    (home / directory).mkdir(parents=True, exist_ok=True)
+                rows = {row["host"]: row for row in hosts.plan(home)["hosts"]}
+                self.assertEqual({host: rows[host]["present"] for host in expected}, expected)
+                if expected["gemini-cli"] == "unknown":
+                    action = rows["gemini-cli"]["action"]
+                    self.assertTrue(action.startswith("skip: unknown whether gemini-cli is installed"), action)
+                    self.assertIn("~/.gemini/tmp", action)
+                    self.assertIn("--host gemini-cli", action)
+                else:
+                    self.assertEqual(rows["gemini-cli"]["action"], "install")
+                hosts.install(home)
+                # Codex is present, so the shared copy is written; uninstalling Codex alone keeps it only for a
+                # Gemini CLI that is known to be there.
+                (row,) = hosts.uninstall(home, ["codex"])["hosts"]
+                if expected["gemini-cli"] is True:
+                    self.assertEqual(row["action"], "keep: it also serves gemini-cli; name each with --host to remove it")
+                else:
+                    self.assertEqual(row["action"], "remove")
+        # Without Codex, an Antigravity-only home gets no ~/.agents for a Gemini CLI that may not be installed.
+        home = self.home / "antigravity alone"
+        (home / ".gemini" / "antigravity").mkdir(parents=True)
+        self.assertEqual(hosts.install(home)["written"], [str(home / ANTIGRAVITY / "SKILL.md")])
+        self.assertFalse((home / ".agents").exists())
+        # Named by the owner, it is installed.
+        (row,) = hosts.install(home, ["gemini-cli"])["hosts"]
+        self.assertEqual((row["present"], row["action"]), ("unknown", "install"))
+        self.assertEqual((home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
 
     def test_a_host_that_reads_two_directories_gets_one_copy(self):
         # Cursor reads ~/.agents/skills and, for compatibility, ~/.claude/skills.
