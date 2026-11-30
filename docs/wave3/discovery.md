@@ -142,9 +142,10 @@ that directory has no `.agent-huddle/team.json` and its `.git` is a regular file
    move `core.bare` there). Each must be a regular file, not a symlink, owned by the caller and not writable by another
    account, at most 64 KiB, and UTF-8 (one byte order mark at the very start is skipped, as git skips it; a partial
    one is refused, as git refuses it). A minimal reader collects every `bare` key of a plain `[core]` section
-   (section and key in any letter case; not `[core "x"]` or `[core.x]`). Each value must be exactly `true`, `yes`,
-   `on`, `1`, `false`, `no`, `off` or `0` in any letter case (a bare `bare` with no `=` means true), optionally
-   followed by a `#` or `;` comment. At least one value must be present and none may be true. Anything the reader
+   (section and key in any ASCII letter case; not `[core "x"]` or `[core.x]`). Each value must be exactly `true`,
+   `yes`, `on`, `1`, `false`, `no`, `off` or `0` in any ASCII letter case (a bare `bare` with no `=` means true),
+   optionally followed by a `#` or `;` comment. Like git, it counts only space, tab and CR as white space, so a value
+   that git rejects as a bad boolean (`false` followed by `\v`, or `falſe` with a long s) is refused too. At least one value must be present and none may be true. Anything the reader
    cannot decide is refused: any line ending in `\`, an `[include]` or `[includeIf ...]` section, a section header it
    cannot parse or with anything but a comment after `]`, a quoted, empty or numeric value other than `1` or `0`, and
    no `core.bare` at all. Git is never run.
@@ -251,7 +252,7 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
 - `test_linked_worktree_refuses_a_bare_or_undecidable_repository`: four accepted configs (letter case, comments,
   `[core "x"]` and `[core.y]` ignored, CRLF, other sections, a leading byte order mark); refused: `bare = true`, also
   after a byte order mark, a partial byte order mark, a bare `bare`, a later true, no
-  `core.bare`, `2`, a quoted value, a continued line that hides a later `bare = true` (git reads `core.foo =
+  `core.bare`, `2`, a quoted value, a trailing `\v`, a long s, a non-ASCII letter after the key, a continued line that hides a later `bare = true` (git reads `core.foo =
   'a[remote "o"]'` and then `core.bare = true`), a key on the header line, `[include]`, `[includeIf]`, invalid UTF-8,
   over 64 KiB, `bare = true` in `config.worktree`, also after a byte order mark, a missing and a symlinked config. A `config.worktree` without
   `core.bare` (as sparse checkout writes it) is accepted.

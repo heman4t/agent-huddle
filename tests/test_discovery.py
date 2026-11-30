@@ -395,6 +395,10 @@ class DiscoveryTests(unittest.TestCase):
             'core.bare unset': (b'[core]\n\tfilemode = true\n', 'core.bare'),
             'a number': (b'[core]\n\tbare = 2\n', 'core.bare'),
             'a quoted value': (b'[core]\n\tbare = "false"\n', 'core.bare'),
+            # git: "bad boolean config value". Its spaces are only space, tab and CR, its letters only ASCII.
+            'a vertical tab': (b'[core]\n\tbare = false\x0b\n', 'core.bare'),
+            'a long s': ('[core]\n\tbare = falſe\n'.encode(), 'core.bare'),
+            'a non-ASCII letter after the key': ('[core]\n\tbareé = 1\n\tbare = false\n'.encode(), 'core.bare'),
             # git reads core.foo = 'a[remote "o"]' and then core.bare = true.
             'a continued line': (b'[core]\n\tbare = false\n\tfoo = a\\\n[remote "o"]\n\tbare = true\n', 'core.bare'),
             'a key on the header line': (b'[core] bare = true\n\tbare = false\n', 'core.bare'),

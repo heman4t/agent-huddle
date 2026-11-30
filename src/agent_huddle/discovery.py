@@ -21,7 +21,7 @@ _MAX_ANCESTORS = 64
 _MAX_POINTER = 4096
 _MAX_CONFIG = 64 * 1024
 _HEADER = re.compile(r'\[([A-Za-z0-9.-]+)(\s+"(?:[^"\\]|\\.)*")?\][ \t]*(?:[#;].*)?')
-_BARE = re.compile(r"bare(?:[ \t]*=[ \t]*(true|yes|on|1|false|no|off|0))?[ \t]*(?:[#;].*)?", re.I)
+_BARE = re.compile(r"bare(?:[ \t]*=[ \t]*(true|yes|on|1|false|no|off|0))?[ \t]*(?:[#;].*)?", re.I | re.A)
 
 
 def _plain(path: Path) -> Path:
@@ -138,7 +138,7 @@ def _not_bare(common: Path) -> None:
             raise ProtocolError(f"repository config exceeds 64 KiB: {path}")
         core = False
         for line in data.decode("utf-8-sig").split("\n"):  # git skips a UTF-8 BOM at the start of a config file
-            line = line.strip()
+            line = line.strip(" \t\r")  # git's spaces; str.strip() would also drop \v, \f and Unicode spaces
             header = _HEADER.fullmatch(line) if line.startswith("[") else None
             # Continued lines, includes and anything else this reader cannot place could hide core.bare.
             if line.endswith("\\") or line.startswith("[") and (
@@ -146,7 +146,7 @@ def _not_bare(common: Path) -> None:
                 raise ProtocolError(f"cannot read core.bare past {line!r} in {path}")
             if header is not None:
                 core = header.group(1).lower() == "core" and header.group(2) is None
-            elif core and re.match(r"bare(?![\w-])", line, re.I):
+            elif core and re.match(r"bare(?![\w-])", line, re.I | re.A):
                 match = _BARE.fullmatch(line)
                 if match is None:
                     raise ProtocolError(f"core.bare is neither plainly true nor false in {path}: {line!r}")
