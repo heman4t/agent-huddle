@@ -108,6 +108,11 @@ def _selected(names):
     return [host for host in HOSTS if not names or host in names]
 
 
+def _readers(skills):
+    """Every known host that reads this skills directory."""
+    return sorted(host for host, (_, directories) in HOSTS.items() if skills in directories)
+
+
 def _served(home, names):
     """Each present host with the one skills directory that serves it."""
     present = [host for host in names if (home / HOSTS[host][0]).is_dir()]
@@ -204,8 +209,7 @@ def plan(home: Path, names=None, command: str = "plan") -> dict:
             "host": host, "root": str(home / root), "present": host in chosen,
             "action": _install_action(home, skills) if host in chosen else "skip: host not present",
             "skill_file": str(home / skills / NAME / "SKILL.md"),
-            "location_serves": sorted(other for other, (_, directories) in HOSTS.items() if skills in directories),
-            "mcp_registration": MCP[host]})
+            "location_serves": _readers(skills), "mcp_registration": MCP[host]})
     return {"command": command, "applied": False, "hosts": rows, "mcp_note": MCP_NOTE}
 
 
@@ -223,9 +227,20 @@ def install(home: Path, names=None) -> dict:
 
 
 def uninstall(home: Path, names=None, remove: bool = False) -> dict:
-    """Remove only a skill whose bytes still match its receipt; everything else is reported and kept."""
-    rows = [{"host": host, "action": _uninstall_action(home, HOSTS[host][1][0]),
-             "skill_file": str(home / HOSTS[host][1][0] / NAME / "SKILL.md")} for host in _selected(names)]
+    """Remove only a skill whose bytes still match its receipt; everything else is reported and kept.
+
+    A location that a present host left out of `names` also reads is kept for that host.
+    """
+    selected = _selected(names)
+    rows = []
+    for host in selected:
+        skills = HOSTS[host][1][0]
+        action = _uninstall_action(home, skills)
+        others = [other for other in _readers(skills) if other not in selected and (home / HOSTS[other][0]).is_dir()]
+        if action == "remove" and others:
+            action = f"keep: it also serves {', '.join(others)}; name each with --host to remove it"
+        rows.append({"host": host, "action": action, "skill_file": str(home / skills / NAME / "SKILL.md"),
+                     "location_serves": _readers(skills)})
     removed = []
     for row in rows if remove else ():
         file = Path(row["skill_file"])

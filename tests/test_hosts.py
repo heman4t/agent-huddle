@@ -205,6 +205,39 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(shared.read_bytes(), installed[str(SHARED / "SKILL.md")][2])
         self.assertEqual(self.actions(hosts.uninstall(self.home, ["claude-code"], remove=True)), {"claude-code": "absent"})
 
+    def test_uninstall_of_named_hosts_keeps_a_location_another_present_host_reads(self):
+        self.roots(".claude", ".codex", ".copilot", ".cursor")
+        hosts.install(self.home)
+        shared, claude = self.home / SHARED / "SKILL.md", self.home / CLAUDE / "SKILL.md"
+        installed = self.snapshot()
+        # Codex and Copilot CLI read the one shared copy; uninstalling Codex alone must not take it from Copilot CLI.
+        for remove in (False, True):
+            result = hosts.uninstall(self.home, ["codex"], remove=remove)
+            (row,) = result["hosts"]
+            self.assertEqual(row["location_serves"], ["codex", "copilot-cli", "cursor", "gemini-cli"])
+            self.assertTrue(row["action"].startswith("keep: "), row["action"])
+            self.assertIn("copilot-cli", row["action"])
+            self.assertIn("cursor", row["action"])  # Cursor is present and reads it too.
+            self.assertNotIn("gemini-cli", row["action"])  # Not present: nothing to keep it for.
+            self.assertEqual(result["removed"], [])
+            self.assertEqual(installed, self.snapshot())
+        # Cursor also reads ~/.claude/skills, so that copy stays while Cursor is present and not named.
+        (row,) = hosts.uninstall(self.home, ["claude-code"], remove=True)["hosts"]
+        self.assertEqual((row["location_serves"], row["action"].startswith("keep: ")), (["claude-code", "cursor"], True))
+        self.assertIn("cursor", row["action"])
+        self.assertEqual(installed, self.snapshot())
+        # Naming every host a location serves removes it.
+        result = hosts.uninstall(self.home, ["codex", "copilot-cli", "cursor"], remove=True)
+        self.assertEqual(self.actions(result), {"codex": "remove", "copilot-cli": "remove", "cursor": "remove"})
+        self.assertEqual(result["removed"], [str(shared)])
+        self.assertTrue(claude.exists())  # Claude Code was not named and reads it.
+        # Without --host, everything it installed goes.
+        hosts.install(self.home)
+        result = hosts.uninstall(self.home, remove=True)
+        self.assertEqual(sorted(result["removed"]), sorted([str(shared), str(claude)]))
+        self.assertTrue(all("location_serves" in row for row in result["hosts"]))
+        self.assertFalse(shared.exists() or claude.exists())
+
     @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
     def test_symlinked_targets_are_refused(self):
         elsewhere = Path(self.temp.name).resolve() / "dotfiles"

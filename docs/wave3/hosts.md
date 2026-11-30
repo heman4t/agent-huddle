@@ -50,6 +50,10 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
 - `install` is idempotent. It replaces only a file whose bytes still match its receipt (`update`),
   which is how a later release replaces this release's text.
 - `uninstall` removes a file only while it matches its receipt and reports everything it keeps.
+- Every `plan`, `install` and `uninstall` row has `location_serves`: the hosts that read that
+  location. `uninstall --host NAME` keeps a location that another present host, not named, also
+  reads; its row says `keep: it also serves ...` and names those hosts. Without `--host`, `uninstall`
+  removes everything it installed.
 - A host that reads two of these directories (Cursor) is served from one when that is possible:
   from `~/.claude/skills` when only Claude Code needs a copy, or when our copy is already there.
 - When a location is refused, the others are still installed and the command exits 2.
@@ -430,8 +434,9 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
 - With Claude Code, Codex and Cursor all present, both `~/.claude/skills` and `~/.agents/skills`
   are needed and Cursor reads both. The copies are identical; how Cursor treats two skills of one
   name is not documented.
-- `--host cursor` on `uninstall` looks only at `~/.agents/skills`. A copy at `~/.claude/skills`
-  that happens to serve Cursor is removed with `--host claude-code`.
+- `--host cursor` on `uninstall` looks only at `~/.agents/skills`. While Cursor is present, the
+  copy at `~/.claude/skills` is kept by `--host claude-code` alone, because Cursor reads it too;
+  `--host claude-code --host cursor` removes it.
 - `uninstall` leaves the empty directories that `install` created.
 - A `CLAUDE.md` that 0.4.0 created (only the marked block) is an existing file and is not rewritten.
   Its owner should replace it with the line `@AGENTS.md`, or put that line first.
