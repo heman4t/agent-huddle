@@ -40,7 +40,8 @@ a local Codex thread, one that runs on the machine that holds the mailbox.
 **`no workspace team binding; ask the owner to run bind ...`.** The directory is not inside a bound project, or
 the walk up stopped before reaching the binding: at a nested repository's `.git`, or below a folder that another
 account owns or that others may write. Run the command from inside the bound project, or ask the owner to bind
-this one. A raw release folder is not a project.
+this one. The project's launcher, `.agent-huddle/join.py`, has no such walk: it always joins its own workspace's
+team. A raw release folder is not a project.
 
 **`invalid linked worktree binding at PATH: ...`.** A linked worktree without its own binding points at a main
 checkout, and a pointer did not check out: a stale back link, a moved repository, a bare repository, a symlink

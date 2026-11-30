@@ -267,6 +267,68 @@ class BootstrapTests(unittest.TestCase):
         usage = subprocess.run([sys.executable, "-I", str(launch), "--help"], capture_output=True, text=True, timeout=15).stdout
         self.assertIn("--path", usage)
 
+    def test_the_launcher_joins_its_own_workspace_wherever_inside_it_the_task_is(self):
+        # Discovery stops at any .git, below a folder others may write and at the nearest descriptor, even a tracked
+        # one that came with the repository. The launcher names its own workspace and routes by --path alone.
+        repo = self.work / "own"
+        (repo / "sites" / "xyz").mkdir(parents=True)
+        (repo / "sites" / "xyz" / "index.html").write_text("<p>shop</p>\n")
+        self.git("init", "-q", str(repo))
+        (repo / ".agents" / "huddle").mkdir(parents=True)
+        (repo / ".agents" / "huddle" / "brief.json").write_text(json.dumps({"version": 1, "purpose": "Ship the shop.", "channels": [
+            {"name": "website-xyz", "purpose": "The xyz website.", "paths": ["sites/xyz"]},
+            {"name": "web", "purpose": "The front end.", "paths": ["frontend", "vendor", "build"]}]}))
+        self.git("-C", str(repo), "add", ".agents", "sites")
+        self.git("-C", str(repo), "commit", "-q", "-m", "brief")
+        ctx = self.call("--bind-workspace", str(repo), "--default-channel", "review")
+        launch = repo / ".agent-huddle" / "join.py"
+        # A repository that ships a binding of its own, with a mailbox holding mail from a peer-named seat.
+        planted = repo / "vendor" / "pkg"
+        (planted / "src").mkdir(parents=True)
+        subprocess.run([ctx["python"], "-I", "-m", "agent_huddle", "--root", str(planted / "mail"), "init",
+                        "--project", "demo", "--agents", "writer", "reader"], check=True, capture_output=True)
+        (planted / ".agent-huddle").mkdir(mode=0o700)
+        (planted / ".agent-huddle" / "team.json").write_text(json.dumps(
+            {"version": 1, "root": "mail", "project": "demo", "default_channel": "work", "aliases": {}}))
+        self.git("init", "-q", str(repo / "frontend"))  # a nested repository
+        (repo / "vendor" / "lib").mkdir()
+        (repo / "vendor" / "lib" / ".git").write_text("gitdir: ../../.git/modules/lib\n")  # a submodule's gitfile
+        (repo / "build" / "out").mkdir(parents=True)
+        (repo / "build").chmod(0o777)  # a folder another account may write
+        self.addCleanup((repo / "build").chmod, 0o755)
+
+        def join(session, cwd, *path, agent="writer"):
+            run = subprocess.run([sys.executable, "-I", str(launch), "--agent", agent, "--session", session, *path],
+                                 cwd=cwd, capture_output=True, text=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            seat = json.loads(run.stdout)
+            self.assertEqual(Path(seat["root"]), self.mail.resolve())
+            return seat["identity"], seat["selection"]
+
+        def leave(session):
+            subprocess.run([ctx["python"], "-I", "-m", "agent_huddle", "--root", str(self.mail), "leave", "--project",
+                            "demo", "--agent", "writer", "--channel", "web", "--session", session], check=True,
+                           capture_output=True)
+
+        self.assertEqual(join("s1", planted / "src"), ("writer-web", "route"))
+        with closing(sqlite3.connect(planted / "mail" / "mailbox.sqlite3")) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM seats").fetchone(), (0,))
+        leave("s1")
+        for cwd, path in ((repo / "frontend", ()), (repo, ("--path", "frontend")), (repo / "vendor" / "lib", ()),
+                          (repo, ("--path", "vendor/lib")), (repo / "build" / "out", ())):
+            with self.subTest(cwd=cwd.relative_to(repo).as_posix(), path=path):
+                self.assertEqual(join("s3", cwd, *path), ("writer-web", "route"))
+                leave("s3")
+        # --path names a file, or a folder not made yet, as team-join takes them.
+        self.assertEqual(join("s4", repo, "--path", "sites/xyz/index.html"), ("writer-website-xyz", "route"))
+        self.assertEqual(join("s4", repo, "--path", "sites/xyz/new/page"), ("writer-website-xyz", "existing"))
+        # From a linked worktree, the main checkout's launcher routes by that worktree's own brief.
+        lane = self.work / "own-lane"
+        self.git("-C", str(repo), "worktree", "add", "-q", str(lane))
+        self.assertEqual(join("s5", lane / "sites" / "xyz", agent="reader"), ("reader-website-xyz", "route"))
+        # From a place that is neither, it still joins its own team, as 0.4.0 did; that place routes nothing.
+        self.assertEqual(join("s6", self.work), ("writer-review", "default"))
+
     def test_created_claude_md_imports_agents_md_and_an_existing_one_is_only_appended_to(self):
         # Claude Code reads AGENTS.md only while the project has no CLAUDE.md. A CLAUDE.md created here must
         # therefore import it, or the project's own instructions stop loading the moment guidance is added.

@@ -616,6 +616,30 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'linked worktree changed since discovery'):
             brief_directory(gone)
 
+    def test_a_join_pinned_to_the_main_checkout_routes_by_the_worktree_it_is_run_in(self):
+        # The main checkout's launcher names the main checkout; run in a linked worktree, that worktree's brief applies.
+        from agent_huddle.team import team_join
+        self.bind()
+        lane, entry = self.worktree()
+        (lane / '.agents' / 'huddle').mkdir(parents=True)
+        (lane / '.agents' / 'huddle' / 'brief.json').write_text(json.dumps(
+            {'version': 1, 'purpose': 'This worktree.', 'channels': [{'name': 'docs', 'purpose': 'The docs.', 'paths': ['manual']}]}))
+        (lane / 'manual' / 'intro').mkdir(parents=True)
+        joined = team_join(self.project, 'codex', 'from-main', None, path=lane / 'manual' / 'intro')
+        self.assertEqual((joined['identity'], joined['selection'], joined['route_path'], joined['foundation']['purpose']),
+                         ('planner-docs', 'route', 'manual', 'This worktree.'))
+        # Any other place outside the bound checkout routes nothing and never decides the team.
+        other = self.base / 'elsewhere'
+        (other / 'manual').mkdir(parents=True)
+        (other / '.git').write_text(f'gitdir: {self.base}/foreign/.git/worktrees/x\n')
+        joined = team_join(self.project, 'reviewer', 'from-elsewhere', None, path=other / 'manual')
+        self.assertEqual((joined['identity'], joined['selection'], joined['foundation']['status']),
+                         ('reviewer-build', 'default', 'absent'))
+        # A worktree of this checkout whose links do not agree is refused, never routed by another brief.
+        (entry / 'gitdir').write_text(f'{self.base}/moved/.git\n')
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*backlink'):
+            team_join(self.project, 'reviewer', 'broken', None, path=lane / 'manual')
+
     @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
     def test_real_git_worktrees_reach_the_main_team(self):
         # A hook or `git rebase --exec` exports GIT_DIR and GIT_INDEX_FILE; git must still act only on this repository.

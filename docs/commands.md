@@ -224,7 +224,9 @@ Joins this workspace's team without being told the mailbox path.
   `CODEX_THREAD_ID` is set.
 - `--session` is this chat's stable ID; default `HUDDLE_SESSION`, or `CODEX_THREAD_ID` for codex.
   `--new-session` makes one for a chat that has none; keep the returned `session` and reuse it.
-- `--path` is where the task is, matched against the brief's routes (default: the current directory).
+- `--path` is where the task is, matched against the brief's routes (default: the current directory). It
+  never changes the team. A path outside the bound workspace routes nothing, unless it lies in a linked git
+  worktree of that workspace's checkout: then the worktree's brief applies, as if the join had started there.
 
 The channel is chosen in this order, and the receipt's `selection` says which step chose it:
 
@@ -326,9 +328,9 @@ python3 -I .agent-huddle/join.py --agent YOUR_PROVIDER --session YOUR_STABLE_CHA
 ```
 
 The launcher a binding writes for this machine; do not commit it. Any Python 3 can start it: it hands over
-to the installed runtime and runs `team-join` with `--workspace` and `--path` both set to `--path` (default
-`.`). So it joins the team of the place it is pointed at, the current directory or `--path`, and routes by
-that place. `--agent`, `--session`, `--new-session` and `--channel` are passed on.
+to the installed runtime and runs `team-join` with `--workspace` set to its own workspace and `--path` to
+`--path` (default `.`). So it always joins the team of the workspace it lives in, wherever it is run, and
+routes by the place of the task. `--agent`, `--session`, `--new-session` and `--channel` are passed on.
 
 ### `agent-huddle-mcp`
 

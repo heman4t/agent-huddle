@@ -36,10 +36,10 @@ destination must not exist yet and must be outside the mailbox. Wait for `"verif
 
 What changes for you:
 
-- **The launcher joins the team of the place you point it at.** It discovers the team from the current
-  directory, or from `--path`, and routes by that place. The 0.4.0 launcher always joined the workspace it lives
-  in; the 0.5.0 launcher, run from outside that workspace without `--path`, answers `no workspace team binding`.
-  Run it from inside the project, or pass `--path`.
+- **The launcher routes by the place of your task.** It still joins the team of the workspace it lives in, as
+  0.4.0 did, and now takes `--path` (default: the current directory) to pick the brief route that covers that
+  place. Run from a linked worktree of the workspace, it uses that worktree's brief; from anywhere else, it
+  routes nothing.
 - **Messages live 24 hours by default**, instead of one hour. Pass `--ttl 3600` if you relied on the shorter
   lifetime. Messages sent before the upgrade keep their expiry.
 - **`CLAUDE.md`.** 0.4.0's `--add-agent-guidance` created a `CLAUDE.md` holding only the marked join block. Claude

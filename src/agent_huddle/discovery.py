@@ -207,6 +207,26 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
     return worktree, main, common
 
 
+def worktree_holding(directory: Path, location: Path) -> Path | None:
+    """The linked worktree of directory's own checkout that location lies in; None when it lies in no such worktree.
+
+    Only a .git file that names this checkout's .git/worktrees/ counts, and that worktree must then pass every check
+    of linked_worktree(), or this raises. A place in another repository, or in none, is in no worktree of this one.
+    """
+    checkout = next((part for part in (directory, *directory.parents) if _mode(part / ".git")), None)
+    where = Path(os.path.realpath(location.expanduser()))
+    holder = next((part for part in (where, *where.parents) if _mode(part / ".git")), None)
+    if checkout is None or holder is None or not stat.S_ISDIR(_mode(checkout / ".git")) \
+            or not stat.S_ISREG(_mode(holder / ".git")):
+        return None
+    with (holder / ".git").open("rb") as inp:
+        pointer = re.fullmatch("gitdir: ([^\x00\r\n]+)\n?", os.fsdecode(inp.read(_MAX_POINTER + 1)))
+    worktrees = Path(os.path.realpath(checkout / ".git" / "worktrees"))
+    if pointer is None or Path(os.path.realpath(holder / pointer.group(1))).parent != worktrees:
+        return None
+    return linked_worktree(holder)[0]
+
+
 def _file(path: Path, name: str, missing_ok: bool = False) -> Path:
     canonical = _plain(path)
     mode = _mode(canonical)

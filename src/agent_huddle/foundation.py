@@ -216,22 +216,29 @@ def _literal(glob: str) -> int:
     return sum(not any(mark in part for mark in "*?") for part in glob.split("/"))
 
 
+def below(directory: Path, location: Path) -> tuple[str, ...] | None:
+    """location's segments below directory, both judged where they really are; None when it is not inside."""
+    # os.path.realpath, as Path.resolve() is from Python 3.13 (until then resolve() raised RuntimeError for a loop).
+    base, where = Path(os.path.realpath(directory)), Path(os.path.realpath(location))
+    if where != base and base not in where.parents:
+        return None
+    return where.relative_to(base).parts
+
+
 def routed(found: dict, directory: Path | None, location: Path | None) -> list[tuple[str, str]]:
     """The listed channels whose path globs cover where the caller works, in brief order, each with its
     most specific covering glob (the first of equals)."""
     if found["status"] != "present" or directory is None or location is None:
         return []
-    # os.path.realpath, as Path.resolve() is from Python 3.13 (until then resolve() raised RuntimeError for a loop).
-    # It leaves a loop unresolved, so os.stat names it: a place in a symlink loop is nowhere, on every version.
-    base, where = Path(os.path.realpath(directory)), Path(os.path.realpath(location))
+    # realpath leaves a loop unresolved, so os.stat names it: a place in a symlink loop is nowhere, on every version.
     try:
-        os.stat(where)
+        os.stat(os.path.realpath(location))
     except OSError as error:  # any other failure keeps the lexical judgement that non-strict resolution always made
         if error.errno == errno.ELOOP or getattr(error, "winerror", None) == 1921:  # ERROR_CANT_RESOLVE_FILENAME
             return []
-    if where != base and base not in where.parents:
+    parts = below(directory, location)
+    if parts is None:
         return []
-    parts = where.relative_to(base).parts
     matches = []
     for channel in found["channels"]:
         covering = [glob for glob in channel["paths"] if _covers(tuple(glob.split("/")), parts)]

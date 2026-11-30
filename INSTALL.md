@@ -162,9 +162,9 @@ python3 -I .agent-huddle/join.py --agent claude --session YOUR_STABLE_CHAT_ID
 
 `--agent` is your own host name or roster role, never a peer's. Use this chat's real session ID. If
 the host has none and the chat is new, pass `--new-session` instead of `--session`, keep the
-returned `session` and reuse it on every retry. The launcher joins the team of the current directory,
-or of `--path DIR`, and when the project has a brief (`.agents/huddle/brief.json`) the channel whose
-route covers that place. In a linked git worktree, run the main checkout's launcher by its path. If
+returned `session` and reuse it on every retry. The launcher joins the team of the workspace it lives
+in and, when the project has a brief (`.agents/huddle/brief.json`), the channel whose route covers the
+current directory or `--path DIR`. In a linked git worktree, run the main checkout's launcher by its path. If
 the join stops with `candidates` (several equally specific routes, or several free channels), ask the
 owner and pass `--channel NAME`. Never take an occupied seat.
 

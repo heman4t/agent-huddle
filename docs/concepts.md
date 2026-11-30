@@ -53,8 +53,9 @@ cooperative, not enforced: see [security.md](security.md#seat-ownership-is-coope
 ## Binding and discovery
 
 **Binding** a project writes `.agent-huddle/team.json`. From then on a chat working anywhere inside the
-project can say "Join the team": the launcher or `team-join` walks up from its directory to the nearest
-binding and joins that team, so nobody passes mailbox paths around.
+project can say "Join the team", and nobody passes mailbox paths around. The launcher always joins the team
+of the workspace it lives in; the place of the task only picks a route. `team-join` walks up from its
+directory to the nearest binding and joins that team.
 
 The walk stops at the first folder that holds `.git` (a repository or worktree boundary). On POSIX it also
 stops below a folder that another account owns or that others may write, and it refuses a binding, a marker
@@ -75,7 +76,8 @@ places in the worktree. If the worktree's link changes between discovery and use
 worktree binds that worktree.
 
 A worktree has no launcher of its own either. From inside the worktree, run the main checkout's
-`.agent-huddle/join.py` by its path: it joins the team of the current directory, so the worktree's. The back
+`.agent-huddle/join.py` by its path: it joins the main checkout's team, and because the current directory lies
+in a linked worktree of that checkout, it routes by the worktree's brief. The back
 link is compared as the operating system spells the path, so a worktree reached under another spelling (letter
 case on a case-insensitive disk, say) is refused until `git worktree repair` is run from that spelling.
 

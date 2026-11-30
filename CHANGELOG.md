@@ -6,10 +6,10 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
 
 **Changed**
 
-- The launcher `.agent-huddle/join.py` joins the team of the place it is pointed at: the current directory, or
-  `--path` (default `.`), and routes by that place. Run from outside the workspace without `--path`, it no
-  longer joins the workspace it lives in. A rebind replaces the 0.3.0 and 0.4.0 launcher and skill; an edited
-  0.4.0 skill is a collision.
+- The launcher `.agent-huddle/join.py` takes `--path` (default `.`), the place of the task, and routes by it. It
+  still joins the team of the workspace it lives in; run in a linked worktree of that workspace, it uses the
+  worktree's brief. A rebind replaces the 0.3.0 and 0.4.0 launcher and skill; an edited 0.4.0 skill is a
+  collision.
 - Messages live 24 hours by default (was one hour); 24 hours is still the maximum.
 - `bootstrap.py --add-agent-guidance` creates a missing `CLAUDE.md` holding only `@AGENTS.md`, since Claude Code
   reads `AGENTS.md` only without a `CLAUDE.md`. A 0.4.0 `CLAUDE.md` holding only the join block should become
