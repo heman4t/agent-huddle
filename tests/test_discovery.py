@@ -281,6 +281,7 @@ class DiscoveryTests(unittest.TestCase):
         """Hand-build a linked worktree of the project as git writes one, without running git."""
         entry = self.project / '.git' / 'worktrees' / name
         entry.mkdir(parents=True)
+        (self.project / '.git' / 'config').write_bytes(b'[core]\n\trepositoryformatversion = 0\n\tbare = false\n')
         lane = self.base / name
         (lane / 'src').mkdir(parents=True)
         pointer, backlink = ((f'../{self.project.name}/.git/worktrees/{name}', f'../../../../{name}/.git') if relative
@@ -361,12 +362,53 @@ class DiscoveryTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
                 linked_worktree(lane)
 
+    def test_linked_worktree_refuses_a_bare_or_undecidable_repository(self):
+        from agent_huddle.discovery import linked_worktree
+        lane, _ = self.worktree()
+        config, extra = self.project / '.git' / 'config', self.project / '.git' / 'config.worktree'
+        accepted = (b'[core]\n\tbare = false\n\tbarely = 3\n', b'[Core] ; c\n\tBARE=Off # c\n[core "x"]\n\tbare = true\n[core.y]\n\tbare\n',
+                    b'[core]\r\n\tbare = no\r\n[remote "o"]\n\turl = /x\n\tfetch = +refs/*:refs/*\n')
+        for text in accepted:
+            with self.subTest(text=text):
+                config.write_bytes(text)
+                self.assertEqual(linked_worktree(lane)[1], self.project)
+        refused = {
+            'bare = true': (b'[core]\n\tbare = true\n', 'bare repository'),
+            'bare alone means true': (b'[core]\n\tbare\n', 'bare repository'),
+            'a later true': (b'[core]\n\tbare = false\n[core]\n\tbare = yes\n', 'bare repository'),
+            'core.bare unset': (b'[core]\n\tfilemode = true\n', 'core.bare'),
+            'a number': (b'[core]\n\tbare = 2\n', 'core.bare'),
+            'a quoted value': (b'[core]\n\tbare = "false"\n', 'core.bare'),
+            # git reads core.foo = 'a[remote "o"]' and then core.bare = true.
+            'a continued line': (b'[core]\n\tbare = false\n\tfoo = a\\\n[remote "o"]\n\tbare = true\n', 'core.bare'),
+            'a key on the header line': (b'[core] bare = true\n\tbare = false\n', 'core.bare'),
+            'include': (b'[core]\n\tbare = false\n[include]\n\tpath = more\n', 'core.bare'),
+            'includeIf': (b'[core]\n\tbare = false\n[includeIf "gitdir:/x/"]\n\tpath = more\n', 'core.bare'),
+            'not UTF-8': (b'[core]\n\tbare = false\n# \xff\n', 'utf-8'),
+            'over 64 KiB': (b'[core]\n\tbare = false\n' + b'#' * 65536 + b'\n', '64 KiB'),
+        }
+        for case, (text, reason) in refused.items():
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, f'invalid linked worktree binding.*{reason}'):
+                config.write_bytes(text)
+                linked_worktree(lane)
+        config.write_bytes(accepted[0])
+        extra.write_bytes(b'[core]\n\tbare = true\n')  # git reads it when extensions.worktreeConfig is set
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*bare repository'):
+            linked_worktree(lane)
+        extra.write_bytes(b'[core]\n\tsparseCheckout = true\n')
+        self.assertEqual(linked_worktree(lane)[1], self.project)
+        for case, breaks in (('missing', config.unlink), ('symlinked', lambda: config.symlink_to(extra))):
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+                breaks()
+                linked_worktree(lane)
+
     @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
     def test_linked_worktree_refuses_entries_another_account_could_plant(self):
         from agent_huddle.discovery import linked_worktree
         lane, entry = self.worktree()
         for path, mode, name in ((lane / '.git', 0o644, 'gitfile'), (entry / 'commondir', 0o644, 'commondir'),
-                                 (entry, 0o755, 'worktree entry'), (self.project, 0o755, 'main checkout')):
+                                 (entry, 0o755, 'worktree entry'), (self.project, 0o755, 'main checkout'),
+                                 (self.project / '.git' / 'config', 0o644, 'repository config')):
             with self.subTest(name=name):
                 path.chmod(mode | 0o002)
                 with self.assertRaisesRegex(ValueError, f'invalid linked worktree binding.*{name} is writable'):
@@ -473,6 +515,14 @@ class DiscoveryTests(unittest.TestCase):
                     self.skipTest('this git predates --relative-paths (2.48)')
                 self.assertEqual(added.returncode, 0, added.stderr)
                 self.assertEqual(self.discover(lane), {**result, 'via_worktree': str(lane)})
+        # A bare clone stored at <dir>/.git, with a worktree and a binding in <dir>: refused, never <dir>'s team.
+        bare, lane = self.base / 'bare', self.base / 'bare-lane'
+        self.assertEqual(git('clone', '-q', '--bare', str(self.project), str(bare / '.git')).returncode, 0)
+        added = git('-C', str(bare / '.git'), 'worktree', 'add', '-q', str(lane))
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.bind(workspace=bare)
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*bare repository'):
+            self.discover(lane)
 
 
 if __name__ == '__main__':

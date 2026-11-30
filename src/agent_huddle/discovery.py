@@ -19,6 +19,9 @@ _KEYS = {"version", "root", "project", "default_channel", "aliases"}
 _MAX_DESCRIPTOR = 64 * 1024
 _MAX_ANCESTORS = 64
 _MAX_POINTER = 4096
+_MAX_CONFIG = 64 * 1024
+_HEADER = re.compile(r'\[([A-Za-z0-9.-]+)(\s+"(?:[^"\\]|\\.)*")?\][ \t]*(?:[#;].*)?')
+_BARE = re.compile(r"bare(?:[ \t]*=[ \t]*(true|yes|on|1|false|no|off|0))?[ \t]*(?:[#;].*)?", re.I)
 
 
 def _plain(path: Path) -> Path:
@@ -119,6 +122,41 @@ def _follow(base: Path, raw: str) -> Path:
     return target
 
 
+def _not_bare(common: Path) -> None:
+    """Refuse unless the repository's own config files set core.bare, and only ever to false; git is never run."""
+    values = []
+    for name in ("config", "config.worktree"):  # git reads config.worktree when extensions.worktreeConfig is set
+        path = common / name
+        if name == "config.worktree" and not path.is_symlink() and not path.exists():
+            continue
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ProtocolError(f"repository config is not a regular file: {path}")
+        _owned(path, "repository config")
+        with path.open("rb") as inp:
+            data = inp.read(_MAX_CONFIG + 1)
+        if len(data) > _MAX_CONFIG:
+            raise ProtocolError(f"repository config exceeds 64 KiB: {path}")
+        core = False
+        for line in data.decode("utf-8").split("\n"):
+            line = line.strip()
+            header = _HEADER.fullmatch(line) if line.startswith("[") else None
+            # Continued lines, includes and anything else this reader cannot place could hide core.bare.
+            if line.endswith("\\") or line.startswith("[") and (
+                    header is None or header.group(1).lower() in ("include", "includeif")):
+                raise ProtocolError(f"cannot read core.bare past {line!r} in {path}")
+            if header is not None:
+                core = header.group(1).lower() == "core" and header.group(2) is None
+            elif core and re.match(r"bare(?![\w-])", line, re.I):
+                match = _BARE.fullmatch(line)
+                if match is None:
+                    raise ProtocolError(f"core.bare is neither plainly true nor false in {path}: {line!r}")
+                values.append((match.group(1) or "true").lower())
+    if not values:
+        raise ProtocolError(f"core.bare is not set in {common / 'config'}")
+    if any(value in ("true", "yes", "on", "1") for value in values):
+        raise ProtocolError(f"{common} belongs to a bare repository (core.bare)")
+
+
 def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
     """Read a linked git worktree's pointer to its main checkout without running git.
 
@@ -126,9 +164,11 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
     gitfile, "gitdir: <path>" with the path absolute or relative to root, naming <main>/.git/worktrees/<name>
     whose commondir resolves to <main>/.git and whose gitdir backlink names root/.git again. Returns None
     when root/.git is missing or a directory. Raises ProtocolError for everything else: a submodule or any
-    other layout, a commondir or backlink mismatch, a symlink anywhere in the chain, a file, the entry or
-    the main checkout failing the ownership rule, or a missing, unreadable or malformed file. It reads
-    only those three small files and needs no team descriptor.
+    other layout, a bare repository (also one stored at <dir>/.git) or a repository config that does not
+    plainly set core.bare to false, a commondir or backlink mismatch, a symlink anywhere in the chain, a
+    file, the entry or the main checkout failing the ownership rule, or a missing, unreadable or malformed
+    file. It reads only those three small files and the common directory's config (and config.worktree
+    when present), and needs no team descriptor.
     """
     worktree = _plain(root)
     git = worktree / ".git"
@@ -143,6 +183,7 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
         _owned(entry, "worktree entry")
         if _follow(entry, _line(entry / "commondir", "commondir")) != common:
             raise ProtocolError(f"commondir does not name {common}")
+        _not_bare(common)  # a bare repository stored at <dir>/.git has no main checkout at <dir>
         if _follow(entry, _line(entry / "gitdir", "gitdir backlink")) != git:
             raise ProtocolError(f"gitdir backlink does not name {git}")
     except (OSError, ValueError) as error:

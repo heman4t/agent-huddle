@@ -57,7 +57,8 @@ $ agent-huddle team-join --agent codex --session lane-chat-1
 [exit 0]
 ```
 
-The three files it read (absolute links, as `git worktree add` writes by default):
+The three pointer files it read (absolute links, as `git worktree add` writes by default). It also reads
+`../app/.git/config` to check that `core.bare` is false:
 
 ```console
 $ cat .git; cat ../app/.git/worktrees/app-lane/{commondir,gitdir}
@@ -136,8 +137,18 @@ that directory has no `.agent-huddle/team.json` and its `.git` is a regular file
 4. `<main>` and the entry `<main>/.git/worktrees/<name>` pass the ownership rule (owned by the caller, not writable
    by another account; a group write bit counts only for the caller's private group, as elsewhere).
 5. `<entry>/commondir` (same file rules) resolves, relative to the entry, to `<main>/.git`. Git writes `../..`.
-6. `<entry>/gitdir` (same file rules) resolves, absolute or relative to the entry, to `<worktree>/.git`.
-7. No symlink anywhere: not in the files, not in any directory of the resolved paths, and not in a relative path's
+6. The repository is not bare. Discovery reads `<main>/.git/config`, and `<main>/.git/config.worktree` when that
+   exists (git reads it for the main checkout when `extensions.worktreeConfig` is set, and git's documentation says to
+   move `core.bare` there). Each must be a regular file, not a symlink, owned by the caller and not writable by another
+   account, at most 64 KiB, and UTF-8. A minimal reader collects every `bare` key of a plain `[core]` section
+   (section and key in any letter case; not `[core "x"]` or `[core.x]`). Each value must be exactly `true`, `yes`,
+   `on`, `1`, `false`, `no`, `off` or `0` in any letter case (a bare `bare` with no `=` means true), optionally
+   followed by a `#` or `;` comment. At least one value must be present and none may be true. Anything the reader
+   cannot decide is refused: any line ending in `\`, an `[include]` or `[includeIf ...]` section, a section header it
+   cannot parse or with anything but a comment after `]`, a quoted, empty or numeric value other than `1` or `0`, and
+   no `core.bare` at all. Git is never run.
+7. `<entry>/gitdir` (same file rules) resolves, absolute or relative to the entry, to `<worktree>/.git`.
+8. No symlink anywhere: not in the files, not in any directory of the resolved paths, and not in a relative path's
    `..` steps. Each pointer is normalised lexically and compared with the operating system's resolution of the
    same path; any difference is refused. The macOS `/tmp` and `/var` aliases stay allowed, as elsewhere.
 
@@ -153,9 +164,26 @@ nested repository inside the main checkout with no binding of its own therefore 
 Refused, each with `invalid linked worktree binding`: a backlink that names another worktree, a commondir that names
 anything other than `<main>/.git`, a missing entry, commondir or backlink, a malformed, multi-line or oversized
 gitfile, a submodule pointer (`.git/modules/<name>`), a worktree of a submodule (`.git/modules/<sub>/worktrees/<name>`),
-a worktree of a bare repository (the grandparent is not named `.git`), a symlinked gitfile, commondir or main
-checkout, a relative pointer whose `..` a symlink would redirect, and any file or directory that fails the ownership
-rule.
+a worktree of a bare repository (one named, say, `app.git` fails step 3; one stored at `<dir>/.git` fails step 6), a
+repository config that does not plainly set `core.bare` to false (step 6), a symlinked gitfile, commondir, config or
+main checkout, a relative pointer whose `..` a symlink would redirect, and any file or directory that fails the
+ownership rule.
+
+A bare clone stored at `<dir>/.git`, with a worktree and a binding in `<dir>`:
+
+```console
+$ git clone -q --bare app bare/.git
+$ git -C bare/.git worktree add -q ../../bare-lane
+$ git -C bare/.git config core.bare
+true
+$ (cd bare) agent-huddle --root .huddle init --project app --agents planner reviewer
+{"ready": true, "root": "/work/bare/.huddle", "protocol_version": 1, "retention": {"retired_messages": 0, "removed_acknowledgments": 0}}
+$ (cd bare) agent-huddle --root .huddle team-bind --project app
+{"root": "/work/bare/.huddle", "project": "app", "aliases": {}, "default_channel": null, "team_file": "/work/bare/.agent-huddle/team.json"}
+$ (cd bare-lane) agent-huddle team-info
+{"error": "invalid linked worktree binding at /work/bare-lane: /work/bare/.git belongs to a bare repository (core.bare)"}
+[exit 2]
+```
 
 ## The public function
 
@@ -178,8 +206,12 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
   discovery and break the `discover() == bind()` equality that the existing tests pin.
 - **Exact format, 4 KiB.** Git itself is more lenient when it reads a gitfile (it also strips a trailing `\r`). This
   reader accepts only what git writes: one line ending in one `\n`. A path longer than about 4 KiB is refused.
-- **Bare repositories are refused.** The design names `<main>/.git` as the common directory. A bare repository has no
-  main checkout to hold `.agent-huddle/`.
+- **Bare repositories are refused, whatever their directory is called.** A bare repository has no main checkout to
+  hold `.agent-huddle/`. The name `.git` alone does not tell: `git clone --bare app bare/.git` is a common layout for a
+  bare repository with worktrees, and `<dir>` there is not a checkout. Bareness comes from the repository's own config
+  with a minimal, size-capped reader of `core.bare` (step 6), never from running git. It refuses whatever it cannot
+  decide, so an unusual but valid config (an `[include]`, a continued line, `bare = "false"`) is refused too; the
+  error names the line.
 - **Nothing beyond the named checkout.** No `git` process, no `git worktree list`, no search of other directories.
 
 ## Limits
@@ -199,8 +231,14 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
 - `test_linked_worktree_refuses_every_broken_or_redirected_pointer`: 14 cases (backlink, commondir, missing files,
   no prefix, two lines, over 4 KiB, submodule, worktree of a submodule, symlinked gitfile, commondir and main
   checkout, relative pointer through a symlink).
-- `test_linked_worktree_refuses_entries_another_account_could_plant` (POSIX): writable gitfile, commondir, entry and
-  main checkout; entry owned by another account.
+- `test_linked_worktree_refuses_a_bare_or_undecidable_repository`: three accepted configs (letter case, comments,
+  `[core "x"]` and `[core.y]` ignored, CRLF, other sections); refused: `bare = true`, a bare `bare`, a later true, no
+  `core.bare`, `2`, a quoted value, a continued line that hides a later `bare = true` (git reads `core.foo =
+  'a[remote "o"]'` and then `core.bare = true`), a key on the header line, `[include]`, `[includeIf]`, invalid UTF-8,
+  over 64 KiB, `bare = true` in `config.worktree`, a missing and a symlinked config. A `config.worktree` without
+  `core.bare` (as sparse checkout writes it) is accepted.
+- `test_linked_worktree_refuses_entries_another_account_could_plant` (POSIX): writable gitfile, commondir, entry,
+  main checkout and repository config; entry owned by another account.
 - `test_linked_worktree_discovers_the_main_checkouts_team`: absolute and relative; result equals the main binding plus
   `via_worktree`; relative root at main; nothing written in the worktree.
 - `test_refused_worktree_never_falls_back_to_the_main_team`: every refusal case, with main bound.
@@ -211,8 +249,9 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
 - `test_worktree_own_descriptor_wins_and_bind_targets_the_worktree`.
 - `test_unbound_main_checkout_and_plain_trees_behave_as_before`.
 - `test_team_join_from_a_linked_worktree_joins_the_main_team`.
-- `test_real_git_worktrees_reach_the_main_team`: real `git worktree add`, default and `--relative-paths`. It skips
-  when git is missing, and skips the relative case on git older than 2.48. Git runs with no inherited `GIT_*`
+- `test_real_git_worktrees_reach_the_main_team`: real `git worktree add`, default and `--relative-paths`, and a real
+  bare clone at `bare/.git` with a worktree and a binding in `bare/`, which is refused. It skips when git is missing,
+  and skips the relative case on git older than 2.48. Git runs with no inherited `GIT_*`
   variable, `HOME` set to an empty temporary directory, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and the
   identity passed with `-c`. A hook or `git rebase --exec` exports `GIT_DIR` and `GIT_INDEX_FILE`; the test sets both
   to paths under its temporary directory and asserts they are never created, so it can never touch the developer's
