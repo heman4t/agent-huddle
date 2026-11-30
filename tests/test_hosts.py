@@ -302,12 +302,32 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(shared.read_bytes(), installed[str(SHARED / "SKILL.md")][2])
         self.assertEqual(self.actions(hosts.uninstall(self.home, ["claude-code"], remove=True)), {"claude-code": "absent"})
 
-    def test_uninstall_of_named_hosts_keeps_a_location_another_present_host_is_served_from(self):
+    def test_uninstall_keeps_the_copy_an_unnamed_present_host_reads_now_wherever_the_plan_would_install_it(self):
+        # Claude Code and Cursor: one copy, in ~/.claude/skills, serves both.
+        self.roots(".claude", ".cursor")
+        hosts.install(self.home)
+        claude = self.home / CLAUDE / "SKILL.md"
+        # Codex arrives later. The plan would now serve Cursor from ~/.agents/skills, where nothing is installed yet.
+        self.roots(".codex")
+        rows = {row["host"]: row for row in hosts.plan(self.home)["hosts"]}
+        self.assertEqual((rows["cursor"]["skill_file"], rows["cursor"]["action"]), (str(self.home / SHARED / "SKILL.md"), "install"))
+        installed = self.snapshot()
+        for remove in (False, True):  # Cursor still reads ~/.claude/skills: the only copy it has.
+            (row,) = hosts.uninstall(self.home, ["claude-code"], remove=remove)["hosts"]
+            self.assertEqual(row["action"], "keep: it also serves cursor; name each with --host to remove it")
+            self.assertEqual(installed, self.snapshot())
+        # Once a copy earlier in Cursor's read order is installed, ~/.claude/skills serves Claude Code alone.
+        hosts.install(self.home)
+        (row,) = hosts.uninstall(self.home, ["claude-code"], remove=True)["hosts"]
+        self.assertEqual(row["action"], "remove")
+        self.assertFalse(claude.exists())
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+
+    def test_uninstall_of_named_hosts_keeps_a_location_another_present_host_reads(self):
         self.roots(".claude", ".codex", ".copilot", ".cursor")
         hosts.install(self.home)
         shared, claude = self.home / SHARED / "SKILL.md", self.home / CLAUDE / "SKILL.md"
-        # Cursor reads both locations; the plan serves it from the shared copy, beside Codex and Copilot CLI.
-        self.assertEqual({row["host"]: row["skill_file"] for row in hosts.plan(self.home)["hosts"]}["cursor"], str(shared))
+        # Cursor reads ~/.agents/skills first, so of its two copies it reads the shared one, beside Codex and Copilot CLI.
         installed = self.snapshot()
         # Uninstalling Codex alone must not take the shared copy from Copilot CLI and Cursor.
         for remove in (False, True):
@@ -318,7 +338,7 @@ class HostsTests(unittest.TestCase):
             self.assertEqual(row["action"], "keep: it also serves copilot-cli, cursor; name each with --host to remove it")
             self.assertEqual(result["removed"], [])
             self.assertEqual(installed, self.snapshot())
-        # Cursor also reads ~/.claude/skills but is not served from it, so Claude Code's copy goes when it is named.
+        # Cursor also reads ~/.claude/skills, but only after the shared copy, so Claude Code's copy goes when it is named.
         (row,) = hosts.uninstall(self.home, ["claude-code"], remove=True)["hosts"]
         self.assertEqual((row["location_serves"], row["action"]), (["claude-code", "cursor"], "remove"))
         self.assertFalse(claude.exists())
@@ -326,7 +346,7 @@ class HostsTests(unittest.TestCase):
         result = hosts.uninstall(self.home, ["codex", "copilot-cli", "cursor"], remove=True)
         self.assertEqual(self.actions(result), {"codex": "remove", "copilot-cli": "remove", "cursor": "remove"})
         self.assertEqual(result["removed"], [str(shared)])
-        # With only Claude Code and Cursor, the plan serves Cursor from ~/.claude/skills: that copy stays for it.
+        # With only Claude Code and Cursor, the one copy is in ~/.claude/skills: it stays for Cursor.
         home = self.home / "claude and cursor"
         for root in (".claude", ".cursor"):
             (home / root).mkdir(parents=True)

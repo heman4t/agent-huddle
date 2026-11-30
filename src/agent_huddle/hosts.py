@@ -184,6 +184,19 @@ def _head(file):
         return stream.read(READ_LIMIT)
 
 
+def _reads_ours_at(home, host):
+    """The first skills directory in this host's read order that holds a SKILL.md this installer wrote, edited or not."""
+    return next((skills for skills in HOSTS[host][1] if not _blocked(home, skills)
+                 and (home / skills / NAME / "SKILL.md").is_file() and _recorded(home / skills / NAME) is not None), None)
+
+
+def _kept(home, skills, names):
+    """A copy to be removed stays while a present host left out of `names` reads it: no earlier copy of ours is in its way."""
+    others = [other for other in _readers(skills) if other not in names
+              and _presence(home, other) is True and _reads_ours_at(home, other) == skills]
+    return f"keep: it also serves {', '.join(others)}; name each with --host to remove it" if others else "remove"
+
+
 def _leftovers(directory):
     """Files staged by a run that was killed before it could rename or delete them."""
     return [entry for entry in directory.iterdir() if entry.name.startswith(STAGING)] if directory.is_dir() else []
@@ -284,17 +297,16 @@ def install(home: Path, names=None) -> dict:
 def uninstall(home: Path, names=None, remove: bool = False) -> dict:
     """Remove only a skill whose bytes still match its receipt; everything else is reported and kept.
 
-    A location that install serves a present host from is kept while that host is left out of `names`.
+    A copy is kept while a present host left out of `names` reads it now: where install would put that host's copy
+    does not matter, only which copy of ours comes first in its read order.
     """
     selected = _selected(names)
-    served = _served(home, HOSTS)  # The location the plan serves each present host from.
     rows = []
     for host in selected:
         skills = HOSTS[host][1][0]
         action = _uninstall_action(home, skills)
-        others = sorted(other for other, location in served.items() if location == skills and other not in selected)
-        if action == "remove" and others:
-            action = f"keep: it also serves {', '.join(others)}; name each with --host to remove it"
+        if action == "remove":
+            action = _kept(home, skills, selected)
         rows.append({"host": host, "action": action, "skill_file": str(home / skills / NAME / "SKILL.md"),
                      "location_serves": _readers(skills)})
     removed, failed = [], {}
