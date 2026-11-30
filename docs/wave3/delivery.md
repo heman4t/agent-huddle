@@ -271,9 +271,31 @@ RuntimeError: Symlink loop from '$PWD/loop'                      (last traceback
 exit=1
 ```
 
+The result depends on the Python version. From 3.13, `resolve()` raises nothing for the loop, and the first open
+under the root fails with `ELOOP`, which `entrypoint()` reports as the usual JSON error with exit 2. Seen on 3.12
+with `Path.resolve` replaced by the 3.13 behaviour (`os.path.realpath`):
+
+```text
+{"error": "[Errno 62] Too many levels of symbolic links: '$PWD/loop/config.json'"}      exit=2
+```
+
 This lane fixed only the cooldown state location (`notice_state.state_file`, above). The shared fix belongs in
-`main()` or `entrypoint()` (for example, turn a `RuntimeError` from `resolve()` into a `ProtocolError`), which the
-other lanes also edit; it is left to the integrator.
+`main()` or `entrypoint()`, which the other lanes also edit; it is left to the integrator. Catching `RuntimeError`
+alone would leave the versions apart in wording; detecting the loop explicitly, as `state_file` now does with
+`os.stat` and `ELOOP`, gives one result on 3.10-3.14.
+
+**Re-check of the Python 3.13/3.14 pathlib changes in this lane's code (round 4).** Two changes decided a refusal and
+are fixed above: `Path.resolve()` and symlink loops (3.13), and `Path.exists()`/`is_dir()`/`is_file()`/
+`is_symlink()` answering False to every `OSError` (3.14). The remaining calls were checked against the 3.14 pathlib
+and os.path pages and give the same result on 3.10-3.14: `Path.is_absolute()` (pure; `PureWindowsPath` already
+required a drive and a root, which the 3.13 `ntpath.isabs` change brought `os.path` in line with),
+`is_relative_to()` with one argument (only extra arguments were removed in 3.14), `Path.home()` (RuntimeError when
+no home can be found, unchanged), `Path.mkdir(exist_ok=True)` (its fallback `is_dir()` now answers False where it
+raised, but either way an `OSError` reaches the caller), `Path.unlink(missing_ok=True)`, `Path.stat()`, `os.stat`,
+`os.lstat`, `os.open`, `os.replace` and `tempfile.mkstemp`. `os.path.realpath()` in non-strict mode (what
+`Path.resolve()` is from 3.13) leaves a component it cannot evaluate unresolved. Its spelling feeds only the
+"inside the root" check, whose lexical half can only refuse and whose identity half now raises on any `OSError`
+but "not found", so it decides no pass by itself.
 
 ## 3. Seat ownership is stated honestly: `"seat_ownership": "cooperative"`
 
