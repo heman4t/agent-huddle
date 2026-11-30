@@ -45,6 +45,24 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0 if ok else 2, p.stdout + p.stderr)
         return json.loads(p.stdout if ok else p.stderr)
 
+    def git(self, *args):
+        """Git with none of the caller's GIT_* variables, no system or user configuration and a fixed identity."""
+        home = self.work / "git home"
+        home.mkdir(exist_ok=True)
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_") and key != "XDG_CONFIG_HOME"}
+        env.update(HOME=str(home), GIT_CONFIG_NOSYSTEM="1")
+        subprocess.run(["git", "-c", "user.name=agent-huddle tests", "-c", "user.email=tests@agent-huddle.invalid", *args],
+                       env=env, check=True)
+
+    def test_git_follows_none_of_the_callers_git_environment(self):
+        # A Git hook runs with GIT_DIR and GIT_INDEX_FILE set; a test's own repository must not follow them anywhere.
+        caller, repo = self.work / "caller's repository", self.work / "own repository"
+        repo.mkdir()
+        with patch.dict(os.environ, {"GIT_DIR": str(caller / "git"), "GIT_INDEX_FILE": str(caller / "index")}):
+            self.git("init", "-q", str(repo))
+        self.assertTrue((repo / ".git" / "HEAD").is_file())
+        self.assertFalse(caller.exists())
+
     def test_two_seats_share_root_and_reuse_wheel_without_claiming(self):
         writer = self.call("--channel", "review", "--session", "s1")
         self.assertTrue(writer["self_test_passed"])
@@ -129,7 +147,7 @@ class BootstrapTests(unittest.TestCase):
         repo = self.work / "bound project"
         child = repo / "component"
         child.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        self.git("init", "-q", str(repo))
         agents = repo / "AGENTS.md"
         agents.write_bytes(b"# Existing instructions\r\nDo not replace these bytes.\r\n")
         args = ("--bind-workspace", str(child), "--default-channel", "review", "--alias", "codex=writer",
@@ -172,7 +190,7 @@ class BootstrapTests(unittest.TestCase):
             with self.subTest(workspace=name):
                 repo = self.work / name
                 repo.mkdir()
-                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                self.git("init", "-q", str(repo))
                 for file, data in existing.items():
                     (repo / file).write_bytes(data)
                 args = ("--bind-workspace", str(repo), "--add-agent-guidance")
@@ -291,7 +309,7 @@ class BootstrapTests(unittest.TestCase):
         # Upgrading, or a new --install-dir, changes the interpreter path the launcher embeds.
         repo = self.work / "upgraded"
         repo.mkdir()
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        self.git("init", "-q", str(repo))
         bootstrap = self.module()
         launch = repo / ".agent-huddle" / "join.py"
         self.call("--bind-workspace", str(repo))
@@ -335,7 +353,7 @@ class BootstrapTests(unittest.TestCase):
             with self.subTest(workspace=name):
                 repo = self.work / name
                 repo.mkdir()
-                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                self.git("init", "-q", str(repo))
                 launch = repo / ".agent-huddle" / "join.py"
                 if name == "bound by 0.4.0":  # Reduced to what 0.4.0 wrote, as in the upgrade test below.
                     self.call("--bind-workspace", str(repo), *args)
@@ -386,7 +404,7 @@ class BootstrapTests(unittest.TestCase):
             with self.subTest(cause=name):
                 repo = self.work / name.replace("/", " ")
                 repo.mkdir()
-                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                self.git("init", "-q", str(repo))
                 locked = repo / step
                 if locked.suffix:
                     locked.parent.mkdir(parents=True)
@@ -439,7 +457,7 @@ class BootstrapTests(unittest.TestCase):
             with self.subTest(layout=name):
                 repo = self.work / name
                 (repo / ".agents" / "skills").mkdir(parents=True)
-                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                self.git("init", "-q", str(repo))
                 for link, target in links.items():
                     if isinstance(target, Path):
                         target.mkdir(parents=True)
@@ -472,7 +490,7 @@ class BootstrapTests(unittest.TestCase):
     def test_rebinding_a_0_4_0_workspace_whose_claude_skills_links_to_agents_skills_succeeds(self):
         repo = self.work / "linked skills"
         repo.mkdir()
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        self.git("init", "-q", str(repo))
         bootstrap = self.module()
         args = ("--bind-workspace", str(repo), "--default-channel", "review", "--add-agent-guidance")
         self.call(*args)
@@ -502,7 +520,7 @@ class BootstrapTests(unittest.TestCase):
     def test_rebinding_a_workspace_bound_by_0_4_0_succeeds_and_adds_the_claude_code_skill(self):
         repo = self.work / "bound by 0.4.0"
         repo.mkdir()
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        self.git("init", "-q", str(repo))
         bootstrap = self.module()
         args = ("--bind-workspace", str(repo), "--default-channel", "review", "--add-agent-guidance")
         self.call(*args)
