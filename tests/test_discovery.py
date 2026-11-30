@@ -428,8 +428,18 @@ class DiscoveryTests(unittest.TestCase):
 
     @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
     def test_real_git_worktrees_reach_the_main_team(self):
+        # A hook or `git rebase --exec` exports GIT_DIR and GIT_INDEX_FILE; git must still act only on this repository.
+        outer = self.base / 'outer'
+        with patch.dict(os.environ, {name: str(outer / name) for name in ('GIT_DIR', 'GIT_INDEX_FILE')}):
+            self.real_git_worktrees()
+        self.assertFalse(outer.exists())
+
+    def real_git_worktrees(self):
         result = self.bind()
-        env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+        home = self.base / 'git-home'
+        home.mkdir()
+        env = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+        env.update(HOME=str(home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
         def git(*args):
             return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
                                   cwd=self.project, env=env, capture_output=True, text=True)

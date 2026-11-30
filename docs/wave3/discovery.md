@@ -178,7 +178,11 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
 - `test_unbound_main_checkout_and_plain_trees_behave_as_before`.
 - `test_team_join_from_a_linked_worktree_joins_the_main_team`.
 - `test_real_git_worktrees_reach_the_main_team`: real `git worktree add`, default and `--relative-paths`. It skips
-  when git is missing, and skips the relative case on git older than 2.48.
+  when git is missing, and skips the relative case on git older than 2.48. Git runs with no inherited `GIT_*`
+  variable, `HOME` set to an empty temporary directory, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1` and the
+  identity passed with `-c`. A hook or `git rebase --exec` exports `GIT_DIR` and `GIT_INDEX_FILE`; the test sets both
+  to paths under its temporary directory and asserts they are never created, so it can never touch the developer's
+  repository.
 
 The fixture tests build the git files by hand and need no git. Every check in `linked_worktree()` was mutation
 tested: removing any one of them makes a test fail.
