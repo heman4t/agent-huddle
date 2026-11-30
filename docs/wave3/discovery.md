@@ -192,9 +192,20 @@ from agent_huddle.discovery import linked_worktree
 linked_worktree(root: Path) -> tuple[Path, Path, Path] | None
 ```
 
-It returns `(worktree root, main checkout root, main checkout's .git directory)`. It returns `None` when `root/.git`
-is missing or a directory. It raises `ProtocolError` (a `ValueError`) with `invalid linked worktree binding at
-<root>: <reason>` for every refusal above. It does not read or need a team descriptor, so 0.6.0 can use it to find a
+It returns `(worktree root, main checkout root, main checkout's .git directory)`. It returns `None` only when
+`root/.git` is missing or a directory (judged with `lstat`, so a symlinked `.git` is refused, not followed). It raises
+`ProtocolError` (a `ValueError`) with `invalid linked worktree binding at <root>: <reason>` for every refusal above and
+for every other failure, `<root>` as the caller passed it: a symlinked or otherwise refused `root`, and any `OSError`,
+including one from the first look at `root/.git`. A directory without search permission, holding a gitfile:
+
+```console
+$ chmod 600 lane
+$ python -c 'linked_worktree(Path("/work/lane"))'
+ProtocolError: invalid linked worktree binding at /work/lane: [Errno 13] Permission denied: '/work/lane/.git'
+```
+
+(The `python -c` line is abridged: the captured run imported `linked_worktree` and printed the caught error's type
+and message.) It does not read or need a team descriptor, so 0.6.0 can use it to find a
 main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
 
 ## Decisions
@@ -231,6 +242,9 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
 - `test_linked_worktree_refuses_every_broken_or_redirected_pointer`: 14 cases (backlink, commondir, missing files,
   no prefix, two lines, over 4 KiB, submodule, worktree of a submodule, symlinked gitfile, commondir and main
   checkout, relative pointer through a symlink).
+- `test_linked_worktree_raises_only_its_documented_error` (POSIX, skipped as root): a worktree directory without
+  search permission (its `.git` cannot be examined) and a symlinked root both raise `ProtocolError` with
+  `invalid linked worktree binding`.
 - `test_linked_worktree_refuses_a_bare_or_undecidable_repository`: three accepted configs (letter case, comments,
   `[core "x"]` and `[core.y]` ignored, CRLF, other sections); refused: `bare = true`, a bare `bare`, a later true, no
   `core.bare`, `2`, a quoted value, a continued line that hides a later `bare = true` (git reads `core.foo =

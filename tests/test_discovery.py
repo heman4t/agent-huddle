@@ -362,6 +362,19 @@ class DiscoveryTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
                 linked_worktree(lane)
 
+    @unittest.skipIf(os.name == 'nt' or os.geteuid() == 0, 'POSIX permission bits, which root ignores')
+    def test_linked_worktree_raises_only_its_documented_error(self):
+        from agent_huddle.channels import ProtocolError
+        from agent_huddle.discovery import linked_worktree
+        lane, _ = self.worktree()
+        alias = self.base / 'lane-alias'
+        alias.symlink_to(lane, target_is_directory=True)
+        lane.chmod(0o600)  # lane/.git can no longer be stat'ed
+        self.addCleanup(lane.chmod, 0o755)
+        for root in (lane, alias):
+            with self.subTest(root=root), self.assertRaisesRegex(ProtocolError, 'invalid linked worktree binding'):
+                linked_worktree(root)
+
     def test_linked_worktree_refuses_a_bare_or_undecidable_repository(self):
         from agent_huddle.discovery import linked_worktree
         lane, _ = self.worktree()

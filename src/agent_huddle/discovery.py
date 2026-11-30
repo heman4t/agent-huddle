@@ -170,11 +170,14 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
     file. It reads only those three small files and the common directory's config (and config.worktree
     when present), and needs no team descriptor.
     """
-    worktree = _plain(root)
-    git = worktree / ".git"
-    if not git.is_symlink() and (git.is_dir() or not git.exists()):
-        return None
     try:
+        worktree = _plain(root)
+        git = worktree / ".git"
+        try:  # lstat: an .git that cannot be examined is refused below, never taken for a missing one
+            if stat.S_ISDIR(git.lstat().st_mode):
+                return None
+        except (FileNotFoundError, NotADirectoryError):
+            return None
         entry = _follow(worktree, _line(git, "gitfile", "gitdir: "))
         common = entry.parent.parent
         if entry.parent.name != "worktrees" or common.name != ".git":
@@ -187,7 +190,7 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
         if _follow(entry, _line(entry / "gitdir", "gitdir backlink")) != git:
             raise ProtocolError(f"gitdir backlink does not name {git}")
     except (OSError, ValueError) as error:
-        raise ProtocolError(f"invalid linked worktree binding at {worktree}: {error}") from error
+        raise ProtocolError(f"invalid linked worktree binding at {root}: {error}") from error
     return worktree, main, common
 
 
