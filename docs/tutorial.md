@@ -56,7 +56,7 @@ huddle notices --project demo --agent codex-general --text
 <!-- test: tutorial end -->
 
 ```text
-agent-huddle: 1 open message for codex-general (1 queued); read them with the inbox command
+agent-huddle: 1 open message for codex-general (1 queued); read it with the inbox command
 ```
 
 The line never contains a message's text, so a sender cannot use it to put words in front of the model.

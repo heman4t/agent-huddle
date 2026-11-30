@@ -70,6 +70,11 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual([(r["identity"], r["selection"]) for r in receipts],
                          [("claude-general", "default"), ("codex-general", "default"), ("codex-website", "route")])
         self.assertNotIn(str(home), (home / "code" / "demo" / ".agents" / "huddle" / "brief.json").read_text())
+        # A notice line the tutorial shows is the line the command printed, word for word.
+        shown = re.findall(r"```text\n(agent-huddle: [^\n]*)\n```", (ROOT / "docs" / "tutorial.md").read_text(encoding="utf-8"))
+        self.assertTrue(shown)
+        for line in shown:
+            self.assertIn(line, run.stdout.splitlines())
 
     def test_the_command_reference_shows_every_command_and_option_of_the_real_help(self):
         from agent_huddle.cli import parser
