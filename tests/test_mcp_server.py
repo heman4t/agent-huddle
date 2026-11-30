@@ -176,6 +176,10 @@ class TransportTests(unittest.TestCase):
         for output in (info, joined):
             for hidden in ("SECRET", "private-chat-id", "payroll", self.temp.name):
                 self.assertNotIn(hidden, json.dumps(output))
+        described = {tool.name: tool.description for tool in asyncio.run(server.list_tools())}
+        for name in ("huddle_info", "huddle_join"):  # the model is told what the brief is before it reads one
+            self.assertIn("reference data", described[name])
+            self.assertNotIn("\n", described[name])
 
     def test_join_routes_by_the_configured_workspace_only_to_an_approved_channel(self):
         from agent_huddle.mcp_server import build
