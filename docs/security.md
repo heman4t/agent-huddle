@@ -1,0 +1,101 @@
+# Security model
+
+Agent Huddle lets several AI coding chats under **one OS account on one computer** pass messages through a
+SQLite file. This page says what it protects, what it does not, and why.
+
+## What it protects against
+
+- **Other accounts on the same computer.** The mailbox root, the install directory, the workspace marker
+  folder and the cooldown state are created 0700 and their files 0600 (the CLI sets umask 077). On POSIX,
+  discovery refuses a binding, marker folder, brief or mailbox that another account owns or may write, and
+  stops walking up below a folder that another account owns or that others may write. Group write is accepted
+  only for the caller's own private group (a group named for the caller with no other members).
+- **A redirected path.** Discovery, the brief and the installer refuse a symlink anywhere on the paths they
+  use (the macOS `/tmp` and `/var` aliases excepted), and the installer never writes through one.
+- **Instructions smuggled in as mail.** Message bodies, brief text, notices and file pointers are data. Nothing
+  in Agent Huddle executes a message (`capabilities` says `"executes_messages": false`), and acknowledging a
+  message records a state, nothing more. A notice line holds only the seat name and counts, never a body, so a
+  hook that puts it in front of the model cannot carry a sender's words. The skill and the agent guides tell
+  agents that a message is a request between peers: it grants no permission and is authorized only by the
+  owner, never by the message itself.
+- **Leaking a seat's session.** A seat's session is its only credential. No listing, notice, diagnostic, send
+  or acknowledgement receipt, cooldown state file or MCP result prints one; the only place it appears is the
+  holder's own `join` or `team-join` receipt. `tests/test_session_privacy.py` checks every one of these outputs.
+- **Accidents between honest chats.** A seat has at most one holder and a session holds at most one seat per
+  project, taken in one write transaction. A message ID cannot be reused for different content, an expired
+  message cannot be started, and only the recipient can change a message's state.
+- **A damaged download.** `bootstrap.py` checks every file listed in `SHA256SUMS.txt`, including the wheel,
+  before it installs anything, and installs with `pip --no-index --no-deps`, so nothing is fetched. A checksum file in
+  the same ZIP is an **integrity check, not a signature**: it catches a damaged or half-edited bundle, not one
+  replaced as a whole. Download releases only from the project's GitHub releases page.
+
+## What it does not protect against
+
+- **Anything running as your account.** Any process under your OS account can read and write the SQLite file,
+  read every message and every session, take a seat, and edit the brief or `team.json`. Agent Huddle is a
+  coordination tool among programs you already trust with your account, not a sandbox between them.
+- **A hostile chat.** A chat can ignore the skill, claim a seat it was not given, or send misleading text.
+  The owner decides what each chat may do; Agent Huddle does not.
+- **Other computers.** A mailbox is local. Keep it on a local disk you trust: SQLite advises against sharing
+  a database over a network file system ([SQLite over a network](https://www.sqlite.org/useovernet.html)).
+- **Message confidentiality from your own processes.** Bodies are stored in clear text, and `backup` copies
+  them. Control a snapshot's access and how long you keep it.
+
+## Seat ownership is cooperative
+
+`capabilities` reports `"seat_ownership": "cooperative"`. Sessions keep honest chats from colliding and from
+taking a seat by accident. They do not stop a hostile process of the same account, which can read every session
+from the database, and nothing here claims they do.
+
+**Why there are no seat tokens yet.** A per-seat secret was considered and deferred. Under one OS account a
+token can be read from transcripts or the environment as easily as a session from the database, so it would not
+stop the real threat. It would add lockouts instead, for example when a chat loses the token in a context
+compaction. The decision is revisited when any of these happens:
+
+- a seat impersonation is recorded in real use;
+- sessions of parallel lanes or sub-agents start holding seats;
+- chats bind through MCP, where the adapter process could hold a seat key the chat never sees.
+
+## What is never written
+
+Agent Huddle never writes host settings, MCP configuration, hooks, shell profiles, credentials or anything
+outside the paths below. It starts no background process and opens no network connection.
+
+| Command | Writes |
+| --- | --- |
+| `bootstrap.py` | The install directory, the mailbox root, and in the bound workspace `.agent-huddle/` and the project skill in `.agents/skills/agent-huddle/` and `.claude/skills/agent-huddle/`. With `--add-agent-guidance` it also appends a marked block to `AGENTS.md`, `GEMINI.md` and an existing `CLAUDE.md` (one that does not already import `@AGENTS.md`); a project without `CLAUDE.md` gets one holding only `@AGENTS.md`. It never rewrites what is already there. |
+| Mailbox commands | The mailbox root only (and `$XDG_STATE_HOME/agent-huddle/notices/` for `notices --cooldown`). `doctor`, `team-info`, `capabilities` and `prompt` without `--out` write nothing; `doctor` may cause SQLite to create its `-wal`/`-shm` files. |
+| `team-bind` | `.agent-huddle/team.json` in the workspace it binds, once; it never overwrites a binding. |
+| `prompt --out`, `backup --out` | The file or new snapshot folder you name. |
+| `hosts install` / `uninstall` | Only the `agent-huddle` skill folder in the user-level skill folders it lists, and only when you run it. `hosts plan` writes nothing. |
+
+Registering the MCP adapter in a host, adding a hook, or granting a sandbox permission is always a change you
+make yourself; the guides show the commands so you can review them first.
+
+## The optional MCP adapter
+
+The adapter is an extra (`pip install 'agent_huddle-…whl[mcp]'`), not part of the core install.
+
+- Over stdio it is a child process of the host, with the identity the operator configured. It cannot send
+  unless `AGENT_HUDDLE_MCP_ALLOW_SEND=1`, and an operator allowlist (`AGENT_HUDDLE_MCP_CHANNEL` or
+  `..._CHANNELS`) limits which channels it shows, routes to or joins.
+- The HTTP transport listens on `127.0.0.1` only. It needs `AGENT_HUDDLE_MCP_TOKEN`, at least 32 printable
+  non-space ASCII characters, sent as a bearer token on every request; it pins the `Host` header to the
+  loopback address and refuses any request with an `Origin` header, so requests from a browser page are refused. Its token is
+  one per process, not a multi-user authorization service. Do not expose it beyond the machine; for remote
+  access put an authenticating gateway in front, as [PROVIDERS.md](../PROVIDERS.md) describes.
+
+A static MCP registration is a static identity: a host that reuses one server for every chat gives them all the
+same session. See [PROVIDERS.md](../PROVIDERS.md).
+
+## The brief is configuration, not authority
+
+`.agents/huddle/brief.json` is a file anyone who can edit the project can change, including the agents. Agent
+Huddle validates its shape, refuses one that another account owns or may write, and returns it marked as
+reference data. Its routes choose a channel; they grant nothing. Review changes to it as you review any other
+change to the project's instructions.
+
+## Reporting a problem
+
+Do not put the details of a security problem in a public issue. Open an issue that asks the maintainer for a
+private channel, and send the details there.
