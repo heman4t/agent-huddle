@@ -563,6 +563,36 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual((repo / claude_skill).read_bytes(), bootstrap.BOUND_SKILL)
                 self.assertEqual(sorted(path.name for path in (repo / claude_skill).parent.iterdir()), ["SKILL.md"])
 
+    def test_a_claude_code_path_that_cannot_be_examined_is_named_as_the_cause_on_every_python(self):
+        # From Python 3.14 Path.exists() and is_*() answer False for any OSError, so an entry that cannot be examined
+        # would pass for a missing one: the note would name a later failure, or the copy would be written over it.
+        bootstrap = self.module()
+        skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+        python314 = patch.multiple(Path, exists=lambda path: os.path.exists(path), is_dir=lambda path: os.path.isdir(path),
+                                   is_file=lambda path: os.path.isfile(path), is_symlink=lambda path: os.path.islink(path))
+
+        def failing(call, broken):  # an I/O error at one path, as on a damaged disk or a stale network mount
+            def wrapper(path, *args, **kwargs):
+                if str(path) == str(broken):
+                    raise OSError(errno.EIO, "simulated I/O error", str(path))
+                return call(path, *args, **kwargs)
+            return wrapper
+
+        for step in (".claude", ".claude/skills", ".claude/skills/agent-huddle", claude_skill):
+            for name, pathlib in (("native", None), ("3.14", python314)):
+                with self.subTest(step=step, pathlib=name):
+                    repo = self.work / f"{step.count('/')} {name}"
+                    (repo / claude_skill).parent.mkdir(parents=True)
+                    (repo / claude_skill).write_bytes(b"# my own skill of the same name\n")
+                    broken = repo / step
+                    with patch.multiple(os, stat=failing(os.stat, broken), lstat=failing(os.lstat, broken)), \
+                            patch.multiple(Path, stat=failing(Path.stat, broken), lstat=failing(Path.lstat, broken)), \
+                            pathlib or patch.dict({}):
+                        note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
+                    self.assertEqual(note, f"not written: [Errno 5] simulated I/O error: '{broken}'; "
+                                           f"nothing was changed under {repo / '.claude'}")
+                    self.assertEqual((repo / claude_skill).read_bytes(), b"# my own skill of the same name\n")
+
     @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
     def test_a_symlinked_claude_code_skill_path_is_never_written_through_and_never_fails_the_bind(self):
         # A common layout points .claude/skills at .agents/skills; then the Claude Code copy is the project skill.

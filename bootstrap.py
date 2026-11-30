@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -452,6 +453,17 @@ def bound_workspace(options, args):
     return Path(json.loads(run(options + ["-c", resolver, *argv])))
 
 
+def _mode(path):
+    """The entry's own st_mode (a symlink is not followed), or 0 when nothing is there; any other failure raises.
+
+    Not Path.exists() or is_*(): from Python 3.14 they answer False to every OSError, so an entry that cannot be
+    examined would pass for an absent one and the note would name some later cause, or none."""
+    try:
+        return os.lstat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+
+
 def publish_claude_skill(workspace, skill, claude_skill):
     """Write the Claude Code copy, best effort, after the rest of the binding: None, or why it was not written.
 
@@ -463,7 +475,8 @@ def publish_claude_skill(workspace, skill, claude_skill):
         path = workspace
         for part in Path(claude_skill).parts:
             path = path / part
-            if path.is_symlink():
+            mode = _mode(path)
+            if stat.S_ISLNK(mode):
                 try:
                     served = (workspace / claude_skill).resolve() == (workspace / skill).resolve()
                 except (OSError, RuntimeError):  # A symlink loop serves nothing.
@@ -471,16 +484,16 @@ def publish_claude_skill(workspace, skill, claude_skill):
                 if served:
                     return f"served through the symlink {path}: it resolves to {workspace / skill}"
                 return f"not written: symlink in the path: {path}; bootstrap never writes through a symlink"
-            if part != "SKILL.md" and path.exists() and not path.is_dir():  # Below it nothing "exists": check each step.
+            if part != "SKILL.md" and mode and not stat.S_ISDIR(mode):  # Below it nothing exists: check each step.
                 return f"not written: {path} is not a directory; it was left untouched"
-        if path.exists():
-            if path.is_file() and path.read_bytes() == BOUND_SKILL:
+        if mode:
+            if stat.S_ISREG(mode) and path.read_bytes() == BOUND_SKILL:
                 return None
             return f"not written: {path} exists and is not this binding's skill; it was left untouched"
         directory = workspace
         for part in Path(claude_skill).parent.parts:
             directory = directory / part
-            if not directory.is_dir():
+            if not stat.S_ISDIR(_mode(directory)):
                 directory.mkdir(mode=0o700)
                 created.append(directory)
         fd, staged = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
