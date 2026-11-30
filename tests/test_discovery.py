@@ -1,6 +1,7 @@
 """Workspace discovery tests use independent synthetic projects and disposable mail."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+import errno
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,25 @@ class DiscoveryTests(unittest.TestCase):
             return patch('os.getgid', return_value=os.stat(path).st_gid + 1)
         os.chown(path, -1, other)
         return nullcontext()
+
+    def python314_queries(self):
+        """Path.exists/is_dir/is_file/is_symlink as Python 3.14 implements them: False for any OSError."""
+        return patch.multiple(Path, exists=lambda path: os.path.exists(path), is_dir=lambda path: os.path.isdir(path),
+                              is_file=lambda path: os.path.isfile(path), is_symlink=lambda path: os.path.islink(path))
+
+    @contextmanager
+    def unexaminable(self, broken):
+        """stat and lstat fail at one path with an I/O error, as on a damaged disk or a stale network mount."""
+        def failing(call):
+            def wrapper(path, *args, **kwargs):
+                if str(path) == str(broken):
+                    raise OSError(errno.EIO, 'simulated I/O error', str(path))
+                return call(path, *args, **kwargs)
+            return wrapper
+        # Both: Python 3.10's Path.stat() holds its own reference to os.stat, and os.path reads os.stat/os.lstat.
+        with patch.multiple(os, stat=failing(os.stat), lstat=failing(os.lstat)), \
+                patch.multiple(Path, stat=failing(Path.stat), lstat=failing(Path.lstat)):
+            yield
 
     def test_relocation_aliases_and_bind_are_nonmutating(self):
         db = self.mail / 'mailbox.sqlite3'
@@ -374,6 +394,49 @@ class DiscoveryTests(unittest.TestCase):
         for root in (lane, alias):
             with self.subTest(root=root), self.assertRaisesRegex(ProtocolError, 'invalid linked worktree binding'):
                 linked_worktree(root)
+
+    def test_an_entry_that_cannot_be_examined_is_never_taken_for_a_missing_one(self):
+        # Python 3.14's Path.exists/is_dir/is_file/is_symlink answer False for every OSError; 3.10-3.13 raise all but
+        # ENOENT, ENOTDIR, EBADF and ELOOP. Either way the error must surface: no climb to a parent binding, no skip.
+        from agent_huddle.discovery import linked_worktree
+        self.bind()
+        lane, _ = self.worktree()
+        for path in (lane / 'web', self.project / 'web', self.sub.parent / '.agent-huddle', lane / 'loop'):
+            path.mkdir()
+        cases = {
+            'a .git': (self.discover, self.sub / '.git'),
+            'a marker directory': (self.discover, self.sub / '.agent-huddle'),
+            'a team descriptor': (self.discover, self.sub.parent / '.agent-huddle' / 'team.json'),
+            'the mailbox configuration': (self.discover, self.mail / 'config.json'),
+            'the mirrored main checkout directory': (lambda: self.discover(lane / 'web'), self.project / 'web'),
+            'config.worktree': (lambda: linked_worktree(lane), self.project / '.git' / 'config.worktree'),
+            'the marker directory bind would use': (self.bind, self.sub / '.agent-huddle'),
+        }
+        for case, (call, broken) in cases.items():
+            for python314 in (False, True):
+                queries = self.python314_queries() if python314 else nullcontext()
+                with self.subTest(case=case, python314=python314), self.unexaminable(broken), queries:
+                    with self.assertRaisesRegex((OSError, ValueError), 'simulated I/O error'):
+                        call()
+        # A symlink loop in the main checkout is refused there, and must not be skipped from the worktree either.
+        (self.project / 'loop').symlink_to('loop')
+        with self.assertRaises(OSError):
+            self.discover(lane / 'loop')
+
+    def test_a_symlink_loop_gives_the_documented_error_on_every_python(self):
+        # Path.resolve() raised RuntimeError for a loop before Python 3.13 and returns since. A loop that appears after
+        # the symlink check (simulated: the check sees a directory) must still give linked_worktree()'s ProtocolError.
+        import stat
+        from agent_huddle import discovery
+        from agent_huddle.channels import ProtocolError
+        loop = self.base / 'loop'
+        loop.symlink_to('loop')
+        with self.assertRaisesRegex(ValueError, 'symlink is not allowed'):  # checked from the root down, so no ELOOP
+            self.discover(loop / 'below')
+        real = discovery._mode
+        with patch.object(discovery, '_mode', lambda path, follow=False: stat.S_IFDIR if path == loop else real(path, follow)):
+            with self.assertRaisesRegex(ProtocolError, 'invalid linked worktree binding'):
+                discovery.linked_worktree(loop)
 
     def test_linked_worktree_refuses_a_bare_or_undecidable_repository(self):
         from agent_huddle.discovery import linked_worktree

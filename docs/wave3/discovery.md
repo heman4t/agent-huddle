@@ -163,6 +163,18 @@ same stop at a `.git`. The first descriptor found wins. The walk ends at the mai
 nested repository inside the main checkout with no binding of its own therefore ends the walk with
 `no workspace team binding`, exactly as it does in the main checkout.
 
+An entry that cannot be examined is never taken for a missing one, on any Python from 3.10 to 3.14. Discovery decides
+"missing", "a symlink", "a directory" and "a file" from `lstat` (or `stat`) itself, treats only "no such file" and "not a
+directory" as missing, and raises every other `OSError` (`linked_worktree()` wraps it in its `ProtocolError`). It never
+uses `Path.exists()`, `is_dir()`, `is_file()` or `is_symlink()`: since Python 3.14 those answer `False` for any
+`OSError` ([pathlib docs](https://docs.python.org/3.14/library/pathlib.html), "Changed in version 3.14"), so an
+unreadable `.git`, marker directory, descriptor, `config.worktree` or main checkout subdirectory would let the walk
+climb to a parent binding or skip the file. Likewise it never relies on `Path.resolve()` raising for a symlink loop,
+which it stopped doing in Python 3.13: every symlink is refused before anything is resolved, the path checks run from
+the root down so a loop never reaches them as `ELOOP`, and paths are resolved with `os.path.realpath()`, which never
+raised for a loop. A symlink loop where a worktree subdirectory maps into the main checkout is now an error too; before,
+it was skipped like a missing directory on every Python.
+
 Refused, each with `invalid linked worktree binding`: a backlink that names another worktree, a commondir that names
 anything other than `<main>/.git`, a missing entry, commondir or backlink, a malformed, multi-line or oversized
 gitfile, a submodule pointer (`.git/modules/<name>`), a worktree of a submodule (`.git/modules/<sub>/worktrees/<name>`),
@@ -249,6 +261,14 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
 - `test_linked_worktree_raises_only_its_documented_error` (POSIX, skipped as root): a worktree directory without
   search permission (its `.git` cannot be examined) and a symlinked root both raise `ProtocolError` with
   `invalid linked worktree binding`.
+- `test_an_entry_that_cannot_be_examined_is_never_taken_for_a_missing_one`: an I/O error injected at one entry (a
+  `.git`, a marker directory, a descriptor, the mailbox configuration, the mirrored main checkout directory,
+  `config.worktree`, the marker directory `bind` would use) must surface, both as Python 3.12 runs and with
+  `Path.exists/is_dir/is_file/is_symlink` replaced by Python 3.14's implementation (`os.path.exists` and so on). A
+  symlink loop where a worktree subdirectory maps into the main checkout raises `OSError`.
+- `test_a_symlink_loop_gives_the_documented_error_on_every_python`: a path below a symlink loop is refused as a
+  symlink, and a loop that appears after the symlink check (simulated) still gives `ProtocolError`, where Python
+  3.10-3.12's `Path.resolve()` raised `RuntimeError`.
 - `test_linked_worktree_refuses_a_bare_or_undecidable_repository`: four accepted configs (letter case, comments,
   `[core "x"]` and `[core.y]` ignored, CRLF, other sections, a leading byte order mark); refused: `bare = true`, also
   after a byte order mark, a partial byte order mark, a bare `bare`, a later true, no
@@ -279,7 +299,13 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
   repository.
 
 The fixture tests build the git files by hand and need no git. Every check in `linked_worktree()` was mutation
-tested: removing any one of them makes a test fail.
+tested: removing any one of them makes a test fail. Putting a `Path` query back in place of `lstat`/`stat` fails a test
+at the `.git` boundary, the marker checks of `discover` and `bind`, the mirrored directory, `config.worktree`, the
+root-down order and `os.path.realpath()`. It does not at six places that examine an entry an earlier `lstat` on the
+same path already examined (the start directory, the mailbox files, the descriptor after its marker check in each of
+the two walks, `bind`'s
+own descriptor check, and the symlink check in the path helper, whose callers `lstat` the same path next); those use
+`lstat` too, so that no query whose answer changed in 3.14 is left.
 
 ## For the integrator
 
