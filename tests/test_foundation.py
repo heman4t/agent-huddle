@@ -344,6 +344,16 @@ class RouteTests(BriefCase):
         self.assertEqual(routed(found, self.work, self.work.parent / "repo-two" / "sites"), [])
         self.assertEqual(routed({"status": "absent", "file": ".agents/huddle/brief.json"}, self.work, self.work), [])
 
+    def test_a_location_written_from_the_home_directory_routes_as_discovery_finds_it(self):
+        # Discovery expands ~ in --path; routing must judge the same place, not a folder named ~ below the cwd.
+        from agent_huddle.foundation import below, routed
+        self.write({**VALID, "channels": [channel(paths=["sites/xyz"])]})
+        home = {"HOME": str(self.work.parent), "USERPROFILE": str(self.work.parent)}
+        with patch.dict(os.environ, home):
+            tilde = Path("~", self.work.name, "sites", "xyz", "src")
+            self.assertEqual(routed(self.read(), self.work, tilde), [("api", "sites/xyz")])
+            self.assertEqual(below(self.work, tilde), ("sites", "xyz", "src"))
+
     @unittest.skipIf(os.name == "nt", "POSIX symlinks")
     def test_a_location_reached_through_a_symlink_is_judged_where_it_really_is(self):
         from agent_huddle.foundation import routed

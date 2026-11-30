@@ -217,9 +217,11 @@ def _literal(glob: str) -> int:
 
 
 def below(directory: Path, location: Path) -> tuple[str, ...] | None:
-    """location's segments below directory, both judged where they really are; None when it is not inside."""
+    """location's segments below directory, both judged where they really are; None when it is not inside.
+
+    ~ is expanded, as discovery expands it in the same --path."""
     # os.path.realpath, as Path.resolve() is from Python 3.13 (until then resolve() raised RuntimeError for a loop).
-    base, where = Path(os.path.realpath(directory)), Path(os.path.realpath(location))
+    base, where = Path(os.path.realpath(directory)), Path(os.path.realpath(location.expanduser()))
     if where != base and base not in where.parents:
         return None
     return where.relative_to(base).parts
@@ -232,7 +234,7 @@ def routed(found: dict, directory: Path | None, location: Path | None) -> list[t
         return []
     # realpath leaves a loop unresolved, so os.stat names it: a place in a symlink loop is nowhere, on every version.
     try:
-        os.stat(os.path.realpath(location))
+        os.stat(os.path.realpath(location.expanduser()))
     except OSError as error:  # any other failure keeps the lexical judgement that non-strict resolution always made
         if error.errno == errno.ELOOP or getattr(error, "winerror", None) == 1921:  # ERROR_CANT_RESOLVE_FILENAME
             return []
