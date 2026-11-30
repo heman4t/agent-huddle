@@ -1,4 +1,5 @@
 """Behavioral tests: real processes and a temporary durable store, no app mocks."""
+import argparse
 import concurrent.futures
 import json
 import os
@@ -46,8 +47,7 @@ class HuddleTests(unittest.TestCase):
         return result
 
     def send(self, ident="one", **overrides):
-        fields = dict(project="demo", sender="codex", recipient="claude",
-                      id=ident, body="hello", ttl="3600")
+        fields = dict(project="demo", sender="codex", recipient="claude", id=ident, body="hello")
         fields.update(overrides)
         args = [item for key, value in fields.items() for item in ("--" + key, value)]
         return self.run_cli("send", *args)
@@ -212,6 +212,30 @@ class HuddleTests(unittest.TestCase):
         self.run_cli("send", "--project", "demo", "--id", "badreply", "--reply-to", "one",
                      "--sender", "gemini", "--recipient", "codex", "--body", "echo", ok=False)
 
+    def test_send_defaults_to_24_hours_from_the_store_and_keeps_explicit_bounds(self):
+        # A reader's next turn can come hours later, so an omitted lifetime is the maximum.
+        def lifetime(row):
+            return row["expires_at"] - row["created_at"]
+        self.assertAlmostEqual(lifetime(self.send("default")), 86400, places=3)
+        self.assertAlmostEqual(lifetime(self.send("max", ttl="86400")), 86400, places=3)
+        self.assertAlmostEqual(lifetime(self.send("short", ttl="60")), 60, places=3)
+        for ttl in ("0", "-1", "nan", "inf", "86401"):
+            with self.subTest(ttl=ttl):
+                result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                                      "--id", "bad", "--body", "hello", "--ttl", ttl, ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], "ttl must be greater than zero and at most 86400")
+        # The store itself applies the default, so every client that omits it (CLI, MCP, later remote) agrees.
+        from agent_huddle.cli import Mailbox, load_configuration
+        box = Mailbox(self.root, load_configuration(self.root))
+        try:
+            message = box.send(argparse.Namespace(project="demo", sender="codex", recipient="claude", id="direct",
+                                                  body="hello", reply_to=None, ttl=None, session=None))
+        finally:
+            box.close()
+        self.assertAlmostEqual(message.expires_at - message.created_at, 86400, places=3)
+        self.assertIn("86400", subprocess.run([sys.executable, str(SCRIPT), "send", "--help"],
+                                              capture_output=True, text=True, timeout=10).stdout)
+
     def test_expired_message_is_visible_but_cannot_be_claimed(self):
         self.send(ttl="1")
         time.sleep(1.1)
@@ -222,7 +246,7 @@ class HuddleTests(unittest.TestCase):
 
     def test_queued_message_can_be_rejected_and_expired_unclaimed_body_retires(self):
         for ident in ("fresh", "reject", "recent", "ignored"):
-            self.send(ident, ttl="3600" if ident == "fresh" else "1")
+            self.send(ident, **({} if ident == "fresh" else {"ttl": "1"}))
         time.sleep(1.1)
         for ident in ("fresh", "reject"):  # Rejection needs no claim, expired or not.
             self.assertEqual(self.run_cli("ack", "--project", "demo", "--agent", "claude",

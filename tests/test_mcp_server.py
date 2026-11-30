@@ -182,6 +182,23 @@ class TransportTests(unittest.TestCase):
         with sqlite3.connect(database) as db:
             self.assertEqual(db.execute(bodies).fetchall(), [("a-old", ""), ("b-old", "")])
 
+    def test_send_without_ttl_gets_the_store_default_and_explicit_bounds_hold(self):
+        from agent_huddle.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        server = build({**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"})
+        self.call(server, "huddle_join")
+        send = {"recipient_role": "author", "body": "hello"}
+        self.call(server, "huddle_send", {**send, "message_id": "default"})
+        self.call(server, "huddle_send", {**send, "message_id": "short", "ttl": 60})
+        for ttl in (0, 86401):
+            with self.assertRaisesRegex(ToolError, "ttl must be greater than zero and at most 86400"):
+                self.call(server, "huddle_send", {**send, "message_id": f"bad-{ttl}", "ttl": ttl})
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            lifetimes = dict(db.execute("SELECT message_id, expires_at - created_at FROM messages"))
+        self.assertEqual(set(lifetimes), {"default", "short"})
+        self.assertAlmostEqual(lifetimes["default"], 86400, places=3)
+        self.assertAlmostEqual(lifetimes["short"], 60, places=3)
+
     def test_leave_survives_a_roster_edit_colliding_with_the_held_seat(self):
         from agent_huddle.mcp_server import build
         server = build(self.settings)

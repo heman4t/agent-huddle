@@ -192,7 +192,9 @@ class Mailbox(ChannelStore):
         if parse_seat(agents, args.sender)[1] != parse_seat(agents, args.recipient)[1]:
             raise ProtocolError("sender and recipient must be on the same channel, including replies")
         validate_id(args.id)
-        positive_bound(args.ttl, 86400, "ttl")
+        # The one place the default lives: every client that omits a lifetime gets the maximum.
+        ttl = 86400 if args.ttl is None else args.ttl
+        positive_bound(ttl, 86400, "ttl")
         if not args.body.strip() or len(args.body.encode("utf-8")) > 65536:
             raise ProtocolError("body must contain text and be at most 65536 bytes")
         if args.sender == args.recipient:
@@ -220,7 +222,7 @@ class Mailbox(ChannelStore):
                     raise ProtocolError("reply must reverse original participants")
             now = time.time()
             message = Message(args.project, args.id, args.sender, args.recipient,
-                              args.reply_to, args.body, now, now + args.ttl, "queued", now)
+                              args.reply_to, args.body, now, now + ttl, "queued", now)
             self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             tuple(asdict(message).values()))
             return message
@@ -419,7 +421,7 @@ def parser() -> argparse.ArgumentParser:
     body.add_argument("--body-file", help="read the body verbatim as UTF-8 from PATH, or '-' for standard input")
     send.add_argument("--session", help="holding session for a channel seat")
     send.add_argument("--reply-to")
-    send.add_argument("--ttl", type=float, default=3600)
+    send.add_argument("--ttl", type=float, help="seconds until the message expires (default and maximum: 86400)")
     for name in ("inbox", "show", "ack", "watch", "notices"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=True)
