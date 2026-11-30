@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from contextlib import closing
+import errno
 from fnmatch import fnmatchcase
 from functools import lru_cache
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import sqlite3
+import stat
 
 from .channels import ProtocolError, channel_seats, roster
 from .cli import load_configuration, unique_object
@@ -93,17 +96,18 @@ def _load(directory: Path):
     """The brief's parsed JSON, or None when this workspace has none."""
     path = directory / BRIEF
     chain = (path.parent.parent, path.parent, path)
-    for part in chain:
-        if part.is_symlink():
+    for part in chain:  # _mode, not Path.exists/is_*: from Python 3.14 they answer False to every OSError
+        mode = _mode(part)
+        if stat.S_ISLNK(mode):
             raise ProtocolError("symlink in the brief path: " + part.relative_to(directory).as_posix())
-    if not path.exists():
+    if not mode:
         return None
     # The rule discovery applies to team.json: another account must not be able to plant or edit it.
     for part in chain:
         if not _private(part):
             raise ProtocolError("brief path is not owned by the current user or is writable by another account: "
                                 + part.relative_to(directory).as_posix())
-    if not path.is_file():
+    if not stat.S_ISREG(mode):
         raise ProtocolError("brief is not a regular file")
     with path.open("rb") as stream:
         data = stream.read(_MAX_BRIEF + 1)
@@ -165,9 +169,10 @@ def _validate(obj, directory: Path, agents) -> dict:
         path = directory
         for part in _relative(entry, "read_first entry"):
             path = path / part
-            if path.is_symlink():
+            mode = _mode(path)
+            if stat.S_ISLNK(mode):
                 raise ProtocolError(f"brief read_first passes through a symlink: {entry}")
-        pointers.append({"path": entry, "exists": path.exists()})
+        pointers.append({"path": entry, "exists": bool(mode)})
     return {"purpose": purpose, "channels": channels, "roles": roles, "read_first": pointers}
 
 
@@ -215,10 +220,14 @@ def routed(found: dict, directory: Path | None, location: Path | None) -> list[t
     most specific covering glob (the first of equals)."""
     if found["status"] != "present" or directory is None or location is None:
         return []
+    # os.path.realpath, as Path.resolve() is from Python 3.13 (until then resolve() raised RuntimeError for a loop).
+    # It leaves a loop unresolved, so os.stat names it: a place in a symlink loop is nowhere, on every version.
+    base, where = Path(os.path.realpath(directory)), Path(os.path.realpath(location))
     try:
-        base, where = directory.resolve(), Path(location).resolve()
-    except RuntimeError:  # a symlink loop, which Python 3.13 and later resolve without raising
-        return []
+        os.stat(where)
+    except OSError as error:  # any other failure keeps the lexical judgement that non-strict resolution always made
+        if error.errno == errno.ELOOP or getattr(error, "winerror", None) == 1921:  # ERROR_CANT_RESOLVE_FILENAME
+            return []
     if where != base and base not in where.parents:
         return []
     parts = where.relative_to(base).parts

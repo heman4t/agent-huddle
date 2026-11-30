@@ -1,4 +1,5 @@
 """The owner's project brief is read from one explicit directory and returned as inert data."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -354,6 +355,31 @@ class RouteTests(BriefCase):
         (self.work / "sites" / "about").symlink_to(self.work / "sites" / "round")
         self.assertEqual(routed(found, self.work, self.work / "sites" / "round" / "xyz"), [])  # a loop is nowhere
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks")
+    def test_a_location_in_a_symlink_loop_routes_nowhere_on_every_python(self):
+        # Path.resolve() raised RuntimeError for a loop up to Python 3.12. From 3.13 it is os.path.realpath(), which
+        # leaves the loop unresolved, so a glob matching the spelling alone would route a place that is not there.
+        from agent_huddle.foundation import routed
+
+        def until_312(path, strict=False):
+            try:
+                os.stat(os.path.realpath(path))
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise RuntimeError(f"Symlink loop from {error.filename!r}") from None
+            return type(path)(os.path.realpath(path, strict=strict))
+
+        self.write({**VALID, "channels": [channel(paths=["sites/**"])]})
+        (self.work / "sites").mkdir()
+        (self.work / "sites" / "round").symlink_to(self.work / "sites" / "about")
+        (self.work / "sites" / "about").symlink_to(self.work / "sites" / "round")
+        found = self.read()
+        for name, resolve in (("3.10-3.12", until_312),
+                              ("3.13+", lambda path, strict=False: type(path)(os.path.realpath(path, strict=strict)))):
+            with self.subTest(python=name), patch.object(Path, "resolve", resolve):
+                self.assertEqual(routed(found, self.work, self.work / "sites"), [("api", "sites/**")])
+                self.assertEqual(routed(found, self.work, self.work / "sites" / "round" / "xyz"), [])
+
     def test_many_wildcards_cannot_stall_a_join(self):
         import threading
         answer = []
@@ -410,6 +436,29 @@ class TrustTests(BriefCase):
         self.file.chmod(0o000)
         self.addCleanup(self.file.chmod, 0o644)
         self.refused("cannot be read")
+
+    def test_a_brief_path_that_cannot_be_examined_is_invalid_on_every_python(self):
+        # From Python 3.14 Path.exists() and is_*() answer False for any OSError: the brief would pass for absent, or
+        # a read_first pointer for missing, where earlier versions say that it cannot be read.
+        python314 = patch.multiple(Path, exists=lambda path: os.path.exists(path), is_dir=lambda path: os.path.isdir(path),
+                                   is_file=lambda path: os.path.isfile(path), is_symlink=lambda path: os.path.islink(path))
+
+        def failing(call, broken):  # an I/O error at one path, as on a damaged disk or a stale network mount
+            def wrapper(path, *args, **kwargs):
+                if str(path) == str(broken):
+                    raise OSError(errno.EIO, "simulated I/O error", str(path))
+                return call(path, *args, **kwargs)
+            return wrapper
+
+        self.write()
+        for step in (".agents", ".agents/huddle", ".agents/huddle/brief.json", "docs/PLAN.md"):
+            for name, pathlib in (("native", None), ("3.14", python314)):
+                with self.subTest(step=step, pathlib=name):
+                    broken = self.work / step
+                    with patch.multiple(os, stat=failing(os.stat, broken), lstat=failing(os.lstat, broken)), \
+                            patch.multiple(Path, stat=failing(Path.stat, broken), lstat=failing(Path.lstat, broken)), \
+                            pathlib or patch.dict({}):
+                        self.refused("^brief cannot be read: simulated I/O error$")
 
 
 if __name__ == "__main__":
