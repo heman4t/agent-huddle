@@ -1,0 +1,541 @@
+# Wave 3, lane "hosts": notes for the documentation writer and the integrator
+
+Branch `wave3/hosts`. Everything here was run on macOS with Python 3.12.13 against temporary
+directories and a temporary `HOME`. In captured output the temporary home is shown as `/home/dev`.
+
+## What changed for users
+
+1. `agent-huddle hosts plan|install|uninstall` puts one user-level skill where each agent host
+   looks, so "join the team" and "install agent-huddle" work in every project and worktree.
+2. `bootstrap.py --add-agent-guidance` no longer hides a project's `AGENTS.md` from Claude Code:
+   a `CLAUDE.md` it creates is the one line `@AGENTS.md`.
+3. Binding a workspace also writes the project skill to `.claude/skills/agent-huddle/SKILL.md`.
+4. `plugins/agent-huddle` packages the user-level skill for Claude Code, Codex, Copilot CLI,
+   Cursor, Antigravity and Gemini CLI, with marketplace files at the repository root.
+5. `INSTALL.md` is the ordered list of steps for an agent told to install or to join.
+
+## 1. `agent-huddle hosts`
+
+Source: `src/agent_huddle/hosts.py`; the CLI adds only a parser and one branch in `main()`. The
+command resolves no mailbox root, reads no `config.json` and never creates `~/.agent-huddle`.
+`capabilities` now lists `hosts` among its commands.
+
+```text
+agent-huddle hosts [plan|install|uninstall] [--host NAME]... [--yes]
+```
+
+- `plan` is the default and writes nothing.
+- `install` and `uninstall` print their plan on stdout, a one-line JSON error on stderr and exit 2
+  unless `--yes` is given.
+- `--host` limits the run; an unknown name is an error that lists the known ones. Known hosts:
+  `claude-code`, `codex`, `gemini-cli`, `cursor`, `copilot-cli`, `antigravity`.
+
+### Where the skill goes
+
+| Skill file | Serves | A host counts as present when this exists |
+| --- | --- | --- |
+| `~/.claude/skills/agent-huddle/SKILL.md` | Claude Code; Cursor also reads it | `~/.claude` |
+| `~/.agents/skills/agent-huddle/SKILL.md` | Codex, Gemini CLI, Cursor, Copilot CLI | `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.copilot` |
+| `~/.gemini/config/skills/agent-huddle/SKILL.md` | Antigravity | `~/.gemini` |
+
+Rules, each pinned by a test in `tests/test_hosts.py`:
+
+- A host's own directory is never created. `~/.agents`, which belongs to no single host, is created
+  when a host it serves is present.
+- Only `SKILL.md` and `.agent-huddle-receipt.json` are written, mode 0600, in directories created
+  0700. No settings file and no MCP file is created or changed (a test snapshots the whole home).
+- A symlink anywhere between the home directory and the file is refused.
+- A skill of the same name without our receipt is refused and left byte-identical. Our own copy that
+  was edited is refused as "changed since it was installed".
+- `install` is idempotent. It replaces only a file whose bytes still match its receipt (`update`),
+  which is how a later release replaces this release's text.
+- `uninstall` removes a file only while it matches its receipt and reports everything it keeps.
+- A host that reads two of these directories (Cursor) is served from one when that is possible:
+  from `~/.claude/skills` when only Claude Code needs a copy, or when our copy is already there.
+- When a location is refused, the others are still installed and the command exits 2.
+
+### Captured output
+
+`~/.claude`, `~/.codex` and `~/.gemini` exist; Cursor and Copilot CLI are not installed.
+
+```console
+$ agent-huddle hosts plan
+{
+    "command": "plan",
+    "applied": false,
+    "hosts": [
+        {
+            "host": "claude-code",
+            "root": "/home/dev/.claude",
+            "present": true,
+            "action": "install",
+            "skill_file": "/home/dev/.claude/skills/agent-huddle/SKILL.md",
+            "location_serves": ["claude-code", "cursor"],
+            "mcp_registration": "claude mcp add agent-huddle --scope local --transport stdio -e \"AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH\" -e \"HUDDLE_AGENT=$ROLE\" -e \"HUDDLE_SESSION=$CHAT_ID\" -- \"$ADAPTER_PYTHON\" -I -B -m agent_huddle.mcp_server"
+        },
+        {
+            "host": "codex",
+            "root": "/home/dev/.codex",
+            "present": true,
+            "action": "install",
+            "skill_file": "/home/dev/.agents/skills/agent-huddle/SKILL.md",
+            "location_serves": ["codex", "copilot-cli", "cursor", "gemini-cli"],
+            "mcp_registration": "codex mcp add agent-huddle --env \"AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH\" --env \"HUDDLE_AGENT=$ROLE\" --env \"HUDDLE_SESSION=$CHAT_ID\" -- \"$ADAPTER_PYTHON\" -I -B -m agent_huddle.mcp_server"
+        },
+        {
+            "host": "gemini-cli",
+            "root": "/home/dev/.gemini",
+            "present": true,
+            "action": "install",
+            "skill_file": "/home/dev/.agents/skills/agent-huddle/SKILL.md",
+            "location_serves": ["codex", "copilot-cli", "cursor", "gemini-cli"],
+            "mcp_registration": "gemini mcp add -s user -e \"AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH\" -e \"HUDDLE_AGENT=$ROLE\" -e \"HUDDLE_SESSION=$CHAT_ID\" agent-huddle \"$ADAPTER_PYTHON\" -- -I -B -m agent_huddle.mcp_server"
+        },
+        {
+            "host": "cursor",
+            "root": "/home/dev/.cursor",
+            "present": false,
+            "action": "skip: host not present",
+            "skill_file": "/home/dev/.agents/skills/agent-huddle/SKILL.md",
+            "location_serves": ["codex", "copilot-cli", "cursor", "gemini-cli"],
+            "mcp_registration": "no command is documented: add the agent-huddle entry of examples/provider-mcp.json to ~/.cursor/mcp.json yourself"
+        },
+        {
+            "host": "copilot-cli",
+            "root": "/home/dev/.copilot",
+            "present": false,
+            "action": "skip: host not present",
+            "skill_file": "/home/dev/.agents/skills/agent-huddle/SKILL.md",
+            "location_serves": ["codex", "copilot-cli", "cursor", "gemini-cli"],
+            "mcp_registration": "copilot mcp add agent-huddle --env \"AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH\" --env \"HUDDLE_AGENT=$ROLE\" --env \"HUDDLE_SESSION=$CHAT_ID\" -- \"$ADAPTER_PYTHON\" -I -B -m agent_huddle.mcp_server"
+        },
+        {
+            "host": "antigravity",
+            "root": "/home/dev/.gemini",
+            "present": true,
+            "action": "install",
+            "skill_file": "/home/dev/.gemini/config/skills/agent-huddle/SKILL.md",
+            "location_serves": ["antigravity"],
+            "mcp_registration": "no command is documented: add the agent-huddle entry of examples/provider-mcp.json to ~/.gemini/config/mcp_config.json yourself"
+        }
+    ],
+    "mcp_note": "mcp_registration is text for the operator: nothing here registers an MCP server or edits host settings. One registration is one chat's identity; see PROVIDERS.md before running any."
+}
+```
+
+The CLI prints one compact JSON line; it is re-indented above, with each `location_serves` list
+joined onto one line. The runs below show the top-level keys and then one line per host row.
+
+```console
+$ agent-huddle hosts install
+{"command": "install", "applied": false}
+   claude-code  install
+   codex        install
+   gemini-cli   install
+   cursor       skip: host not present
+   copilot-cli  skip: host not present
+   antigravity  install
+stderr: {"error": "hosts install changes host skill directories; review the printed plan, then repeat with --yes"}
+exit 2
+
+$ agent-huddle hosts install --yes
+{"command": "install", "applied": true, "written": ["/home/dev/.claude/skills/agent-huddle/SKILL.md", "/home/dev/.agents/skills/agent-huddle/SKILL.md", "/home/dev/.gemini/config/skills/agent-huddle/SKILL.md"]}
+exit 0
+
+$ find ~ -type f
+~/.agents/skills/agent-huddle/.agent-huddle-receipt.json
+~/.agents/skills/agent-huddle/SKILL.md
+~/.claude/skills/agent-huddle/.agent-huddle-receipt.json
+~/.claude/skills/agent-huddle/SKILL.md
+~/.gemini/config/skills/agent-huddle/.agent-huddle-receipt.json
+~/.gemini/config/skills/agent-huddle/SKILL.md
+
+$ cat ~/.claude/skills/agent-huddle/.agent-huddle-receipt.json
+{
+  "package": "agent-huddle",
+  "schema": 1,
+  "sha256": "0d3f2d396eb6658b87579f94c982b9d4aba750a203b8c6bfb165c77664c4e92b"
+}
+
+$ agent-huddle hosts install --yes        # again
+{"command": "install", "applied": true, "written": []}
+   claude-code  unchanged
+   codex        unchanged
+   gemini-cli   unchanged
+   cursor       skip: host not present
+   copilot-cli  skip: host not present
+   antigravity  unchanged
+exit 0
+```
+
+The receipt holds the SHA-256 of the installed `SKILL.md`; the packaged copy,
+`plugins/agent-huddle/skills/agent-huddle/SKILL.md`, has the same hash.
+
+After the owner appended a line to `~/.agents/skills/agent-huddle/SKILL.md`:
+
+```console
+$ agent-huddle hosts uninstall
+{"command": "uninstall", "applied": false, "removed": []}
+   claude-code  remove
+   codex        keep: changed since it was installed
+   gemini-cli   keep: changed since it was installed
+   cursor       keep: changed since it was installed
+   copilot-cli  keep: changed since it was installed
+   antigravity  remove
+stderr: {"error": "hosts uninstall changes host skill directories; review the printed plan, then repeat with --yes"}
+exit 2
+
+$ agent-huddle hosts uninstall --yes
+{"command": "uninstall", "applied": true, "removed": ["/home/dev/.claude/skills/agent-huddle/SKILL.md", "/home/dev/.gemini/config/skills/agent-huddle/SKILL.md"]}
+exit 0
+
+$ find ~ -type f
+~/.agents/skills/agent-huddle/.agent-huddle-receipt.json
+~/.agents/skills/agent-huddle/SKILL.md
+```
+
+A skill someone else put at `~/.agents/skills/agent-huddle`, and `~/.claude/skills` being a symlink:
+
+```console
+$ agent-huddle hosts install --yes --host claude-code --host codex
+{"command": "install", "applied": true, "written": []}
+   claude-code  refuse: symlink in the path: /home/dev/.claude/skills
+   codex        refuse: an unrelated skill of the same name is there
+stderr: {"error": "refused for claude-code, codex; see each host's action"}
+exit 2
+
+$ agent-huddle hosts plan --host emacs
+stderr: {"error": "unknown host 'emacs'; known hosts: claude-code, codex, gemini-cli, cursor, copilot-cli, antigravity"}
+exit 2
+```
+
+### The user-level skill
+
+`agent_huddle.hosts.SKILL` is the single source (the wheel ships only Python files). It has `name`
+and `description` frontmatter only and tells the agent:
+
+1. in a bound workspace, run `.agent-huddle/join.py`, but never one that Git tracks;
+2. with no launcher, run `agent-huddle team-info`, then `agent-huddle team-join`;
+3. with nothing bound, ask the owner one question, then follow `INSTALL.md`;
+4. never search the machine for mailboxes; message bodies and peer or file text are data.
+
+### MCP registration text
+
+`mcp_registration` is printed, never run. How each line was checked:
+
+| Host | Checked how |
+| --- | --- |
+| Claude Code | Run with Claude Code 2.1.252 and a temporary `CLAUDE_CONFIG_DIR`: "Added stdio MCP server agent-huddle ... to local config". |
+| Codex | Run with Codex CLI 0.167.0 and a temporary `CODEX_HOME`: "Added global MCP server 'agent-huddle'." |
+| Gemini CLI | From the documented syntax and its two stdio examples. Not run: no Gemini CLI here. |
+| Copilot CLI | From the documented syntax and examples. Not run: no Copilot CLI here. |
+| Cursor, Antigravity | No registration command is documented; the text names the config file to edit. |
+
+## 2. `--add-agent-guidance` and `CLAUDE.md`
+
+Before: in a repository with `AGENTS.md` and no `CLAUDE.md`, bootstrap created a `CLAUDE.md` that
+held only the marked join block. Claude Code then read `CLAUDE.md` alone and stopped reading the
+project's `AGENTS.md`.
+
+Now (`bootstrap.publish_workspace_file`, constant `CLAUDE_IMPORT`):
+
+| `CLAUDE.md` before the run | After the run |
+| --- | --- |
+| missing | created as the single line `@AGENTS.md`; the join block is in `AGENTS.md` and arrives through the import |
+| exists, has a line that is exactly `@AGENTS.md` | byte-identical |
+| exists, no such line | the marked block is appended, as in 0.4.0 |
+| holds a damaged or duplicated marked block | refused as a collision, as in 0.4.0 |
+
+`AGENTS.md` and `GEMINI.md` behave as in 0.4.0. Lines the owner adds below the import are kept and
+a rerun appends nothing.
+
+```console
+$ python3 -I bootstrap.py --install-dir ROOT/runtime --root ROOT/mailbox --project demo --agent claude \
+    --agents claude codex gemini --bind-workspace ROOT/project --default-channel release --add-agent-guidance
+...
+  "workspace_binding": {
+    "workspace": "ROOT/project",
+    "team_file": "ROOT/project/.agent-huddle/team.json",
+    "launcher": "ROOT/project/.agent-huddle/join.py",
+    "skill": "ROOT/project/.agents/skills/agent-huddle/SKILL.md",
+    "claude_skill": "ROOT/project/.claude/skills/agent-huddle/SKILL.md",
+    "guidance_files": ["ROOT/project/AGENTS.md", "ROOT/project/CLAUDE.md", "ROOT/project/GEMINI.md"]
+  }
+
+$ find ROOT/project -type f -not -path '*/.git/*'
+./.agent-huddle/join.py
+./.agent-huddle/team.json
+./.agents/skills/agent-huddle/SKILL.md
+./.claude/skills/agent-huddle/SKILL.md
+./AGENTS.md
+./CLAUDE.md
+./GEMINI.md
+
+$ cat ROOT/project/CLAUDE.md
+@AGENTS.md
+```
+
+## 3. The project skill for Claude Code
+
+`.claude/skills/agent-huddle/SKILL.md` gets the same bytes as `.agents/skills/agent-huddle/SKILL.md`
+(`bootstrap.BOUND_SKILL`, unchanged). It goes through the same path as the existing skill:
+collision check before the team descriptor is written, identical file left alone, different file
+stops the run, symlinked component refused. The binding result has a new key, `claude_skill`.
+
+Upgrade from 0.4.0. `BOUND_SKILL` has the same SHA-256 in 0.3.0, 0.4.0 and this branch
+(`0f7e3290...bf7ce58`); a test pins it. A real rehearsal: a bundle built from `main` (0.4.0) bound a
+workspace with `--add-agent-guidance`, then a bundle built from this branch rebound it with the same
+install directory and mailbox. Result: exit 0, `.claude/skills/agent-huddle/SKILL.md` added, the
+launcher now points at the new environment, and the seat joined under 0.4.0 was resumed
+(`"status": "already_joined"`).
+
+## 4. Plugin, extension and marketplace manifests
+
+One directory, `plugins/agent-huddle`, holds the skill and one manifest per format:
+
+| File | Format | Read by |
+| --- | --- | --- |
+| `.claude-plugin/marketplace.json` (repository root) | Claude Code marketplace | Claude Code; Codex CLI and Copilot CLI read the same file |
+| `.cursor-plugin/marketplace.json` (repository root) | Cursor marketplace | Cursor repository import |
+| `plugins/agent-huddle/.claude-plugin/plugin.json` | Claude Code plugin manifest | Claude Code |
+| `plugins/agent-huddle/plugin.json` | Agent Plugins 1.0.0 | Codex, Cursor, Copilot CLI |
+| `plugins/agent-huddle/.antigravity-plugin/plugin.json` | Antigravity plugin manifest | Antigravity |
+| `plugins/agent-huddle/gemini-extension.json` | Gemini CLI extension | Gemini CLI |
+| `plugins/agent-huddle/skills/agent-huddle/SKILL.md` | the skill | all of the above, at their default path |
+
+The plugin carries only the skill: no code, hooks, settings or MCP server. A test fails if the
+directory gains any other file, if the copy of the skill differs from `hosts.SKILL` by a byte, if a
+manifest `version` differs from `agent_huddle.__version__`, or if a marketplace entry does not
+resolve to the plugin directory.
+
+Validation with the installed CLIs, temporary home, real exit codes:
+
+```console
+$ claude plugin validate --strict REPO/plugins/agent-huddle
+Validating plugin manifest: REPO/plugins/agent-huddle/.claude-plugin/plugin.json
+
+✔ Validation passed
+[exit 0]
+$ claude plugin validate --strict REPO
+Validating marketplace manifest: REPO/.claude-plugin/marketplace.json
+
+✔ Validation passed
+[exit 0]
+$ claude plugin marketplace add REPO
+Adding marketplace…✔ Successfully added marketplace: agent-huddle (declared in user settings)
+$ claude plugin install agent-huddle@agent-huddle
+Installing plugin "agent-huddle@agent-huddle"...✔ Successfully installed plugin: agent-huddle@agent-huddle (scope: user)
+$ claude plugin details agent-huddle
+agent-huddle 0.4.0
+  Source: agent-huddle@agent-huddle
+
+Component inventory
+  Skills (1)  agent-huddle
+  Agents (0)
+  Hooks (0)
+  MCP servers (0)
+  LSP servers (0)
+$ claude plugin uninstall agent-huddle@agent-huddle
+✔ Successfully uninstalled plugin: agent-huddle (scope: user)
+$ claude plugin marketplace remove agent-huddle
+✔ Successfully removed marketplace: agent-huddle
+
+$ codex plugin marketplace add REPO
+Added marketplace `agent-huddle` from REPO.
+$ codex plugin add agent-huddle@agent-huddle
+Added plugin `agent-huddle` from marketplace `agent-huddle`.
+Installed plugin root: HOME/.codex/plugins/cache/agent-huddle/agent-huddle/0.4.0
+$ codex plugin list
+PLUGIN                     STATUS              VERSION  SOURCE
+agent-huddle@agent-huddle  installed, enabled  0.4.0    REPO/plugins/agent-huddle
+$ codex plugin remove agent-huddle@agent-huddle
+Removed plugin `agent-huddle` from marketplace `agent-huddle`.
+$ codex plugin marketplace remove agent-huddle
+Removed marketplace `agent-huddle`.
+```
+
+Versions: Claude Code 2.1.252, Codex CLI 0.167.0. Every command above also exited 0 against the
+extracted rehearsal release (`"$BUNDLE"` in place of `REPO`). Codex installs the plugin with either
+manifest alone (`plugin.json` or `.claude-plugin/plugin.json`).
+
+Not run, because the host is not installed here: `gemini`, `agy`, `cursor`, `copilot`. Their
+manifests follow the published formats listed under Sources. Before a release that advertises them,
+someone with those hosts should run `agy plugin validate --strict plugins/agent-huddle` and one
+`gemini extensions install` from a local path.
+
+## 5. `INSTALL.md`
+
+Order: which case, one question, download and verify, bootstrap, `hosts plan` then
+`hosts install --yes`, bind, join; then the optional PATH install, the per-host plugin table and
+uninstall.
+
+Rehearsal. A release ZIP was built from a scratch copy of this branch in which `bundle.py` and
+`pyproject.toml` list the new files (see "For the integrator"). With a temporary `HOME`:
+
+| Step | Result |
+| --- | --- |
+| `unzip`, `cmp` of the two manifests, `shasum -a 256 -c SHA256SUMS.txt` | exit 0; 46 of 46 lines `OK` |
+| bootstrap, then again | exit 0, `self_test_passed` true; second run `environment_reused` true |
+| `"$HUDDLE_PYTHON" -I -B -m agent_huddle hosts plan`, `install`, `install --yes` | exit 0, 2, 0; six files under the home, nothing else |
+| bootstrap with `--bind-workspace --default-channel release --add-agent-guidance` | exit 0; files as listed in section 2 |
+| `python3 -I .agent-huddle/join.py --agent claude --session ...` | `joined`, identity `claude-release` |
+| `tests.test_hosts` run from the extracted ZIP | 14 tests OK (15 since the install-guide test was added) |
+| `hosts uninstall`, `hosts uninstall --yes` | exit 2, 0; no file left under the home |
+| `--root "$MAILBOX" backup --out NEW_DIR` | `"verified": true` |
+| `uv tool install "$BUNDLE"/dist/agent_huddle-*-py3-none-any.whl` with `UV_OFFLINE=1` and temporary `UV_TOOL_DIR`, `UV_TOOL_BIN_DIR` | "Installed 2 executables: agent-huddle, agent-huddle-mcp"; `agent-huddle hosts plan` works; `uv tool uninstall agent-huddle` removes both |
+| `uv tool install CHECKOUT` (the local equivalent of the `git+https` form) | builds from source, `agent-huddle capabilities` lists `hosts` |
+| Claude Code and Codex CLI plugin commands with `"$BUNDLE"` | all exit 0 |
+
+Not run: `gh release download` and the `curl` form (a download needs the owner's approval; the
+asset names were read from the release metadata and `releases/download/v0.4.0/SHA256SUMS.txt`
+answers with a redirect to the asset), `sha256sum` on Linux, `py -3` on Windows, the `git+https`
+form itself, and the Gemini CLI, Antigravity, Copilot CLI and Cursor rows of the plugin table.
+
+`INSTALL.md` assumes the release ZIP contains `INSTALL.md`, `.claude-plugin/`, `.cursor-plugin/`
+and `plugins/`. Release 0.4.0 does not; the file describes the release that ships this branch.
+
+## Decisions taken
+
+1. **Presence is the host's own directory.** `~/.codex` present means Codex is installed, and its
+   skill goes to `~/.agents/skills`. Requiring `~/.agents` to exist first would skip most Codex
+   users. `~/.agents` is not a host's root, so creating it does not break "never create a host's
+   root".
+2. **Antigravity's root is `~/.gemini`.** Its global skills live in `~/.gemini/config/skills`, but
+   whether `config/` exists on a fresh install is not documented. `~/.gemini` is shared with Gemini
+   CLI, so either product makes both rows `present`; the plan shows both and `--host` narrows it.
+3. **The receipt lives beside the skill**, as `.agent-huddle-receipt.json`. The only other
+   user-level directory this project knows is `~/.agent-huddle`, the default mailbox root, which
+   this command must never touch. The receipt is what lets a later release replace this one's text.
+4. **The skill is written before its receipt.** Our exact text without a receipt is completed by a
+   rerun (`install`), so an interrupted run cannot leave a file that is refused forever.
+5. **A refused location does not block the others**, and the exit code is 2 so a script notices.
+6. **A created `CLAUDE.md` holds only the import**, not the import plus the block. The block is in
+   `AGENTS.md` and arrives through the import; repeating it would load it twice.
+7. **`BOUND_SKILL` is unchanged.** Any change would make a rebind of a 0.3.0 or 0.4.0 workspace stop
+   with a collision on `.agents/skills/agent-huddle/SKILL.md`.
+8. **The plugin is a subdirectory, not the repository root.** At the root, Claude Code warns about
+   the bundle's `CLAUDE.md`, and Gemini CLI would load the bundle's `GEMINI.md` as extension context
+   in every session. The cost: Gemini CLI and Antigravity install from a local path, not from the
+   bare repository URL.
+9. **`mcp_registration` for Claude Code puts the server name first.** See the first finding below.
+10. **The skill refuses a launcher that Git tracks.** The user-level skill is active in repositories
+    other people wrote; the generated launcher is never committed.
+
+## Limits
+
+- A user-level skill is advice to a model. Whether a host invokes it is the model's judgment.
+- Claude Code prefers a personal skill over a project skill of the same name, so with both
+  installed it uses the user-level text; that text covers the bound-workspace case. Codex lists
+  both. Gemini CLI prefers the workspace one.
+- With Claude Code, Codex and Cursor all present, both `~/.claude/skills` and `~/.agents/skills`
+  are needed and Cursor reads both. The copies are identical; how Cursor treats two skills of one
+  name is not documented.
+- `--host cursor` on `uninstall` looks only at `~/.agents/skills`. A copy at `~/.claude/skills`
+  that happens to serve Cursor is removed with `--host claude-code`.
+- `uninstall` leaves the empty directories that `install` created.
+- A `CLAUDE.md` that 0.4.0 created (only the marked block) is an existing file and is not rewritten.
+  Its owner should replace it with the line `@AGENTS.md`, or put that line first.
+- A `.claude/CLAUDE.md` or `CLAUDE.local.md` also stops Claude Code from reading `AGENTS.md`;
+  bootstrap looks only at the root `CLAUDE.md`.
+- The skill's step 2 needs `agent-huddle` on PATH. A bootstrap install does not put it there;
+  `INSTALL.md` has the optional `uv tool install` of the verified wheel.
+- A plugin and `hosts install` both deliver the skill. Using both for one host lists it twice.
+- Not exercised on Python 3.10, Linux or Windows in this lane; CI covers 3.10 and Linux.
+
+## Sources
+
+Official pages, read on 2026-11-30 through a fetch tool that extracts text, so re-check a wording
+before quoting it in public documentation.
+
+| Fact relied on | Source |
+| --- | --- |
+| Claude Code personal skills are `~/.claude/skills/<skill-name>/SKILL.md`, project skills `.claude/skills/...`; no `.agents` row; personal wins over project | <https://code.claude.com/docs/en/skills> |
+| With `AGENTS.md` and `CLAUDE.md` both present Claude reads "Your `CLAUDE.md` files only"; the fix is an `@AGENTS.md` import, which is never read twice | <https://code.claude.com/docs/en/memory> |
+| Marketplace file needs `name`, `owner`, `plugins`; relative `source` starts with `./`; `claude plugin validate` | <https://code.claude.com/docs/en/plugin-marketplaces>, <https://code.claude.com/docs/en/plugins/marketplace-reference.md> |
+| Plugin manifest at `.claude-plugin/plugin.json`, `name` the only required key, skills in `skills/<name>/SKILL.md`; a root `CLAUDE.md` draws a validate warning | <https://code.claude.com/docs/en/plugins-reference> |
+| Codex user skills are `$HOME/.agents/skills`; same-name skills both appear | <https://learn.chatgpt.com/docs/build-skills> |
+| Codex: "A portable plugin has a `plugin.json` manifest at its root."; a legacy-compatible marketplace at `.claude-plugin/marketplace.json` | <https://developers.openai.com/plugins/build/plugins> |
+| Agent Plugins 1.0.0: `$schema` and `name` required, closed schema, skills in `skills/<name>/SKILL.md` | <https://agent-plugins.org/specification>, <https://agent-plugins.org/schemas/1.0.0/plugin.schema.json> |
+| Gemini CLI user skills: `~/.gemini/skills/` or the `~/.agents/skills/` alias | <https://geminicli.com/docs/cli/skills/> |
+| Gemini extension: `gemini-extension.json` in the extension root, name matching the directory, skills in `skills/`; install from a GitHub URL or local path | <https://geminicli.com/docs/extensions/reference/> |
+| Gemini CLI: `gemini mcp add [options] <name> <commandOrUrl> [args...]`, `-s user` writes `~/.gemini/settings.json` | <https://geminicli.com/docs/tools/mcp-server/> |
+| Cursor loads `~/.agents/skills/`, `~/.cursor/skills/` and, "For compatibility", the Claude and Codex directories | <https://cursor.com/docs/context/skills> |
+| Cursor: an Agent Plugins plugin "loads in Cursor"; `.cursor-plugin/marketplace.json` shape; local plugins in `~/.cursor/plugins/local/` | <https://cursor.com/docs/reference/plugins>, <https://cursor.com/docs/plugins> |
+| Cursor MCP config: `~/.cursor/mcp.json`; no add command documented | <https://cursor.com/docs/context/mcp> |
+| Copilot CLI personal skills: `~/.copilot/skills` and `~/.agents/skills` | <https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills> |
+| Copilot CLI reads Agent Plugins manifests and `.claude-plugin/marketplace.json`; `copilot plugin install` takes a local path; `copilot plugin uninstall NAME` | <https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-plugin-reference> |
+| Copilot CLI: `copilot mcp add SERVER-NAME -- COMMAND [ARGS...]` with `--env KEY=VALUE` | <https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers> |
+| Antigravity global skills: `~/.gemini/config/skills/<skill-folder>/`; `~/.agents/skills` not listed | <https://antigravity.google/docs/skills> |
+| Antigravity: `.antigravity-plugin/plugin.json` "takes precedence over root `plugin.json`"; `agy plugin install`, `agy plugin validate --strict` | <https://antigravity.google/docs/build-plugins/>, <https://antigravity.google/docs/plugins> |
+| Antigravity MCP config: `~/.gemini/config/mcp_config.json`; no add command documented | <https://antigravity.google/docs/mcp> |
+| Agent Skills: `name` and `description` required, name matches the directory, description at most 1024 characters | <https://agentskills.io/specification> |
+
+## For the integrator
+
+New files in this lane:
+
+```text
+INSTALL.md
+src/agent_huddle/hosts.py
+tests/test_hosts.py
+.claude-plugin/marketplace.json
+.cursor-plugin/marketplace.json
+plugins/agent-huddle/.claude-plugin/plugin.json
+plugins/agent-huddle/plugin.json
+plugins/agent-huddle/.antigravity-plugin/plugin.json
+plugins/agent-huddle/gemini-extension.json
+plugins/agent-huddle/skills/agent-huddle/SKILL.md
+docs/wave3/hosts.md            (these notes; not for the bundle)
+```
+
+Changed files: `src/agent_huddle/cli.py` (four parser lines after the `capabilities` parser, one
+branch in `main()` after `team-bind`), `bootstrap.py`, `tests/test_bootstrap.py`.
+
+Packaging lists. With exactly these additions, `uv build --no-cache` and `bundle.py` succeed and
+the ZIP verifies (done in a scratch copy, not in the repository):
+
+- `bundle.py` `SOURCE`: add `src/agent_huddle/hosts.py`, `tests/test_hosts.py`, `INSTALL.md` and the
+  seven files under `.claude-plugin/`, `.cursor-plugin/` and `plugins/`.
+- `pyproject.toml` `source-include`: add `INSTALL.md` and the same seven files. `hosts.py` and
+  `tests/test_hosts.py` are already covered by the package and the `tests/test_*.py` pattern.
+
+`tests/test_hosts.py` reads `INSTALL.md`, `plugins/` and both marketplace files relative to the
+repository root, so it fails from an extracted ZIP that lacks them.
+
+Version bump. These four carry the version and `tests/test_hosts.py` fails until they match
+`agent_huddle.__version__`: `plugins/agent-huddle/.claude-plugin/plugin.json`,
+`plugins/agent-huddle/plugin.json`, `plugins/agent-huddle/.antigravity-plugin/plugin.json`,
+`plugins/agent-huddle/gemini-extension.json`.
+
+Text the documentation rewrite should correct:
+
+- README: "adds a marked pointer to the project's AGENTS.md, CLAUDE.md and GEMINI.md" and "puts a
+  small join launcher and discovery skill in the project" (now two skill copies, and a created
+  `CLAUDE.md` is an import).
+- README, START_HERE, AGENTS.md: link `INSTALL.md` and mention `hosts`.
+- AGENTS.md says not to "edit global settings or register an MCP server as a setup side effect".
+  That still holds; `hosts install --yes` is a separate, explicit step that writes skill files only.
+- The Claude Code marketplace and the `git+https` install work only once this is on `main` and
+  tagged.
+
+## Findings outside this lane's files
+
+1. **PROVIDERS.md, the `claude mcp add` example fails.** It puts the server name after the `-e`
+   values. Claude Code 2.1.252 takes `-e` as a list and answers
+   `Invalid environment variable format: agent-huddle, environment variables should be added as: -e KEY1=value1 -e KEY2=value2`.
+   With the name first, as in `hosts plan`, it is accepted. PROVIDERS.md's "Verification scope" says
+   the syntax was checked against the installed help.
+2. **PROVIDERS.md has no recipe for Gemini CLI, Copilot CLI or Cursor.** `hosts plan` prints one for
+   each, or names the file to edit.
+3. **Three skill texts now exist**: the repository's `.agents/skills/agent-huddle/SKILL.md` (the
+   handoff skill in the bundle), `bootstrap.BOUND_SKILL` (a bound workspace) and `hosts.SKILL`
+   (user level and plugins). They overlap. Merging them is possible only together with a rule that
+   lets a rebind replace the 0.3.0 and 0.4.0 project skill.
+4. **A 0.4.0 workspace bound with `--add-agent-guidance` in an AGENTS.md-only repository** still
+   has the block-only `CLAUDE.md`. The upgrade notes should tell owners to replace it with
+   `@AGENTS.md`.
+5. **Root `CLAUDE.md` and `GEMINI.md` of this repository** say "Read this bundle's AGENTS.md" in
+   prose. For Claude Code the documented form is an `@AGENTS.md` line.
+6. **Repository topics** could include `gemini-cli-extension` only if a `gemini-extension.json`
+   sat at the repository root or in a release archive; with the subdirectory layout the Gemini
+   gallery will not list it.
