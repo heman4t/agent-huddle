@@ -1,11 +1,13 @@
 """The owner's tracked project brief: reference data for agents joining a team, never instructions."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from pathlib import Path, PureWindowsPath
+import sqlite3
 
-from .channels import ProtocolError, channel_seats
-from .cli import unique_object
+from .channels import ProtocolError, channel_seats, roster
+from .cli import load_configuration, unique_object
 from .discovery import _private
 
 BRIEF = Path(".agents", "huddle", "brief.json")
@@ -145,3 +147,37 @@ def foundation(directory: Path | None, agents) -> dict:
     except OSError as error:
         return {**found, "status": "invalid", "notice": NOTICE,
                 "error": "brief cannot be read: " + (error.strerror or type(error).__name__)}
+
+
+def seated(found: dict, agents, held, allowed=None) -> dict:
+    """Add who holds each listed channel's seats. held is None when the mailbox could not be read.
+
+    allowed, when given, is an operator's channel allowlist: nothing outside it is listed.
+    A seat's session is its only credential, so the roster carries identities and never sessions.
+    """
+    if found["status"] != "present":
+        return found
+    channels = [{**channel, "seats": [
+        {"agent": agent, "identity": identity, "held": None if held is None else identity in held}
+        for agent, identity in channel_seats(agents, channel["name"]).items()]}
+        for channel in found["channels"] if allowed is None or channel["name"] in allowed]
+    return {**found, "channels": channels, "roster": "unavailable" if held is None else "live"}
+
+
+def held_seats(root: Path, project: str) -> set[str] | None:
+    """Seat identities held now, over a read-only connection; None when the mailbox cannot be read."""
+    try:
+        uri = (root / "mailbox.sqlite3").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+            db.execute("PRAGMA query_only=ON")
+            return {identity for (identity,) in db.execute("SELECT identity FROM seats WHERE project=?", (project,))}
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def team_foundation(registration: dict, allowed=None) -> dict:
+    """The brief and live roster of a discovered team, for commands that look without joining."""
+    root, project = Path(registration["root"]), registration["project"]
+    agents = roster(load_configuration(root), project)
+    found = foundation(brief_directory(registration), agents)
+    return seated(found, agents, held_seats(root, project) if found["status"] == "present" else None, allowed)

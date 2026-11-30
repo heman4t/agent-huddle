@@ -171,6 +171,63 @@ class ReadingTests(BriefCase):
         self.assertTrue(found["channels"] and found["roles"] and found["read_first"])
 
 
+class RosterTests(BriefCase):
+    def test_seats_show_who_is_present_and_never_a_session(self):
+        from agent_huddle.foundation import seated
+        self.write()
+        found = self.read()
+        live = seated(found, AGENTS, {"builder-api", "reviewer-elsewhere"})
+        self.assertEqual(live["roster"], "live")
+        self.assertEqual([c["seats"] for c in live["channels"]], [
+            [{"agent": "builder", "identity": "builder-website-xyz", "held": False},
+             {"agent": "reviewer", "identity": "reviewer-website-xyz", "held": False}],
+            [{"agent": "builder", "identity": "builder-api", "held": True},
+             {"agent": "reviewer", "identity": "reviewer-api", "held": False}]])
+        self.assertEqual({k: v for k, v in live.items() if k not in ("channels", "roster")},
+                         {k: v for k, v in found.items() if k != "channels"})
+        unknown = seated(found, AGENTS, None)
+        self.assertEqual(unknown["roster"], "unavailable")
+        self.assertEqual({seat["held"] for c in unknown["channels"] for seat in c["seats"]}, {None})
+        self.assertEqual([c["name"] for c in seated(found, AGENTS, set(), frozenset(("api",)))["channels"]], ["api"])
+        absent = {"status": "absent", "file": ".agents/huddle/brief.json"}
+        self.assertEqual(seated(absent, AGENTS, set()), absent)
+
+    def bound(self):
+        from agent_huddle.cli import Mailbox, create_configuration, load_configuration
+        from agent_huddle.discovery import bind
+        root = self.work.parent / "mailbox"
+        create_configuration(root, "demo", sorted(AGENTS))
+        box = Mailbox(root, load_configuration(root))
+        box.membership("demo", "builder", "api", "holder-SECRET-4c2e", leave=False)
+        box.close()
+        return root, bind(self.work, root, "demo", None, {})
+
+    def test_team_foundation_reads_the_roster_without_writing_the_mailbox(self):
+        from agent_huddle.foundation import team_foundation
+        root, registration = self.bound()
+        self.write()
+        before = sorted((path.name, path.read_bytes()) for path in root.iterdir())
+        found = team_foundation(registration)
+        self.assertEqual(sorted((path.name, path.read_bytes()) for path in root.iterdir()), before)
+        self.assertEqual((found["status"], found["roster"]), ("present", "live"))
+        self.assertEqual(found["channels"][1]["seats"][0], {"agent": "builder", "identity": "builder-api", "held": True})
+        self.assertNotIn("SECRET", json.dumps(found))
+        self.assertEqual([c["name"] for c in team_foundation(registration, frozenset(("api",)))["channels"]], ["api"])
+
+    def test_an_unreadable_mailbox_marks_the_roster_unavailable(self):
+        from agent_huddle.foundation import team_foundation
+        root, registration = self.bound()
+        self.write()
+        for damage in (b"this is not a database", b""):
+            with self.subTest(damage=damage):
+                (root / "mailbox.sqlite3").write_bytes(damage)
+                found = team_foundation(registration)
+                self.assertEqual((found["status"], found["roster"]), ("present", "unavailable"))
+                self.assertIsNone(found["channels"][0]["seats"][0]["held"])
+        self.file.unlink()
+        self.assertEqual(team_foundation(registration), {"status": "absent", "file": ".agents/huddle/brief.json"})
+
+
 @unittest.skipIf(os.name == "nt", "POSIX symlinks, ownership and permission bits")
 class TrustTests(BriefCase):
     def test_read_first_through_a_symlink_is_refused(self):

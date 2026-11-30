@@ -470,7 +470,9 @@ def main() -> int:
             raise ProtocolError("team discovery selects the bound root; omit --root")
         if args.command == "team-info":
             from .discovery import discover
-            emit(discover(args.workspace))
+            from .foundation import team_foundation
+            registration = discover(args.workspace)
+            emit({**registration, "foundation": team_foundation(registration)})
             return 0
         from .team import team_join
         host_thread = os.environ.get("CODEX_THREAD_ID")

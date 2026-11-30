@@ -1,16 +1,31 @@
 """Project-bound channel selection through real local registration and SQLite locks."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import json
 import pathlib
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 
 from agent_huddle.cli import Mailbox, create_configuration, load_configuration
 from agent_huddle.team import team_join
 
+SOURCE = pathlib.Path(__file__).resolve().parents[1]
+BRIEF = {
+    "version": 1,
+    "purpose": "Ship the demo shop.",
+    "channels": [
+        {"name": "website-xyz", "purpose": "The xyz marketing website.", "paths": ["sites/xyz"]},
+        {"name": "api", "purpose": "The orders API.", "paths": ["services/api/**"]},
+    ],
+    "roles": {"builder": "Writes the change."},
+}
+ABSENT = {"status": "absent", "file": ".agents/huddle/brief.json"}
 
-class TeamTests(unittest.TestCase):
+
+class TeamCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -25,9 +40,11 @@ class TeamTests(unittest.TestCase):
         from agent_huddle.discovery import bind
         return bind(workspace or self.workspace, root or self.root, "demo", default, {"provider": "builder"})
 
-    def join(self, role="provider", session="s", channel=None):
-        return team_join(self.workspace, role, session, channel)
+    def join(self, role="provider", session="s", channel=None, **options):
+        return team_join(self.workspace, role, session, channel, **options)
 
+
+class TeamTests(TeamCase):
     def test_registered_default_alias_and_existing_session(self):
         self.bind("default")
         seat = self.join(channel="explicit")
@@ -108,6 +125,49 @@ class TeamTests(unittest.TestCase):
         with self.assertRaises((ValueError, OSError, sqlite3.Error)):
             self.join(channel="explicit")
         self.assertFalse(path.exists())
+
+
+class FoundationTests(TeamCase):
+    """The owner's brief travels with team-info and team-join as reference data."""
+    def brief(self, **changes):
+        path = self.workspace / ".agents" / "huddle" / "brief.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({**BRIEF, **changes}))
+        return path
+
+    def cli(self, *args, cwd=None):
+        return subprocess.run([sys.executable, "-B", str(SOURCE / "huddle.py"), *args], cwd=cwd or self.workspace,
+                              capture_output=True, text=True, timeout=20)
+
+    def mailbox_files(self):
+        return sorted((path.name, path.read_bytes()) for path in self.root.iterdir())
+
+    def test_team_info_shows_the_foundation_and_never_writes_the_mailbox(self):
+        registration = self.bind()
+        brief = self.brief()
+        self.join("reviewer", "holder-SECRET-4c2e", "api")
+        before = self.mailbox_files()
+        run = self.cli("team-info")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.mailbox_files(), before)
+        info = json.loads(run.stdout)
+        self.assertEqual({key: info[key] for key in registration}, registration)
+        found = info["foundation"]
+        self.assertEqual((found["status"], found["purpose"], found["roster"]), ("present", "Ship the demo shop.", "live"))
+        self.assertEqual(found["roles"], {"builder": "Writes the change."})
+        self.assertEqual(found["channels"][1]["seats"], [
+            {"agent": "builder", "identity": "builder-api", "held": False},
+            {"agent": "reviewer", "identity": "reviewer-api", "held": True}])
+        self.assertNotIn("SECRET", run.stdout + run.stderr)
+        brief.unlink()
+        self.assertEqual(json.loads(self.cli("team-info").stdout)["foundation"], ABSENT)
+        self.brief(surprise="extra")  # a refused brief is stated beside the still-valid binding
+        run = self.cli("team-info")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        info = json.loads(run.stdout)
+        self.assertEqual((info["project"], info["foundation"]["status"]), ("demo", "invalid"))
+        self.assertIn("unknown key", info["foundation"]["error"])
+        self.assertEqual(self.mailbox_files(), before)
 
 
 if __name__ == "__main__":
