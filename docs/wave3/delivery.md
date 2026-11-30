@@ -185,3 +185,308 @@ checked output is non-empty (except the quiet cooldown call, which must be empty
 mutations that made one output print a session (channels, notices JSON, notices text, show, watch, inbox, doctor,
 team-info, capabilities, MCP info, join and inbox) were each caught, naming the output that leaked. The MCP half
 is skipped when the optional `mcp` extra is absent, like `tests/test_mcp_server.py`.
+
+## 4. Hook recipes to publish (checked against the official pages on 2026-11-30)
+
+Nothing installs these. The owner writes them by hand, and nothing in agent-huddle writes a host's settings.
+Every quote below was read on each vendor's official page on 2026-11-30.
+
+### What every recipe has in common
+
+- **One seat, one chat.** The hook names one seat (`--agent claude-release`), and its root and seat belong to this
+  machine and this chat. Keep it out of shared, committed settings. Every chat that loads the file runs the hook,
+  so remove it when the seat is released or another chat takes it over.
+- **Only our own words reach the model.** `notices --text` prints one line built only from the seat name, counts
+  and state names. It never prints a body, sender text or a session. That is also why wrapping it in JSON with
+  `printf '...%s...'` is safe: the line can contain no `"` or `\`. This was tested with a body holding both.
+- **It can never block the user.** Every command discards stderr and ends with exit 0 (`|| true` or `exit 0`).
+  Exit 2 blocks or alters the turn on Claude Code, Codex and Gemini CLI. Any other failure (unknown seat, missing
+  store, a refused state path) leaves the hook silent. JSON-only hosts get `{}`.
+- **`--cooldown`.** New mail is announced on the next hook call. The cooldown only stops the *same* mail from being
+  repeated every turn or tool call. 900 s (15 min) is suggested for prompt and tool hooks. 1800 s is suggested for
+  Antigravity `PreInvocation`, which fires before each model call and whose injected steps stay in history. All
+  hooks for one seat on one machine share one state file, so a line said by the prompt hook is not repeated by
+  the tool hook inside the window.
+- **Timeouts.** Each recipe sets a short timeout (10 s) so a busy store cannot stall a turn.
+- **POSIX shells only.** The commands use `sh` syntax (`$(...)`, `[ ]`, `printf`). On Windows, adapt them or
+  run them under Git Bash.
+- **Verification level.** For each host, the event, file, shape, stdout and exit-code rules are quoted from its page.
+  Each command was run through `sh -c` against a scratch store, across four cases: CLI error, no mail, mail, and
+  mail inside the cooldown. Every case exited 0 with empty stderr, and every JSON form parsed. **No recipe was run
+  inside a live host.** Those hosts are not installed or not authorised on this machine for this lane, so the
+  integrator should treat that as an N0 check.
+
+The driver was a throwaway script, not committed. It ran each command below through `sh -c` against a scratch
+store, with one temporary `XDG_STATE_HOME` per recipe. Its output:
+
+```text
+unknown seat (CLI exits 2)   plain        rc=0 stderr=''
+unknown seat (CLI exits 2)   claude-post  rc=0 stderr=''
+unknown seat (CLI exits 2)   gemini       rc=0 stderr='' [json ok] {}
+unknown seat (CLI exits 2)   antigravity  rc=0 stderr='' [json ok] {}
+no mail                      plain        rc=0 stderr=''
+no mail                      gemini       rc=0 stderr='' [json ok] {}
+mail, first call             plain        rc=0 stderr='' [plain text] agent-huddle: 1 open message for claude-release (1 queued); read it with the inbox command
+mail, first call             claude-post  rc=0 stderr='' [json ok] {"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"agent-huddle: 1 open message for claude-release (1 queued); read it with the inbox command"}}
+mail, first call             gemini       rc=0 stderr='' [json ok] {"hookSpecificOutput":{"hookEventName":"BeforeAgent","additionalContext":"agent-huddle: 1 open message for claude-release (1 queued); read it with the inbox command"}}
+mail, first call             antigravity  rc=0 stderr='' [json ok] {"injectSteps":[{"systemMessage":{"systemMessage":"agent-huddle: 1 open message for claude-release (1 queued); read it with the inbox command"}}]}
+mail, inside the cooldown    plain        rc=0 stderr=''
+mail, inside the cooldown    claude-post  rc=0 stderr=''
+mail, inside the cooldown    gemini       rc=0 stderr='' [json ok] {}
+mail, inside the cooldown    antigravity  rc=0 stderr='' [json ok] {}
+```
+
+(Codex PostToolUse prints exactly what Claude PostToolUse prints. The rows for each recipe are identical in shape;
+a few repeated rows are omitted here.)
+
+### Claude Code: `UserPromptSubmit` and `PostToolUse`
+
+Source: https://code.claude.com/docs/en/hooks
+
+- **Files.** The page lists `~/.claude/settings.json` ("All your projects"), `.claude/settings.json` ("Yes, can be
+  committed to the repo") and `.claude/settings.local.json` ("No, gitignored when Claude Code saves a setting to
+  it"). **Use `.claude/settings.local.json`**: the seat is this chat's.
+- **Matchers.** `UserPromptSubmit` has "no matcher support | always fires on every occurrence". For `PostToolUse`,
+  "If you omit the matcher or use `"*"`, the group activates on every occurrence of the event."
+- **Does stdout reach the model?**
+  - `UserPromptSubmit`: yes. "Claude Code adds plain-text stdout as context that Claude can see and act on." It is
+    "injected as a system reminder that starts with the hook's name".
+  - `PostToolUse`: plain stdout does not. Plain text reaches Claude only on `UserPromptSubmit`,
+    `UserPromptExpansion`, `SessionStart` and `PostModelSwitch`. Context needs `additionalContext` "inside
+    `hookSpecificOutput` alongside the event name". The recipe therefore wraps the line in that JSON.
+  - A single JSON object on stdout is read as hook control output, not context. That is why the
+    `UserPromptSubmit` recipe uses `--text`.
+- **Non-zero exit.**
+  - `UserPromptSubmit` exit 2: "Blocks the prompt."
+  - `PostToolUse` exit 2: "Shows stderr to Claude; the tool already ran".
+  - Any other code is a "Non-blocking error ... The action goes ahead".
+  - Timeouts: Claude Code "cancels a `command` ... hook that reaches its `timeout`, discarding the hook's output".
+    The default timeout is lowered to 30 s on `UserPromptSubmit`.
+- **Shell.** Without `args`, "The `command` string is passed to a shell: `sh -c` on macOS and Linux".
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent claude-release --text --cooldown 900 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "line=$(/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent claude-release --text --cooldown 900 2>/dev/null); if [ -n \"$line\" ]; then printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"%s\"}}\\n' \"$line\"; else :; fi; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`UserPromptSubmit` fires only when the owner types, so it never reaches an idle chat. `PostToolUse` covers long
+autonomous stretches. Neither wakes an idle session. Do not use a blocking `Stop` hook for this: it forces the
+agent to keep working on whatever arrives (the README already says so).
+
+### OpenAI Codex: `UserPromptSubmit` and `PostToolUse`
+
+Source: https://learn.chatgpt.com/docs/hooks (`developers.openai.com/codex/*` redirects here).
+
+- **Files.**
+  - User: `$CODEX_HOME/hooks.json`: "If `CODEX_HOME` is unset, the user file is `~/.codex/hooks.json` on macOS
+    and Linux".
+  - Project: `.codex/hooks.json`. Codex "loads hooks only from trusted project layers".
+  - Inline: "you can also declare hooks inline under `[hooks]` in `config.toml`" (`[[hooks.PostToolUse]]` with
+    `[[hooks.PostToolUse.hooks]]` tables).
+  - The JSON file has an outer `hooks` object (plus an optional `description`).
+- **Trust.** "Before a non-managed hook can run, Codex requires you to review and trust the exact hook definition."
+  New or changed hooks "are marked for review and skipped until trusted". Trust them with `/hooks` in the CLI.
+  "Hooks are enabled by default."
+- **Matchers.** For `UserPromptSubmit`, "`matcher` isn't currently used for this event". For all events, "Use `"*"`,
+  `""`, or omit matcher entirely to match every occurrence". `PostToolUse` "runs after supported tools produce
+  output, including Bash" (and `apply_patch` and MCP tool calls).
+- **Does stdout reach the model?**
+  - `UserPromptSubmit`: "Plain text on `stdout` is added as extra developer context."
+  - `PostToolUse`: "Plain text on `stdout` is ignored." `hookSpecificOutput.additionalContext` "is added as extra
+    developer context". So the recipe wraps the line in that JSON.
+- **Non-zero exit.**
+  - Exit 2 with a reason on stderr blocks the prompt (`UserPromptSubmit`) or feeds the reason back after the tool
+    ran (`PostToolUse`).
+  - The page gives no general rule for other non-zero codes. "Exit 0 with no output is treated as success and
+    Codex continues."
+  - "If `timeout` is omitted, Codex uses `600` seconds for most hooks."
+- **Shell and directory.** "Commands run with the session cwd as their working directory." The page does not say
+  whether a shell is used, but its own examples use `$(...)`.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent codex-release --text --cooldown 900 2>/dev/null || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "line=$(/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent codex-release --text --cooldown 900 2>/dev/null); if [ -n \"$line\" ]; then printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"%s\"}}\\n' \"$line\"; else :; fi; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**Codex sandbox note.** A sandboxed Codex command can read the mailbox, so `notices` (a read) works from a
+hook. With `--cooldown`, the state file goes to `~/.local/state/agent-huddle/notices/`, which a `workspace-write`
+sandbox may not let it write. It was not checked live whether hooks run inside the sandbox. If they do, the line
+still prints (it is printed before the state is written), but the write fails. With stderr discarded, the hook then
+speaks on every call, as it would without `--cooldown`. Integrator: check this in the N0 session. If it is
+confirmed, the troubleshooting page should say so.
+
+### Gemini CLI: `BeforeAgent` (and `AfterTool`)
+
+Sources: https://geminicli.com/docs/hooks/, https://geminicli.com/docs/hooks/reference/ and
+https://geminicli.com/docs/hooks/writing-hooks/
+
+- **Who still uses it.** The reference page says: "Unpaid tier and Google One users: Gemini CLI was replaced by
+  Antigravity CLI on June 18th, 2026." Those users need the Antigravity recipe below.
+- **Files.** "Hooks are configured in `settings.json`." The layers, from highest precedence: "Project settings:
+  `.gemini/settings.json` in the current directory", "User settings: `~/.gemini/settings.json`", "System settings:
+  `/etc/gemini-cli/settings.json`", then extensions. Use the project file, and keep it uncommitted.
+- **Trust.** "Gemini CLI **fingerprints** project hooks." A changed hook "is treated as a **new, untrusted hook**
+  and you will be warned before it executes". Hooks can be toggled with `/hooks enable <name>` and
+  `/hooks disable <name>`. The page does not say whether hooks are on by default.
+- **Does stdout reach the model?** Only as JSON.
+  - "Your script **must not** print any plain text to `stdout` other than the final JSON object."
+  - Plain text makes parsing fail, and the CLI "will default to "Allow" and treat the entire output as a
+    `systemMessage`". That message is "Displayed immediately to the user in the terminal": the user sees it, the
+    model does not.
+  - `BeforeAgent`: `hookSpecificOutput.additionalContext` is "appended to the prompt for this turn only". It fires
+    "after a user submits a prompt, but before the agent begins planning".
+  - `AfterTool`: the same field is "appended to the tool result for the agent".
+  - The guide's own `BeforeAgent` example prints
+    `{"hookSpecificOutput": {"hookEventName": "BeforeAgent", "additionalContext": ...}}`. The recipe uses that shape
+    and prints `{}` when there is nothing to say. The page does not say what empty stdout does, so the recipe never
+    leaves stdout empty.
+- **Non-zero exit.**
+  - Exit 2 on `BeforeAgent` "Aborts the turn and erases the prompt from context".
+  - Exit 2 on `AfterTool` "Hides the tool result".
+  - "`Other`: Warning. A non-fatal failure occurred; the CLI continues with a warning."
+  - The timeout is in milliseconds (default 60000).
+  - "Hooks run synchronously as part of the agent loop."
+- **Matchers.** "A regex (for tools) or exact string (for lifecycle)". `BeforeAgent` takes none. `AfterTool` uses
+  `.*`, a regex that matches every tool.
+
+```json
+{
+  "hooks": {
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "name": "agent-huddle-notices",
+            "type": "command",
+            "timeout": 10000,
+            "command": "line=$(/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent gemini-release --text --cooldown 900 2>/dev/null); if [ -n \"$line\" ]; then printf '{\"hookSpecificOutput\":{\"hookEventName\":\"BeforeAgent\",\"additionalContext\":\"%s\"}}\\n' \"$line\"; else echo '{}'; fi; exit 0"
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "name": "agent-huddle-notices-tool",
+            "type": "command",
+            "timeout": 10000,
+            "command": "line=$(/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent gemini-release --text --cooldown 900 2>/dev/null); if [ -n \"$line\" ]; then printf '{\"hookSpecificOutput\":{\"hookEventName\":\"AfterTool\",\"additionalContext\":\"%s\"}}\\n' \"$line\"; else echo '{}'; fi; exit 0"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+No documented Gemini CLI mechanism wakes an idle session.
+
+### Antigravity (App and CLI): `PreInvocation`
+
+Source: https://antigravity.google/docs/hooks.md
+
+- **Files.** Both App and CLI: "**Workspace level**: `.agents/hooks.json`" and "**Global level**:
+  `~/.gemini/config/hooks.json`". For the CLI, "Hooks in `~/.gemini/antigravity-cli/settings.json` aren't loaded."
+  Use the workspace file and keep it uncommitted.
+  - Do not confuse `.agents/hooks.json` with the agent-huddle skill under `.agents/skills/agent-huddle/`. They are
+    different files.
+- **Shape.** "The `hooks.json` file maps hook names to their event configurations". For `SessionStart`,
+  `PreInvocation`, `PostInvocation` and `Stop`, "the structure is simpler (a list of handlers directly under the
+  event key) and the matcher is ignored". The timeout is in seconds ("Defaults to `30`"). `"enabled": false`
+  disables a hook without removing it.
+- **Does stdout reach the model?** Only as JSON. Hooks "return output through **stdout** as JSON".
+  - `PreInvocation` "Fires before the model is called". Its stdin carries `invocationNum`, "The 0-indexed sequence
+    number of the current model invocation". So it runs before *every* model call in a turn.
+  - Its `injectSteps` is a "List of steps to inject into the conversation trajectory before the model is called".
+    The page's example is `{"injectSteps": [{"systemMessage": {"systemMessage": "Remember to lint"}}]}`, and the
+    recipe uses that shape.
+  - "Injected `systemMessage` and `userMessage` steps remain in the conversation history for later turns." That is
+    why this recipe uses a longer cooldown: without one, each model call would add another copy to the history.
+  - `SessionStart` takes the same `injectSteps`, and can announce mail waiting when a session opens.
+  - `PreToolUse` and `PostToolUse` document no context field.
+- **Non-zero exit.** The page does not address hook exit codes or failures at all. The recipe always exits 0 and
+  prints `{}` when quiet.
+- **Trust.** The page has no sentence about approving hooks before they run.
+
+```json
+{
+  "agent-huddle-notices": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "timeout": 10,
+        "command": "line=$(/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent antigravity-release --text --cooldown 1800 2>/dev/null); if [ -n \"$line\" ]; then printf '{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":\"%s\"}}]}\\n' \"$line\"; else echo '{}'; fi; exit 0"
+      }
+    ]
+  }
+}
+```
+
+No documented Antigravity mechanism wakes an idle session, and no outside messaging is documented.
+
+### Where no documented hook adds context
+
+- **Cursor.** Not in this lane's scope and not checked here. Do not publish a Cursor recipe until its hooks page has
+  been read.
+- **Idle wake.** No host above wakes an idle chat with these recipes. Claude Code's `asyncRewake` and socket wake
+  are separate wave-3/0.6.0 items (not done here), and none of the other four hosts documents one.
+- **Not done in this lane.** The Monitor/watch re-arm recipe from the wave-3 plan. It is not a hook, and it was
+  not in this lane's item list.
+
+## New files (for `bundle.py` SOURCE)
+
+- `src/agent_huddle/notice_state.py` (the wheel picks it up automatically, since uv_build packages
+  `src/agent_huddle/`)
+- `tests/test_notice_state.py`
+- `tests/test_session_privacy.py`
+- `docs/wave3/delivery.md` (these notes; the documentation rewrite may fold them in and drop the file)
