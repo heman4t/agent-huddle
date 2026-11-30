@@ -17,6 +17,8 @@ import venv
 
 SOURCE = Path(__file__).resolve().parents[1]
 WHEEL = "agent_huddle-0.4.0-py3-none-any.whl"
+# .agents/skills/agent-huddle/SKILL.md exactly as releases 0.3.0 and 0.4.0 wrote it into a bound workspace.
+SKILL_0_4_0 = "0f7e32901acaeec01c4ad11322a719d42573364d84b15aaa5129c7a87bf7ce58"
 
 
 class BootstrapTests(unittest.TestCase):
@@ -42,6 +44,24 @@ class BootstrapTests(unittest.TestCase):
         p = subprocess.run(args, cwd=self.work, capture_output=True, text=True, timeout=100)
         self.assertEqual(p.returncode, 0 if ok else 2, p.stdout + p.stderr)
         return json.loads(p.stdout if ok else p.stderr)
+
+    def git(self, *args):
+        """Git with none of the caller's GIT_* variables, no system or user configuration and a fixed identity."""
+        home = self.work / "git home"
+        home.mkdir(exist_ok=True)
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_") and key != "XDG_CONFIG_HOME"}
+        env.update(HOME=str(home), GIT_CONFIG_NOSYSTEM="1")
+        subprocess.run(["git", "-c", "user.name=agent-huddle tests", "-c", "user.email=tests@agent-huddle.invalid", *args],
+                       env=env, check=True)
+
+    def test_git_follows_none_of_the_callers_git_environment(self):
+        # A Git hook runs with GIT_DIR and GIT_INDEX_FILE set; a test's own repository must not follow them anywhere.
+        caller, repo = self.work / "caller's repository", self.work / "own repository"
+        repo.mkdir()
+        with patch.dict(os.environ, {"GIT_DIR": str(caller / "git"), "GIT_INDEX_FILE": str(caller / "index")}):
+            self.git("init", "-q", str(repo))
+        self.assertTrue((repo / ".git" / "HEAD").is_file())
+        self.assertFalse(caller.exists())
 
     def test_two_seats_share_root_and_reuse_wheel_without_claiming(self):
         writer = self.call("--channel", "review", "--session", "s1")
@@ -127,7 +147,7 @@ class BootstrapTests(unittest.TestCase):
         repo = self.work / "bound project"
         child = repo / "component"
         child.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        self.git("init", "-q", str(repo))
         agents = repo / "AGENTS.md"
         agents.write_bytes(b"# Existing instructions\r\nDo not replace these bytes.\r\n")
         args = ("--bind-workspace", str(child), "--default-channel", "review", "--alias", "codex=writer",
@@ -139,8 +159,12 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(Path(binding["launcher"]), launch.resolve())
         self.assertTrue(skill.is_file())
         self.assertIn("join.py", skill.read_text())
+        # Claude Code does not read .agents/skills, so the same skill is also where it looks.
+        claude_skill = repo / ".claude" / "skills" / "agent-huddle" / "SKILL.md"
+        self.assertEqual(claude_skill.read_bytes(), skill.read_bytes())
+        self.assertEqual((Path(binding["skill"]), Path(binding["claude_skill"])), (skill.resolve(), claude_skill.resolve()))
         self.assertTrue(agents.read_bytes().startswith(b"# Existing instructions\r\nDo not replace these bytes.\r\n"))
-        files = [launch, skill, agents, repo / "CLAUDE.md", repo / "GEMINI.md", Path(binding["team_file"])]
+        files = [launch, skill, claude_skill, agents, repo / "CLAUDE.md", repo / "GEMINI.md", Path(binding["team_file"])]
         before = [path.read_bytes() for path in files]
         self.call(*args)
         self.assertEqual(before, [path.read_bytes() for path in files])
@@ -154,6 +178,39 @@ class BootstrapTests(unittest.TestCase):
                             capture_output=True, timeout=15).returncode, 0)
         with closing(sqlite3.connect(self.mail / "mailbox.sqlite3")) as con, con:
             self.assertEqual(con.execute("SELECT identity,session FROM seats").fetchall(), [("writer-review", "chat-1")])
+
+    def test_created_claude_md_imports_agents_md_and_an_existing_one_is_only_appended_to(self):
+        # Claude Code reads AGENTS.md only while the project has no CLAUDE.md. A CLAUDE.md created here must
+        # therefore import it, or the project's own instructions stop loading the moment guidance is added.
+        bootstrap = self.module()
+        rules = b"# Project rules\nRun the linter before every commit.\n"
+        for name, existing in (("agents only", {"AGENTS.md": rules}), ("no instruction files", {}),
+                               ("own claude file", {"AGENTS.md": rules, "CLAUDE.md": b"# Claude notes\nUse plan mode.\n"}),
+                               ("already imports", {"AGENTS.md": rules, "CLAUDE.md": b"@AGENTS.md  \r\n\r\n## Claude Code\r\nUse plan mode.\r\n"})):
+            with self.subTest(workspace=name):
+                repo = self.work / name
+                repo.mkdir()
+                self.git("init", "-q", str(repo))
+                for file, data in existing.items():
+                    (repo / file).write_bytes(data)
+                args = ("--bind-workspace", str(repo), "--add-agent-guidance")
+                self.call(*args)
+                agents, claude = (repo / "AGENTS.md").read_bytes(), (repo / "CLAUDE.md").read_bytes()
+                self.assertTrue(agents.startswith(existing.get("AGENTS.md", b"")))
+                self.assertEqual(agents.count(bootstrap.GUIDANCE), 1)  # The pointer reaches Claude through the import.
+                if "CLAUDE.md" not in existing:
+                    self.assertEqual(claude, b"@AGENTS.md\n")
+                elif name == "already imports":
+                    self.assertEqual(claude, existing["CLAUDE.md"])
+                else:  # An existing file is never rewritten: the marked block is appended, as before.
+                    self.assertEqual(claude, existing["CLAUDE.md"] + b"\n\n" + bootstrap.GUIDANCE)
+                self.assertIn(bootstrap.GUIDANCE, (repo / "GEMINI.md").read_bytes())
+                # Lines the owner adds below the import stay, and a rerun changes nothing.
+                if claude.startswith(b"@AGENTS.md"):
+                    (repo / "CLAUDE.md").write_bytes(claude + b"\n## Claude Code\nKeep answers short.\n")
+                before = [(repo / file).read_bytes() for file in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")]
+                self.call(*args)
+                self.assertEqual(before, [(repo / file).read_bytes() for file in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")])
 
     def test_invalid_binding_or_config_fails_cleanly_before_mailbox_init(self):
         for args, reason in ((("--bind-workspace", str(self.work / "absent")), "existing directory"),
@@ -252,7 +309,7 @@ class BootstrapTests(unittest.TestCase):
         # Upgrading, or a new --install-dir, changes the interpreter path the launcher embeds.
         repo = self.work / "upgraded"
         repo.mkdir()
-        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        self.git("init", "-q", str(repo))
         bootstrap = self.module()
         launch = repo / ".agent-huddle" / "join.py"
         self.call("--bind-workspace", str(repo))
@@ -287,3 +344,203 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(launch.read_text(), "# user-owned launcher")
         self.assertFalse((folder / "team.json").exists())
         self.assertFalse((repo / ".agents").exists())
+
+    def test_a_foreign_claude_code_skill_is_left_alone_and_never_fails_the_bind(self):
+        # The Claude Code copy is optional: a project's own skill of that name is kept, and 0.4.0 bound such a repo.
+        bootstrap = self.module()
+        args = ("--default-channel", "review", "--add-agent-guidance")
+        for name in ("fresh", "bound by 0.4.0"):
+            with self.subTest(workspace=name):
+                repo = self.work / name
+                repo.mkdir()
+                self.git("init", "-q", str(repo))
+                launch = repo / ".agent-huddle" / "join.py"
+                if name == "bound by 0.4.0":  # Reduced to what 0.4.0 wrote, as in the upgrade test below.
+                    self.call("--bind-workspace", str(repo), *args)
+                    shutil.rmtree(repo / ".claude")
+                    launch.write_bytes(bootstrap.launcher_bytes(str(self.work / "runtime 0.4.0" / "envs" / ("0.4.0-" + "4" * 64) /
+                                                                    ("Scripts/python.exe" if os.name == "nt" else "bin/python"))))
+                    (repo / "CLAUDE.md").write_bytes(bootstrap.GUIDANCE)
+                mine = repo / ".claude" / "skills" / "agent-huddle" / "SKILL.md"
+                mine.parent.mkdir(parents=True)
+                mine.write_bytes(b"# my own skill of the same name\n")
+                binding = self.call("--bind-workspace", str(repo), *args)["workspace_binding"]  # Exit 0.
+                self.assertEqual(sorted(path.name for path in mine.parent.iterdir()), ["SKILL.md"])
+                self.assertEqual(mine.read_bytes(), b"# my own skill of the same name\n")
+                self.assertIsNone(binding["claude_skill"])
+                self.assertTrue(binding["claude_skill_note"].startswith(f"not written: {mine.resolve()} "), binding)
+                self.assertIn("left untouched", binding["claude_skill_note"])
+                # The rest of the binding is written.
+                self.assertEqual((repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md").read_bytes(), bootstrap.BOUND_SKILL)
+                self.assertTrue(bootstrap.generated_launcher(launch.read_bytes()))
+                self.assertNotIn(b"runtime 0.4.0", launch.read_bytes())
+                self.assertTrue((repo / ".agent-huddle" / "team.json").is_file())
+
+    def test_a_file_on_the_way_to_the_claude_code_skill_skips_it_before_anything_is_written(self):
+        # Below a regular file nothing "exists", so only a check of every step finds it before team-bind runs.
+        bootstrap = self.module()
+        for step in (".claude", ".claude/skills", ".claude/skills/agent-huddle"):
+            with self.subTest(file=step):
+                repo = self.work / step.replace("/", " ")
+                (repo / step).parent.mkdir(parents=True)
+                (repo / step).write_bytes(b"a file, not a directory\n")
+                binding = self.call("--bind-workspace", str(repo))["workspace_binding"]  # Exit 0.
+                self.assertEqual((repo / step).read_bytes(), b"a file, not a directory\n")
+                self.assertIsNone(binding["claude_skill"])
+                self.assertEqual(binding["claude_skill_note"],
+                                 f"not written: {repo.resolve() / step} is not a directory; it was left untouched")
+                self.assertEqual((repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md").read_bytes(), bootstrap.BOUND_SKILL)
+                self.assertTrue((repo / ".agent-huddle" / "join.py").is_file())
+                self.assertTrue((repo / ".agent-huddle" / "team.json").is_file())
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads and writes anywhere")
+    def test_a_claude_code_copy_that_cannot_be_read_or_written_is_skipped_after_the_rest_of_the_binding(self):
+        # The copy is decided last and is best effort: an operating-system error on its path never fails the bind,
+        # never stops the guidance files, and leaves what is there untouched. 0.4.0 binds each of these with exit 0.
+        causes = {"unwritable .claude/skills": (".claude/skills", 0o555, ".claude/skills/agent-huddle"),
+                  "unreadable .claude": (".claude", 0o000, ".claude/skills"),
+                  "unreadable own SKILL.md": (".claude/skills/agent-huddle/SKILL.md", 0o000, ".claude/skills/agent-huddle/SKILL.md")}
+        for name, (step, mode, denied) in causes.items():
+            with self.subTest(cause=name):
+                repo = self.work / name.replace("/", " ")
+                repo.mkdir()
+                self.git("init", "-q", str(repo))
+                locked = repo / step
+                if locked.suffix:
+                    locked.parent.mkdir(parents=True)
+                    locked.write_bytes(b"# my own skill of the same name\n")
+                else:
+                    locked.mkdir(parents=True)
+                before = {path: (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+                          for path in [repo / ".claude", *sorted((repo / ".claude").rglob("*"))]}
+                locked.chmod(mode)
+                self.addCleanup(locked.chmod, 0o700)
+                binding = self.call("--bind-workspace", str(repo), "--add-agent-guidance")["workspace_binding"]  # Exit 0.
+                self.assertIsNone(binding["claude_skill"])
+                self.assertEqual(binding["claude_skill_note"], f"not written: [Errno 13] Permission denied: "
+                                 f"'{repo.resolve() / denied}'; nothing was changed under {repo.resolve() / '.claude'}")
+                locked.chmod(before[locked][0])
+                self.assertEqual(before, {path: (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+                                          for path in [repo / ".claude", *sorted((repo / ".claude").rglob("*"))]})
+                # Everything else is written, the guidance files included.
+                for path in (".agent-huddle/team.json", ".agent-huddle/join.py", ".agents/skills/agent-huddle/SKILL.md",
+                             "AGENTS.md", "CLAUDE.md", "GEMINI.md"):
+                    self.assertTrue((repo / path).is_file(), path)
+                self.assertEqual(binding["guidance_files"], [str(repo.resolve() / file) for file in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")])
+
+    def test_a_failed_claude_code_write_leaves_nothing_behind(self):
+        # Staged beside its target and renamed into place: a failure removes the staged file and every directory made for it.
+        bootstrap = self.module()
+        skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+        for existing in ((), (".claude",), (".claude", ".claude/skills")):
+            with self.subTest(existing=existing):
+                repo = self.work / f"full disk {len(existing)}"
+                for directory in (repo, *(repo / step for step in existing)):
+                    directory.mkdir()
+                with patch.object(bootstrap.os, "replace", side_effect=OSError(28, "No space left on device")):
+                    note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
+                self.assertEqual(note, f"not written: [Errno 28] No space left on device; nothing was changed under {repo / '.claude'}")
+                self.assertEqual(sorted(path.relative_to(repo).as_posix() for path in repo.rglob("*")), list(existing))
+                self.assertIsNone(bootstrap.publish_claude_skill(repo, skill, claude_skill))  # Written once nothing fails.
+                self.assertEqual((repo / claude_skill).read_bytes(), bootstrap.BOUND_SKILL)
+                self.assertEqual(sorted(path.name for path in (repo / claude_skill).parent.iterdir()), ["SKILL.md"])
+
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
+    def test_a_symlinked_claude_code_skill_path_is_never_written_through_and_never_fails_the_bind(self):
+        # A common layout points .claude/skills at .agents/skills; then the Claude Code copy is the project skill.
+        bootstrap = self.module()
+        elsewhere = self.work / "dotfiles"
+        layouts = {"no symlink": {}, "skills to .agents": {".claude/skills": "../.agents/skills"},
+                   ".claude to .agents": {".claude": ".agents"}, ".claude elsewhere": {".claude": elsewhere / "claude"},
+                   "skill directory elsewhere": {".claude/skills/agent-huddle": elsewhere / "agent-huddle"}}
+        for name, links in layouts.items():
+            with self.subTest(layout=name):
+                repo = self.work / name
+                (repo / ".agents" / "skills").mkdir(parents=True)
+                self.git("init", "-q", str(repo))
+                for link, target in links.items():
+                    if isinstance(target, Path):
+                        target.mkdir(parents=True)
+                    (repo / link).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / link).symlink_to(target)
+                binding = self.call("--bind-workspace", str(repo))["workspace_binding"]  # Exit 0.
+                skill = repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md"
+                self.assertEqual(skill.read_bytes(), bootstrap.BOUND_SKILL)  # The rest of the binding is written.
+                self.assertTrue((repo / ".agent-huddle" / "join.py").is_file())
+                for link, target in links.items():
+                    self.assertTrue((repo / link).is_symlink())
+                    if isinstance(target, Path):
+                        self.assertEqual(list(target.iterdir()), [])  # Nothing was written through the link.
+                claude = (repo / ".claude" / "skills" / "agent-huddle" / "SKILL.md").absolute()
+                if not links:
+                    self.assertEqual((Path(binding["claude_skill"]), claude.read_bytes()), (claude.resolve(), bootstrap.BOUND_SKILL))
+                    self.assertNotIn("claude_skill_note", binding)
+                    continue
+                (link,) = links
+                self.assertIn(str(repo.resolve() / link), binding["claude_skill_note"])
+                if name.endswith("to .agents"):
+                    self.assertEqual(Path(binding["claude_skill"]).resolve(), skill.resolve())
+                    self.assertIn("served through the symlink", binding["claude_skill_note"])
+                    self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), ["SKILL.md"])
+                else:
+                    self.assertIsNone(binding["claude_skill"])
+                    self.assertIn("not written: symlink in the path", binding["claude_skill_note"])
+
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
+    def test_rebinding_a_0_4_0_workspace_whose_claude_skills_links_to_agents_skills_succeeds(self):
+        repo = self.work / "linked skills"
+        repo.mkdir()
+        self.git("init", "-q", str(repo))
+        bootstrap = self.module()
+        args = ("--bind-workspace", str(repo), "--default-channel", "review", "--add-agent-guidance")
+        self.call(*args)
+        launch = repo / ".agent-huddle" / "join.py"
+        skill = repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md"
+        current = launch.read_bytes()
+        # What 0.4.0 wrote, as in the upgrade test above, and the owner's link from .claude/skills to .agents/skills.
+        self.assertEqual(hashlib.sha256(skill.read_bytes()).hexdigest(), SKILL_0_4_0)
+        shutil.rmtree(repo / ".claude")
+        launch.write_bytes(bootstrap.launcher_bytes(str(self.work / "runtime 0.4.0" / "envs" / ("0.4.0-" + "4" * 64) / "bin/python")))
+        (repo / "CLAUDE.md").write_bytes(bootstrap.GUIDANCE)
+        (repo / ".claude").mkdir()
+        (repo / ".claude" / "skills").symlink_to(Path("..", ".agents", "skills"))
+        kept = [skill, repo / "AGENTS.md", repo / "CLAUDE.md", repo / "GEMINI.md", repo / ".agent-huddle" / "team.json"]
+        before = [path.read_bytes() for path in kept]
+        binding = self.call(*args)["workspace_binding"]
+        self.assertEqual(before, [path.read_bytes() for path in kept])
+        self.assertEqual(launch.read_bytes(), current)
+        self.assertTrue((repo / ".claude" / "skills").is_symlink())
+        self.assertEqual(sorted(path.name for path in (repo / ".agents" / "skills" / "agent-huddle").iterdir()), ["SKILL.md"])
+        self.assertIn("served through the symlink", binding["claude_skill_note"])
+        receipt = subprocess.run([sys.executable, "-I", str(launch), "--agent", "writer", "--session", "after-upgrade"],
+                                 cwd=repo, capture_output=True, text=True, timeout=15)
+        self.assertEqual(receipt.returncode, 0, receipt.stderr)
+        self.assertIn("writer-review", receipt.stdout)
+
+    def test_rebinding_a_workspace_bound_by_0_4_0_succeeds_and_adds_the_claude_code_skill(self):
+        repo = self.work / "bound by 0.4.0"
+        repo.mkdir()
+        self.git("init", "-q", str(repo))
+        bootstrap = self.module()
+        args = ("--bind-workspace", str(repo), "--default-channel", "review", "--add-agent-guidance")
+        self.call(*args)
+        launch = repo / ".agent-huddle" / "join.py"
+        skill = repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md"
+        current = launch.read_bytes()
+        # Reduce the workspace to what 0.4.0 wrote: its project skill (the bytes 0.3.0 and 0.4.0 shipped), its
+        # launcher for its own interpreter, a created CLAUDE.md holding only the marked block, and no .claude skill.
+        self.assertEqual(hashlib.sha256(skill.read_bytes()).hexdigest(), SKILL_0_4_0)
+        shutil.rmtree(repo / ".claude")
+        launch.write_bytes(bootstrap.launcher_bytes(str(self.work / "runtime 0.4.0" / "envs" / ("0.4.0-" + "4" * 64) /
+                                                        ("Scripts/python.exe" if os.name == "nt" else "bin/python"))))
+        (repo / "CLAUDE.md").write_bytes(bootstrap.GUIDANCE)
+        kept = [skill, repo / "AGENTS.md", repo / "CLAUDE.md", repo / "GEMINI.md", repo / ".agent-huddle" / "team.json"]
+        before = [path.read_bytes() for path in kept]
+        binding = self.call(*args)["workspace_binding"]
+        self.assertEqual(before, [path.read_bytes() for path in kept])
+        self.assertEqual(launch.read_bytes(), current)
+        self.assertEqual(Path(binding["claude_skill"]).read_bytes(), skill.read_bytes())
+        receipt = subprocess.run([sys.executable, "-I", str(launch), "--agent", "writer", "--session", "after-upgrade"],
+                                 cwd=repo, capture_output=True, text=True, timeout=15)
+        self.assertEqual(receipt.returncode, 0, receipt.stderr)
+        self.assertIn("writer-review", receipt.stdout)

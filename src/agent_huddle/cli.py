@@ -461,6 +461,10 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("doctor", help="inspect the existing store without modifying it")
     commands.add_parser("backup", help="snapshot and validate the existing store").add_argument("--out", required=True, type=Path)
     commands.add_parser("capabilities", help="describe supported commands without opening a store")
+    hosts = commands.add_parser("hosts", help="plan, install or uninstall the user-level skill for agent hosts; opens no store")
+    hosts.add_argument("action", nargs="?", choices=("plan", "install", "uninstall"), default="plan")
+    hosts.add_argument("--host", action="append", metavar="NAME", help="only this host; repeat for several (default: every known host)")
+    hosts.add_argument("--yes", action="store_true", help="carry out install or uninstall after reviewing its plan")
     cli.set_defaults(command_names=tuple(sorted(commands.choices)))
     return cli
 
@@ -511,6 +515,13 @@ def main() -> int:
                 raise ProtocolError("each --alias must be a distinct PROVIDER=ROLE")
             aliases[key] = value
         emit(bind(args.workspace, args.root, args.project, args.default_channel, aliases))
+        return 0
+    if args.command == "hosts":  # Host skill directories only: no mailbox root is resolved, read or created.
+        from .hosts import run
+        result, unfinished = run(Path.home(), args.action, args.host, args.yes)
+        emit(result)
+        if unfinished:
+            raise ProtocolError(unfinished)
         return 0
     args.root = (args.root if args.root is not None else Path.home() / ".agent-huddle").expanduser().resolve()
     if args.command == "capabilities":

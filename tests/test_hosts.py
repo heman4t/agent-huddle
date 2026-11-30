@@ -1,0 +1,684 @@
+"""User-level host skill: a temporary HOME only; never a mailbox, a settings file or an MCP config."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from agent_huddle import __version__, hosts
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+PLUGIN = ROOT / "plugins" / "agent-huddle"
+CLAUDE = Path(".claude", "skills", "agent-huddle")
+SHARED = Path(".agents", "skills", "agent-huddle")
+ANTIGRAVITY = Path(".gemini", "config", "skills", "agent-huddle")
+# Every settings and MCP file the hosts keep at user level: none may ever be created or changed.
+SETTINGS = (".claude/settings.json", ".claude.json", ".codex/config.toml", ".gemini/settings.json",
+            ".gemini/config/mcp_config.json", ".cursor/mcp.json", ".copilot/mcp-config.json")
+
+
+class HostsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="huddle hosts ")
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name).resolve() / "home"
+        self.home.mkdir()
+
+    def roots(self, *names):
+        for name in names:
+            (self.home / name).mkdir(parents=True)
+
+    def snapshot(self):
+        """Every entry below the temporary HOME: its kind, permission bits and bytes."""
+        return {str(path.relative_to(self.home)): (path.is_symlink(), path.lstat().st_mode,
+                                                   path.read_bytes() if path.is_file() else None)
+                for path in sorted(self.home.rglob("*"))}
+
+    def actions(self, result):
+        return {row["host"]: row["action"] for row in result["hosts"]}
+
+    def cli(self, *args, code=0):
+        env = {**os.environ, "PYTHONPATH": str(SRC), "HOME": str(self.home), "USERPROFILE": str(self.home)}
+        run = subprocess.run([sys.executable, "-B", "-c", "from agent_huddle.cli import entrypoint; raise SystemExit(entrypoint())",
+                              "hosts", *args], env=env, cwd=self.temp.name, capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+        return run
+
+    def test_plan_names_every_host_and_writes_nothing(self):
+        self.roots(".claude", ".gemini/tmp", ".gemini/antigravity")  # Gemini CLI's and Antigravity's own data in ~/.gemini.
+        before = self.snapshot()
+        result = hosts.plan(self.home)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual((result["command"], result["applied"]), ("plan", False))
+        rows = {row["host"]: row for row in result["hosts"]}
+        self.assertEqual(sorted(rows), ["antigravity", "claude-code", "codex", "copilot-cli", "cursor", "gemini-cli"])
+        self.assertEqual(rows["claude-code"], {
+            "host": "claude-code", "root": str(self.home / ".claude"), "present": True, "action": "install",
+            "skill_file": str(self.home / CLAUDE / "SKILL.md"), "location_serves": ["claude-code", "cursor"],
+            "mcp_registration": rows["claude-code"]["mcp_registration"]})
+        self.assertEqual(self.actions(result), {
+            "claude-code": "install", "gemini-cli": "install", "antigravity": "install",
+            "codex": "skip: host not present", "cursor": "skip: host not present", "copilot-cli": "skip: host not present"})
+        # One shared Agent Skills directory serves four hosts; none of them gets a second copy elsewhere.
+        for name in ("codex", "gemini-cli", "cursor", "copilot-cli"):
+            self.assertEqual(rows[name]["skill_file"], str(self.home / SHARED / "SKILL.md"))
+            self.assertEqual(rows[name]["location_serves"], ["codex", "copilot-cli", "cursor", "gemini-cli"])
+        self.assertEqual(rows["antigravity"]["skill_file"], str(self.home / ANTIGRAVITY / "SKILL.md"))
+        # Registration is text for the operator: a command where the host documents one, a sentence otherwise.
+        self.assertTrue(rows["claude-code"]["mcp_registration"].startswith("claude mcp add "))
+        self.assertTrue(rows["codex"]["mcp_registration"].startswith("codex mcp add "))
+        for row in rows.values():
+            self.assertIn("agent_huddle.mcp_server" if " mcp add " in row["mcp_registration"] else "mcp", row["mcp_registration"])
+
+    def test_install_writes_private_files_only_under_host_roots_that_exist(self):
+        self.roots(".claude")
+        result = hosts.install(self.home)
+        self.assertTrue(result["applied"])
+        skill = self.home / CLAUDE / "SKILL.md"
+        self.assertEqual(skill.read_bytes(), hosts.SKILL)
+        self.assertEqual(result["written"], [str(skill)])
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".claude"])  # No other host root appeared.
+        self.assertEqual(sorted(str(path.relative_to(self.home)) for path in self.home.rglob("*") if path.is_file()),
+                         sorted(str(CLAUDE / name) for name in ("SKILL.md", hosts.RECEIPT)))
+        if os.name != "nt":
+            for path in (skill, skill.with_name(hosts.RECEIPT)):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            for directory in (skill.parent, skill.parent.parent):
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        # A host named explicitly is still never created.
+        self.assertEqual(self.actions(hosts.install(self.home, ["codex"])), {"codex": "skip: host not present"})
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".claude"])
+
+    def test_antigravity_is_unknown_on_a_gemini_cli_machine_and_installed_only_when_named(self):
+        # ~/.gemini is Gemini CLI's own directory too; only Antigravity's documented data directories show it is there.
+        self.roots(".gemini/tmp")
+        rows = {row["host"]: row for row in hosts.plan(self.home)["hosts"]}
+        self.assertEqual((rows["gemini-cli"]["present"], rows["gemini-cli"]["action"]), (True, "install"))
+        self.assertEqual(rows["antigravity"]["present"], "unknown")
+        self.assertTrue(rows["antigravity"]["action"].startswith("skip: unknown"), rows["antigravity"]["action"])
+        self.assertIn("--host antigravity", rows["antigravity"]["action"])
+        self.assertEqual(hosts.install(self.home)["written"], [str(self.home / SHARED / "SKILL.md")])
+        self.assertEqual(sorted(path.name for path in (self.home / ".gemini").iterdir()), ["tmp"])  # No ~/.gemini/config.
+        # Named by the owner, it is installed.
+        (row,) = hosts.install(self.home, ["antigravity"])["hosts"]
+        self.assertEqual((row["present"], row["action"]), ("unknown", "install"))
+        self.assertEqual((self.home / ANTIGRAVITY / "SKILL.md").read_bytes(), hosts.SKILL)
+        # Without ~/.gemini it is not present, named or not, and nothing is created.
+        bare = self.home / "bare"
+        bare.mkdir()
+        (row,) = hosts.install(bare, ["antigravity"])["hosts"]
+        self.assertEqual((row["present"], row["action"], list(bare.iterdir())), (False, "skip: host not present", []))
+        # Any directory Antigravity's documentation names for its own data makes it present.
+        for data in ("antigravity", "antigravity-ide", "antigravity-cli"):
+            with self.subTest(data=data):
+                home = self.home / data
+                (home / ".gemini" / data).mkdir(parents=True)
+                (row,) = [row for row in hosts.plan(home)["hosts"] if row["host"] == "antigravity"]
+                self.assertEqual((row["present"], row["action"]), (True, "install"))
+
+    def test_gemini_cli_is_present_only_when_its_own_data_directory_exists(self):
+        # Antigravity keeps its data under ~/.gemini too. Gemini CLI records every session in ~/.gemini/tmp.
+        layouts = {"antigravity only": ((".gemini/antigravity",), {"gemini-cli": "unknown", "antigravity": True}),
+                   "gemini cli only": ((".gemini/tmp",), {"gemini-cli": True, "antigravity": "unknown"}),
+                   "both": ((".gemini/tmp", ".gemini/antigravity"), {"gemini-cli": True, "antigravity": True}),
+                   "bare ~/.gemini": ((".gemini",), {"gemini-cli": "unknown", "antigravity": "unknown"})}
+        for name, (directories, expected) in layouts.items():
+            with self.subTest(layout=name):
+                home = self.home / name
+                for directory in (*directories, ".codex"):
+                    (home / directory).mkdir(parents=True, exist_ok=True)
+                rows = {row["host"]: row for row in hosts.plan(home)["hosts"]}
+                self.assertEqual({host: rows[host]["present"] for host in expected}, expected)
+                if expected["gemini-cli"] == "unknown":
+                    action = rows["gemini-cli"]["action"]
+                    self.assertTrue(action.startswith("skip: unknown whether gemini-cli is installed"), action)
+                    self.assertIn("~/.gemini/tmp", action)
+                    self.assertIn("--host gemini-cli", action)
+                else:
+                    self.assertEqual(rows["gemini-cli"]["action"], "install")
+                hosts.install(home)
+                # Codex is present, so the shared copy is written; uninstalling Codex alone keeps it only for a
+                # Gemini CLI that is known to be there.
+                (row,) = hosts.uninstall(home, ["codex"])["hosts"]
+                if expected["gemini-cli"] is True:
+                    self.assertEqual(row["action"], "keep: it also serves gemini-cli; name each with --host to remove it")
+                else:
+                    self.assertEqual(row["action"], "remove")
+        # Without Codex, an Antigravity-only home gets no ~/.agents for a Gemini CLI that may not be installed.
+        home = self.home / "antigravity alone"
+        (home / ".gemini" / "antigravity").mkdir(parents=True)
+        self.assertEqual(hosts.install(home)["written"], [str(home / ANTIGRAVITY / "SKILL.md")])
+        self.assertFalse((home / ".agents").exists())
+        # Named by the owner, it is installed.
+        (row,) = hosts.install(home, ["gemini-cli"])["hosts"]
+        self.assertEqual((row["present"], row["action"]), ("unknown", "install"))
+        self.assertEqual((home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+
+    def test_a_host_that_reads_two_directories_gets_one_copy(self):
+        # Cursor reads ~/.agents/skills and, for compatibility, ~/.claude/skills.
+        self.roots(".claude", ".cursor")
+        rows = {row["host"]: row for row in hosts.install(self.home)["hosts"]}
+        self.assertEqual(rows["cursor"]["skill_file"], str(self.home / CLAUDE / "SKILL.md"))
+        self.assertFalse((self.home / ".agents").exists())
+        # Asked for Cursor alone later, the copy it already reads still serves it.
+        alone = hosts.install(self.home, ["cursor"])
+        self.assertEqual((alone["hosts"][0]["skill_file"], alone["hosts"][0]["action"], alone["written"]),
+                         (str(self.home / CLAUDE / "SKILL.md"), "unchanged", []))
+        self.assertFalse((self.home / ".agents").exists())
+        # Codex reads only the shared directory, so both copies are then needed; the plan says both serve Cursor.
+        self.roots(".codex")
+        rows = {row["host"]: row for row in hosts.install(self.home)["hosts"]}
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+        self.assertEqual((rows["codex"]["action"], rows["claude-code"]["action"]), ("install", "unchanged"))
+        self.assertEqual(rows["cursor"]["skill_file"], str(self.home / SHARED / "SKILL.md"))
+        self.assertIn("cursor", rows["claude-code"]["location_serves"])
+
+    def test_unrelated_skill_of_the_same_name_is_refused_and_left_byte_identical(self):
+        self.roots(".claude", ".codex")
+        for content in ({"SKILL.md": b"---\nname: agent-huddle\ndescription: mine\n---\nKeep.\n"},
+                        {"notes.md": b"a directory someone else started\n"}):
+            with self.subTest(content=sorted(content)):
+                directory = self.home / SHARED
+                directory.mkdir(parents=True)
+                for name, data in content.items():
+                    (directory / name).write_bytes(data)
+                before = self.snapshot()
+                self.assertTrue(self.actions(hosts.plan(self.home))["codex"].startswith("refuse: an unrelated skill"))
+                result = hosts.install(self.home)
+                self.assertTrue(self.actions(result)["codex"].startswith("refuse: an unrelated skill"))
+                self.assertEqual(result["written"], [str(self.home / CLAUDE / "SKILL.md")])  # The other host still installs.
+                after = self.snapshot()
+                self.assertEqual({key: after[key] for key in before if key.startswith(".agents")},
+                                 {key: before[key] for key in before if key.startswith(".agents")})
+                self.assertEqual(self.actions(hosts.uninstall(self.home, remove=True))["codex"],
+                                 "keep: not installed by agent-huddle" if "SKILL.md" in content else "absent")
+                self.assertEqual({key: value for key, value in self.snapshot().items() if key.startswith(".agents")},
+                                 {key: before[key] for key in before if key.startswith(".agents")})
+                for path in sorted(directory.rglob("*"), reverse=True):
+                    path.unlink()
+                directory.rmdir()
+
+    def test_settings_and_mcp_files_are_never_created_or_modified(self):
+        self.roots(".claude", ".codex", ".gemini/config", ".gemini/antigravity", ".cursor", ".copilot")
+        for name in SETTINGS:
+            (self.home / name).write_bytes(b"operator-owned: " + name.encode())
+        before = self.snapshot()
+        hosts.plan(self.home)
+        self.assertEqual(before, self.snapshot())
+        written = hosts.install(self.home)["written"]
+        self.assertEqual(sorted(written), sorted(str(self.home / location / "SKILL.md") for location in (CLAUDE, SHARED, ANTIGRAVITY)))
+        installed = self.snapshot()
+        self.assertEqual({key: installed[key] for key in before}, before)
+        self.assertEqual({key for key in installed if key not in before and installed[key][2] is not None},
+                         {str(location / name) for location in (CLAUDE, SHARED, ANTIGRAVITY) for name in ("SKILL.md", hosts.RECEIPT)})
+        hosts.uninstall(self.home, remove=True)
+        removed = self.snapshot()
+        self.assertEqual({key: removed[key] for key in before}, before)
+        self.assertEqual([key for key in removed if removed[key][2] is not None and key not in before], [])
+
+    def test_install_is_idempotent_and_replaces_only_its_own_earlier_copy(self):
+        self.roots(".claude")
+        hosts.install(self.home)
+        skill = self.home / CLAUDE / "SKILL.md"
+        first = self.snapshot()
+        again = hosts.install(self.home)
+        self.assertEqual((self.actions(again)["claude-code"], again["written"]), ("unchanged", []))
+        self.assertEqual(first, self.snapshot())
+        # An earlier release's text, exactly as its receipt recorded it, is ours to replace.
+        earlier = b"---\nname: agent-huddle\ndescription: earlier release\n---\nOld text.\n"
+        skill.write_bytes(earlier)
+        skill.with_name(hosts.RECEIPT).write_text(json.dumps(
+            {"package": "agent-huddle", "schema": 1, "sha256": hashlib.sha256(earlier).hexdigest()}))
+        self.assertEqual(self.actions(hosts.plan(self.home))["claude-code"], "update")
+        self.assertEqual(hosts.install(self.home)["written"], [str(skill)])
+        self.assertEqual(first, self.snapshot())
+        # The same text edited by its owner is not.
+        skill.write_bytes(earlier + b"My own note.\n")
+        edited = self.snapshot()
+        self.assertEqual(self.actions(hosts.install(self.home))["claude-code"], "refuse: changed since it was installed")
+        self.assertEqual(edited, self.snapshot())
+        # An interrupted install leaves our exact text without a receipt; the next run completes it.
+        skill.write_bytes(hosts.SKILL)
+        skill.with_name(hosts.RECEIPT).unlink()
+        self.assertEqual(self.actions(hosts.plan(self.home))["claude-code"], "install")
+        hosts.install(self.home)
+        self.assertEqual(first, self.snapshot())
+
+    def killed(self, home, at):
+        """Run install in a child that dies like SIGKILL at the at-th os.replace: its staged file stays behind."""
+        code = ("import os, sys; from pathlib import Path; from agent_huddle import hosts\n"
+                "calls = []\n"
+                "def replace(*args):\n"
+                "    calls.append(args)\n"
+                "    if len(calls) == int(sys.argv[2]): os._exit(9)\n"
+                "    real(*args)\n"
+                "real, os.replace = os.replace, replace\n"
+                "hosts.install(Path(sys.argv[1]))\n")
+        run = subprocess.run([sys.executable, "-B", "-c", code, str(home), str(at)], env={**os.environ, "PYTHONPATH": str(SRC)},
+                             capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, 9, run.stdout + run.stderr)
+
+    def test_a_killed_install_leaves_nothing_that_is_refused_later(self):
+        self.roots(".claude")
+        directory = self.home / CLAUDE
+        for at in (1, 2):  # Killed while replacing SKILL.md, then while replacing its receipt.
+            with self.subTest(killed_at=at):
+                self.killed(self.home, at)
+                self.assertEqual(len([path for path in directory.iterdir() if path.name not in ("SKILL.md", hosts.RECEIPT)]), 1)
+                self.assertEqual(self.actions(hosts.plan(self.home))["claude-code"], "install")
+                self.assertEqual(hosts.install(self.home)["written"], [str(directory / "SKILL.md")])
+                self.assertEqual(sorted(path.name for path in directory.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
+                self.assertEqual(hosts.uninstall(self.home, remove=True)["removed"], [str(directory / "SKILL.md")])
+                self.assertFalse(directory.exists())
+        # Killed before anything was installed, then uninstalled: the leftover goes and nothing is refused.
+        self.killed(self.home, 1)
+        self.assertEqual(self.actions(hosts.uninstall(self.home, remove=True))["claude-code"], "remove")
+        self.assertFalse(directory.exists())
+        self.assertEqual(self.actions(hosts.install(self.home))["claude-code"], "install")
+
+    def test_uninstall_removes_only_files_that_still_match_what_was_installed(self):
+        self.roots(".claude", ".codex", ".gemini/antigravity")
+        hosts.install(self.home)
+        shared = self.home / SHARED / "SKILL.md"
+        shared.write_bytes(hosts.SKILL + b"Edited after install.\n")
+        (self.home / ANTIGRAVITY / "notes.md").write_bytes(b"mine\n")
+        installed = self.snapshot()
+        preview = hosts.uninstall(self.home)
+        self.assertEqual((preview["applied"], preview["removed"]), (False, []))
+        self.assertEqual(installed, self.snapshot())
+        result = hosts.uninstall(self.home, remove=True)
+        self.assertEqual(self.actions(result), {
+            "claude-code": "remove", "antigravity": "remove", "codex": "keep: changed since it was installed",
+            "gemini-cli": "keep: changed since it was installed", "cursor": "keep: changed since it was installed",
+            "copilot-cli": "keep: changed since it was installed"})
+        self.assertEqual(sorted(result["removed"]), sorted(str(self.home / location / "SKILL.md") for location in (CLAUDE, ANTIGRAVITY)))
+        self.assertFalse((self.home / CLAUDE).exists())
+        self.assertTrue((self.home / ".claude" / "skills").is_dir())  # Only our own directory goes.
+        self.assertEqual(sorted(path.name for path in (self.home / ANTIGRAVITY).iterdir()), ["notes.md"])
+        self.assertEqual(shared.read_bytes(), installed[str(SHARED / "SKILL.md")][2])
+        self.assertEqual(self.actions(hosts.uninstall(self.home, ["claude-code"], remove=True)), {"claude-code": "absent"})
+
+    def test_uninstall_keeps_the_copy_an_unnamed_present_host_reads_now_wherever_the_plan_would_install_it(self):
+        # Claude Code and Cursor: one copy, in ~/.claude/skills, serves both.
+        self.roots(".claude", ".cursor")
+        hosts.install(self.home)
+        claude = self.home / CLAUDE / "SKILL.md"
+        # Codex arrives later. The plan would now serve Cursor from ~/.agents/skills, where nothing is installed yet.
+        self.roots(".codex")
+        rows = {row["host"]: row for row in hosts.plan(self.home)["hosts"]}
+        self.assertEqual((rows["cursor"]["skill_file"], rows["cursor"]["action"]), (str(self.home / SHARED / "SKILL.md"), "install"))
+        installed = self.snapshot()
+        for remove in (False, True):  # Cursor still reads ~/.claude/skills: the only copy it has.
+            (row,) = hosts.uninstall(self.home, ["claude-code"], remove=remove)["hosts"]
+            self.assertEqual(row["action"], "keep: it also serves cursor; name each with --host to remove it")
+            self.assertEqual(installed, self.snapshot())
+        # Once a copy earlier in Cursor's read order is installed, ~/.claude/skills serves Claude Code alone.
+        hosts.install(self.home)
+        (row,) = hosts.uninstall(self.home, ["claude-code"], remove=True)["hosts"]
+        self.assertEqual(row["action"], "remove")
+        self.assertFalse(claude.exists())
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
+    def test_only_a_plain_copy_with_our_receipt_earlier_in_the_read_order_frees_a_later_one(self):
+        # Claude Code and Cursor: our only copy is in ~/.claude/skills. Something at ~/.agents/skills, which Cursor reads
+        # first, frees it only when it is a copy of ours there: reached through no symlink, with our receipt beside it.
+        earlier = {"a symlink to our copy": lambda path: path.symlink_to(Path("..", "..", ".claude", "skills", "agent-huddle")),
+                   "a skill without our receipt": lambda path: (path.mkdir(), (path / "SKILL.md").write_bytes(b"# mine\n"))}
+        for name, make in earlier.items():
+            with self.subTest(earlier=name):
+                home = self.home / name
+                for root in (".claude", ".cursor"):
+                    (home / root).mkdir(parents=True)
+                self.assertEqual(hosts.install(home)["written"], [str(home / CLAUDE / "SKILL.md")])
+                (home / SHARED).parent.mkdir(parents=True)
+                make(home / SHARED)
+                (row,) = hosts.uninstall(home, ["claude-code"], remove=True)["hosts"]
+                self.assertEqual(row["action"], "keep: it also serves cursor; name each with --host to remove it")
+                self.assertEqual((home / CLAUDE / "SKILL.md").read_bytes(), hosts.SKILL)
+
+    def test_uninstall_of_named_hosts_keeps_a_location_another_present_host_reads(self):
+        self.roots(".claude", ".codex", ".copilot", ".cursor")
+        hosts.install(self.home)
+        shared, claude = self.home / SHARED / "SKILL.md", self.home / CLAUDE / "SKILL.md"
+        # Cursor reads ~/.agents/skills first, so of its two copies it reads the shared one, beside Codex and Copilot CLI.
+        installed = self.snapshot()
+        # Uninstalling Codex alone must not take the shared copy from Copilot CLI and Cursor.
+        for remove in (False, True):
+            result = hosts.uninstall(self.home, ["codex"], remove=remove)
+            (row,) = result["hosts"]
+            self.assertEqual(row["location_serves"], ["codex", "copilot-cli", "cursor", "gemini-cli"])
+            # Gemini CLI is not present: nothing to keep it for.
+            self.assertEqual(row["action"], "keep: it also serves copilot-cli, cursor; name each with --host to remove it")
+            self.assertEqual(result["removed"], [])
+            self.assertEqual(installed, self.snapshot())
+        # Cursor also reads ~/.claude/skills, but only after the shared copy, so Claude Code's copy goes when it is named.
+        (row,) = hosts.uninstall(self.home, ["claude-code"], remove=True)["hosts"]
+        self.assertEqual((row["location_serves"], row["action"]), (["claude-code", "cursor"], "remove"))
+        self.assertFalse(claude.exists())
+        # Naming every host a location serves removes it.
+        result = hosts.uninstall(self.home, ["codex", "copilot-cli", "cursor"], remove=True)
+        self.assertEqual(self.actions(result), {"codex": "remove", "copilot-cli": "remove", "cursor": "remove"})
+        self.assertEqual(result["removed"], [str(shared)])
+        # With only Claude Code and Cursor, the one copy is in ~/.claude/skills: it stays for Cursor.
+        home = self.home / "claude and cursor"
+        for root in (".claude", ".cursor"):
+            (home / root).mkdir(parents=True)
+        hosts.install(home)
+        (row,) = hosts.uninstall(home, ["claude-code"], remove=True)["hosts"]
+        self.assertEqual(row["action"], "keep: it also serves cursor; name each with --host to remove it")
+        self.assertEqual((home / CLAUDE / "SKILL.md").read_bytes(), hosts.SKILL)
+        # Without --host, everything it installed goes.
+        hosts.install(self.home)
+        result = hosts.uninstall(self.home, remove=True)
+        self.assertEqual(sorted(result["removed"]), sorted([str(shared), str(claude)]))
+        self.assertTrue(all("location_serves" in row for row in result["hosts"]))
+        self.assertFalse(shared.exists() or claude.exists())
+
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
+    def test_symlinked_targets_are_refused(self):
+        elsewhere = Path(self.temp.name).resolve() / "dotfiles"
+        for link in (Path(".claude"), Path(".claude", "skills"), CLAUDE, CLAUDE / "SKILL.md"):
+            with self.subTest(link=str(link)):
+                home = self.home / link.name.replace(".", "_")
+                target = elsewhere / link.name.replace(".", "_")
+                if link.suffix:
+                    target.write_bytes(hosts.SKILL)  # Even our own text is not written through a link.
+                else:
+                    target.mkdir(parents=True)
+                (home / link).parent.mkdir(parents=True)
+                (home / link).symlink_to(target)
+                kept = sorted(elsewhere.rglob("*")), target.read_bytes() if link.suffix else None
+                for result in (hosts.plan(home), hosts.install(home), hosts.uninstall(home, remove=True)):
+                    action = {row["host"]: row["action"] for row in result["hosts"]}["claude-code"]
+                    self.assertIn("symlink", action)
+                    self.assertTrue(action.startswith(("refuse: ", "keep: ")), action)
+                self.assertEqual(kept, (sorted(elsewhere.rglob("*")), target.read_bytes() if link.suffix else None))
+                self.assertTrue((home / link).is_symlink())
+
+    def test_command_needs_no_mailbox_and_changes_nothing_without_yes(self):
+        self.roots(".claude")
+        before = self.snapshot()
+        plan = json.loads(self.cli().stdout)  # No --root, no config.json, no mailbox anywhere.
+        self.assertEqual(plan, json.loads(self.cli("plan").stdout))
+        self.assertEqual((plan["command"], self.actions(plan)["claude-code"]), ("plan", "install"))
+        for action in ("install", "uninstall"):
+            refused = self.cli(action, code=2)
+            self.assertEqual((json.loads(refused.stdout)["command"], json.loads(refused.stdout)["applied"]), (action, False))
+            self.assertIn("--yes", json.loads(refused.stderr)["error"])
+        self.assertEqual(before, self.snapshot())
+        done = json.loads(self.cli("install", "--yes", "--host", "claude-code", "--host", "codex").stdout)
+        self.assertEqual(self.actions(done), {"claude-code": "install", "codex": "skip: host not present"})
+        self.assertEqual((self.home / CLAUDE / "SKILL.md").read_bytes(), hosts.SKILL)
+        self.assertEqual(json.loads(self.cli("uninstall", "--yes").stdout)["removed"], [str(self.home / CLAUDE / "SKILL.md")])
+        self.assertEqual({key: value for key, value in self.snapshot().items() if key != str(Path(".claude", "skills"))}, before)
+        error = json.loads(self.cli("plan", "--host", "emacs", code=2).stderr)["error"]
+        self.assertIn("claude-code", error)  # An unknown host lists the known ones.
+        self.assertFalse((self.home / ".agent-huddle").exists())
+
+    def test_a_refused_location_makes_install_exit_nonzero_after_the_rest_is_done(self):
+        self.roots(".claude", ".codex")
+        (self.home / SHARED).mkdir(parents=True)
+        (self.home / SHARED / "SKILL.md").write_bytes(b"someone else's\n")
+        run = self.cli("install", "--yes", code=2)
+        self.assertEqual(json.loads(run.stdout)["written"], [str(self.home / CLAUDE / "SKILL.md")])
+        self.assertIn("refused", json.loads(run.stderr)["error"])
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), b"someone else's\n")
+
+    @unittest.skipIf(os.name == "nt", "the resource module is POSIX only")
+    def test_a_large_existing_skill_file_is_never_read_whole(self):
+        # A 256 MiB sparse SKILL.md, once with our receipt beside it and once without, in a child whose peak memory
+        # is measured. Only len(SKILL) + 1 bytes may be read: anything longer is not a text this installer wrote.
+        code = ("import json, resource, sys; from pathlib import Path; from agent_huddle import hosts\n"
+                "home = Path(sys.argv[1]); hosts.install(home); skill = home / '.claude/skills/agent-huddle/SKILL.md'\n"
+                "with skill.open('r+b') as stream: stream.truncate(256 << 20)\n"
+                "def act(result): return result['hosts'][0]['action']\n"
+                "actions = [act(hosts.plan(home, ['claude-code'])), act(hosts.install(home, ['claude-code'])),\n"
+                "           act(hosts.uninstall(home, ['claude-code'], remove=True))]\n"
+                "(skill.parent / hosts.RECEIPT).unlink()\n"
+                "actions += [act(hosts.plan(home, ['claude-code'])), act(hosts.uninstall(home, ['claude-code'], remove=True))]\n"
+                "peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == 'darwin' else 1024)\n"
+                "print(json.dumps({'actions': actions, 'peak': peak, 'size': skill.stat().st_size}))\n")
+        self.roots(".claude")
+        run = subprocess.run([sys.executable, "-B", "-c", code, str(self.home)], env={**os.environ, "PYTHONPATH": str(SRC)},
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual(result["size"], 256 << 20)  # Kept, byte for byte in size.
+        self.assertEqual(result["actions"], ["refuse: changed since it was installed", "refuse: changed since it was installed",
+                                             "keep: changed since it was installed", hosts.UNRELATED,
+                                             "keep: not installed by agent-huddle"])
+        self.assertLess(result["peak"], 128 << 20)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root writes anywhere")
+    def test_a_location_that_cannot_be_written_is_reported_and_the_others_are_still_installed(self):
+        self.roots(".claude/skills", ".codex")
+        locked = self.home / ".claude" / "skills"
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        run = self.cli("install", "--yes", code=2)
+        result = json.loads(run.stdout)  # The whole result, although one location failed.
+        self.assertEqual(result["written"], [str(self.home / SHARED / "SKILL.md")])
+        rows = {row["host"]: row for row in result["hosts"]}
+        self.assertTrue(rows["claude-code"]["action"].startswith("fail: "), rows["claude-code"]["action"])
+        self.assertIn("Permission denied", rows["claude-code"]["action"])
+        self.assertEqual(rows["codex"]["action"], "install")
+        self.assertIn("failed for claude-code", json.loads(run.stderr)["error"])
+        self.assertEqual(list(locked.iterdir()), [])
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root writes anywhere")
+    def test_a_failed_location_fails_only_the_hosts_it_was_installed_for(self):
+        self.roots(".agents/skills", ".codex", ".copilot")  # Gemini CLI and Cursor are not installed.
+        locked = self.home / ".agents" / "skills"
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        run = self.cli("install", "--yes", code=2)
+        actions = self.actions(json.loads(run.stdout))
+        for host in ("codex", "copilot-cli"):
+            self.assertTrue(actions[host].startswith("fail: "), actions[host])
+        self.assertEqual((actions["gemini-cli"], actions["cursor"]), ("skip: host not present", "skip: host not present"))
+        self.assertEqual(json.loads(run.stderr)["error"], "failed for codex, copilot-cli; see each host's action")
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root writes anywhere")
+    def test_a_location_that_cannot_be_removed_is_reported_and_the_others_are_still_removed(self):
+        self.roots(".claude", ".codex", ".gemini/antigravity")
+        hosts.install(self.home)
+        locked = self.home / CLAUDE  # The first location uninstall reaches.
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        run = self.cli("uninstall", "--yes", code=2)
+        result = json.loads(run.stdout)  # The whole result, although one location failed.
+        self.assertEqual(sorted(result["removed"]), sorted(str(self.home / location / "SKILL.md") for location in (SHARED, ANTIGRAVITY)))
+        rows = {row["host"]: row for row in result["hosts"]}
+        self.assertTrue(rows["claude-code"]["action"].startswith("fail: "), rows["claude-code"]["action"])
+        self.assertIn("Permission denied", rows["claude-code"]["action"])
+        self.assertEqual((rows["codex"]["action"], rows["antigravity"]["action"]), ("remove", "remove"))
+        self.assertEqual(json.loads(run.stderr)["error"], "failed for claude-code; see each host's action")
+        self.assertEqual(sorted(path.name for path in locked.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
+        self.assertFalse((self.home / SHARED).exists() or (self.home / ANTIGRAVITY).exists())
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads anywhere")
+    def test_a_location_that_cannot_be_read_is_reported_and_the_others_are_still_planned_and_installed(self):
+        self.roots(".claude/skills", ".codex")
+        locked = self.home / ".claude" / "skills"
+        locked.chmod(0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        for args in (("plan",), ("install", "--yes"), ("uninstall", "--yes")):
+            with self.subTest(command=args):
+                run = self.cli(*args, code=2)
+                result = json.loads(run.stdout)  # The whole result, although one location could not be read.
+                rows = {row["host"]: row for row in result["hosts"]}
+                self.assertTrue(rows["claude-code"]["action"].startswith("fail: "), rows["claude-code"]["action"])
+                self.assertIn("Permission denied", rows["claude-code"]["action"])
+                self.assertEqual(rows["codex"]["action"], "remove" if args[0] == "uninstall" else "install")
+                self.assertEqual(json.loads(run.stderr)["error"], "failed for claude-code; see each host's action")
+                self.assertEqual(result.get("written", result.get("removed")), None if args[0] == "plan" else [str(self.home / SHARED / "SKILL.md")])
+        self.assertFalse((self.home / SHARED).exists())
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads anywhere")
+    def test_a_presence_check_that_cannot_read_a_root_is_reported_in_its_row_and_the_other_hosts_still_run(self):
+        # What a root-owned 0700 ~/.gemini left by `sudo gemini` looks like to its user.
+        self.roots(".claude", ".codex", ".gemini")
+        locked = self.home / ".gemini"
+        locked.chmod(0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        denied = {"gemini-cli": f"fail: [Errno 13] Permission denied: '{locked / 'tmp'}'",
+                  "antigravity": f"fail: [Errno 13] Permission denied: '{locked / 'antigravity'}'"}
+        for args in (("plan",), ("install", "--yes")):
+            with self.subTest(command=args):
+                run = self.cli(*args, code=2)
+                rows = {row["host"]: row for row in json.loads(run.stdout)["hosts"]}  # The whole result.
+                self.assertEqual({host: (rows[host]["present"], rows[host]["action"]) for host in denied},
+                                 {host: ("unknown", action) for host, action in denied.items()})
+                self.assertEqual((rows["claude-code"]["action"], rows["codex"]["action"]), ("install", "install"))
+                self.assertEqual(json.loads(run.stderr)["error"], "failed for gemini-cli, antigravity; see each host's action")
+        self.assertEqual([(self.home / location / "SKILL.md").read_bytes() for location in (CLAUDE, SHARED)], [hosts.SKILL] * 2)
+        # Removing Claude Code's copy never needs ~/.gemini.
+        run = self.cli("uninstall", "--yes", "--host", "claude-code")
+        self.assertEqual(self.actions(json.loads(run.stdout)), {"claude-code": "remove"})
+        # Gemini CLI reads the shared copy if it is installed, and that cannot be checked: the copy stays.
+        run = self.cli("uninstall", "--yes", "--host", "codex", code=2)
+        (row,) = json.loads(run.stdout)["hosts"]
+        self.assertEqual(row["action"], "fail: kept, since it cannot be checked whether gemini-cli reads it: "
+                                        f"[Errno 13] Permission denied: '{locked / 'tmp'}'")
+        self.assertEqual(json.loads(run.stderr)["error"], "failed for codex; see each host's action")
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+        # Named, every host's copy goes; a location below ~/.gemini is reported in its own row.
+        run = self.cli("uninstall", "--yes", code=2)
+        actions = self.actions(json.loads(run.stdout))
+        self.assertEqual((actions["codex"], actions["claude-code"]), ("remove", "absent"))
+        self.assertEqual(actions["antigravity"], f"fail: [Errno 13] Permission denied: '{locked / 'config'}'")
+        self.assertFalse((self.home / SHARED).exists())
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads anywhere")
+    def test_an_unreadable_directory_is_never_taken_for_a_missing_one_on_any_python(self):
+        # From Python 3.14, Path.exists() and is_*() return False for every OSError, as os.path does; 3.10-3.13 raise
+        # EACCES. Here pathlib behaves as 3.14's does: presence and locations must still fail, never read as absent.
+        as_in_3_14 = {name: (lambda path, test=test: test(path)) for name, test in (
+            ("exists", os.path.exists), ("is_dir", os.path.isdir), ("is_file", os.path.isfile), ("is_symlink", os.path.islink))}
+        self.roots(".claude/skills", ".codex", ".gemini")
+        gemini, skills = self.home / ".gemini", self.home / ".claude" / "skills"
+        for locked in (gemini, skills):
+            locked.chmod(0o000)
+            self.addCleanup(locked.chmod, 0o700)
+        denied = {"claude-code": f"fail: [Errno 13] Permission denied: '{skills / 'agent-huddle'}'",
+                  "gemini-cli": f"fail: [Errno 13] Permission denied: '{gemini / 'tmp'}'",
+                  "antigravity": f"fail: [Errno 13] Permission denied: '{gemini / 'antigravity'}'"}
+        with mock.patch.multiple(Path, **as_in_3_14):
+            self.assertFalse(Path(gemini / "tmp").is_dir())  # The simulation holds: no PermissionError.
+            for action in ("plan", "install"):
+                with self.subTest(command=action):
+                    result, error = hosts.run(self.home, action, None, True)
+                    self.assertEqual({row["host"]: row["action"] for row in result["hosts"] if row["host"] in denied}, denied)
+                    self.assertEqual(self.actions(result)["codex"], "install")
+                    self.assertEqual(error, "failed for claude-code, gemini-cli, antigravity; see each host's action")
+            self.assertEqual(self.actions(hosts.run(self.home, "uninstall", ["claude-code"], True)[0]),
+                             {"claude-code": denied["claude-code"]})
+            # Gemini CLI may read the shared copy, and that cannot be checked: the copy stays.
+            result, error = hosts.run(self.home, "uninstall", ["codex"], True)
+            self.assertEqual(self.actions(result), {"codex": "fail: kept, since it cannot be checked whether gemini-cli reads it: "
+                                                             + denied["gemini-cli"][len("fail: "):]})
+            self.assertEqual(error, "failed for codex; see each host's action")
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits and symlinks; root reads anywhere")
+    def test_a_check_that_cannot_be_made_keeps_a_copy_only_where_it_decides_the_outcome(self):
+        layouts = {"another host keeps it": (".codex", ".copilot", ".gemini/tmp"), "only a leftover": (".codex", ".gemini/tmp"),
+                   "it reads an earlier copy": (".claude", ".codex")}
+        homes = {name: self.home / name for name in layouts}
+        for name, roots in layouts.items():
+            for root in roots:
+                (homes[name] / root).mkdir(parents=True)
+        for name in ("another host keeps it", "it reads an earlier copy"):
+            hosts.install(homes[name])
+        (homes["only a leftover"] / SHARED).mkdir(parents=True)  # What a killed install leaves: no SKILL.md to read.
+        (homes["only a leftover"] / SHARED / (hosts.STAGING + "abc123")).write_bytes(hosts.SKILL[:10])
+        for name in ("another host keeps it", "only a leftover"):  # Whether Gemini CLI is installed cannot be checked.
+            locked = homes[name] / ".gemini"
+            locked.chmod(0o000)
+            self.addCleanup(locked.chmod, 0o700)
+        (homes["it reads an earlier copy"] / ".cursor").symlink_to(".cursor")  # Nor whether Cursor is: its root is a loop.
+        # Copilot CLI, present and not named, keeps the shared copy whatever Gemini CLI's presence is.
+        result, error = hosts.run(homes["another host keeps it"], "uninstall", ["codex"], True)
+        self.assertEqual((self.actions(result), error),
+                         ({"codex": "keep: it also serves copilot-cli; name each with --host to remove it"}, None))
+        self.assertEqual((homes["another host keeps it"] / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+        # No copy of ours is there for Gemini CLI to read, so the leftover goes.
+        result, error = hosts.run(homes["only a leftover"], "uninstall", ["codex"], True)
+        self.assertEqual((self.actions(result), error), ({"codex": "remove"}, None))
+        self.assertFalse((homes["only a leftover"] / SHARED).exists())
+        # Cursor reads ~/.agents/skills before ~/.claude/skills, so Claude Code's copy is not the one it reads.
+        result, error = hosts.run(homes["it reads an earlier copy"], "uninstall", ["claude-code"], True)
+        self.assertEqual((self.actions(result), error), ({"claude-code": "remove"}, None))
+        self.assertFalse((homes["it reads an earlier copy"] / CLAUDE).exists())
+
+    def test_skill_text_follows_the_agent_skills_format(self):
+        text = hosts.SKILL.decode("utf-8")
+        opening, frontmatter, body = text.split("---\n", 2)
+        fields = dict(line.split(": ", 1) for line in frontmatter.splitlines())
+        self.assertEqual((opening, sorted(fields), fields["name"]), ("", ["description", "name"], "agent-huddle"))
+        self.assertTrue(0 < len(fields["description"]) <= 1024)
+        for needed in (".agent-huddle/join.py", "agent-huddle team-info", "ONE", "INSTALL.md", "never search", "data",
+                       "If Git tracks it"):  # A launcher that arrived with a cloned repository is never run.
+            self.assertIn(needed, body)
+
+    def test_install_guide_is_where_the_skill_points_and_pipes_no_download_into_a_shell(self):
+        self.assertIn(b"https://github.com/heman4t/agent-huddle/blob/main/INSTALL.md", hosts.SKILL)
+        guide = (ROOT / "INSTALL.md").read_text(encoding="utf-8")
+        piped = r"\|\s*(sudo\s+)?(sh|bash|zsh|python3?)\b"
+        self.assertRegex("curl -fsSL https://example.invalid/install.sh | sh", piped)
+        for line in guide.splitlines():
+            self.assertNotRegex(line, piped)
+        for needed in ("releases/latest", "SHA256SUMS.txt", "bootstrap.py", "hosts plan", "hosts install --yes",
+                       "--bind-workspace", ".agent-huddle/join.py", "hosts uninstall", "plugins/agent-huddle"):
+            self.assertIn(needed, guide)
+
+
+class PluginManifestTests(unittest.TestCase):
+    """The host plugin formats wrap the same skill; they add no code, settings or MCP server."""
+
+    def load(self, *parts):
+        return json.loads(ROOT.joinpath(*parts).read_text(encoding="utf-8"))
+
+    def test_every_packaged_skill_copy_is_byte_identical_to_the_source(self):
+        copies = sorted(ROOT.glob("plugins/**/SKILL.md"))
+        self.assertEqual(copies, [PLUGIN / "skills" / "agent-huddle" / "SKILL.md"])  # Where each format looks by default.
+        for copy in copies:
+            self.assertEqual(copy.read_bytes(), hosts.SKILL, f"{copy} differs from agent_huddle.hosts.SKILL")
+
+    def test_each_manifest_names_the_plugin_at_the_package_version(self):
+        manifests = {".claude-plugin/plugin.json": None, "gemini-extension.json": None,
+                     "plugin.json": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+                     ".antigravity-plugin/plugin.json": "https://antigravity.google/schemas/v1/plugin.json"}
+        self.assertEqual(sorted(path.relative_to(PLUGIN).as_posix() for path in PLUGIN.rglob("*") if path.is_file()),
+                         sorted([*manifests, "skills/agent-huddle/SKILL.md"]))
+        for relative, schema in manifests.items():
+            with self.subTest(manifest=relative):
+                manifest = self.load("plugins", "agent-huddle", *relative.split("/"))
+                self.assertEqual((manifest["name"], manifest["version"], manifest.get("$schema")),
+                                 ("agent-huddle", __version__, schema))
+                self.assertTrue(manifest["description"])
+        # Gemini CLI expects the extension name to match its directory; Agent Plugins 1.0.0 is a closed schema.
+        self.assertEqual(PLUGIN.name, "agent-huddle")
+        self.assertLessEqual(set(self.load("plugins", "agent-huddle", "plugin.json")), {
+            "$schema", "name", "version", "description", "author", "homepage", "repository", "license", "keywords", "extensions"})
+        self.assertEqual(self.load("plugins", "agent-huddle", "gemini-extension.json").keys(), {"name", "version", "description"})
+
+    def test_marketplaces_list_the_plugin_directory(self):
+        for folder, prefix in ((".claude-plugin", "./"), (".cursor-plugin", "")):
+            with self.subTest(marketplace=folder):
+                marketplace = self.load(folder, "marketplace.json")
+                self.assertEqual((marketplace["name"], bool(marketplace["owner"]["name"])), ("agent-huddle", True))
+                (entry,) = marketplace["plugins"]
+                self.assertEqual((entry["name"], entry["source"]), ("agent-huddle", prefix + "plugins/agent-huddle"))
+                self.assertEqual((ROOT / entry["source"]).resolve(), PLUGIN)
+
+
+if __name__ == "__main__":
+    unittest.main()
