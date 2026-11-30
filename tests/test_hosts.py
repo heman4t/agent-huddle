@@ -428,6 +428,19 @@ class HostsTests(unittest.TestCase):
         self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root writes anywhere")
+    def test_a_failed_location_fails_only_the_hosts_it_was_installed_for(self):
+        self.roots(".agents/skills", ".codex", ".copilot")  # Gemini CLI and Cursor are not installed.
+        locked = self.home / ".agents" / "skills"
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        run = self.cli("install", "--yes", code=2)
+        actions = self.actions(json.loads(run.stdout))
+        for host in ("codex", "copilot-cli"):
+            self.assertTrue(actions[host].startswith("fail: "), actions[host])
+        self.assertEqual((actions["gemini-cli"], actions["cursor"]), ("skip: host not present", "skip: host not present"))
+        self.assertEqual(json.loads(run.stderr)["error"], "failed for codex, copilot-cli; see each host's action")
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root writes anywhere")
     def test_a_location_that_cannot_be_removed_is_reported_and_the_others_are_still_removed(self):
         self.roots(".claude", ".codex", ".gemini/antigravity")
         hosts.install(self.home)

@@ -263,9 +263,11 @@ def install(home: Path, names=None) -> dict:
     written, failed = [], {}
     for row in result["hosts"]:
         file = Path(row["skill_file"])
+        if row["action"] not in ("install", "update"):  # Absent, unknown, refused or unreadable: nothing to write.
+            continue
         if str(file) in failed:  # Another host's row for this location already failed.
             row["action"] = failed[str(file)]
-        elif row["action"] in ("install", "update") and str(file) not in written:
+        elif str(file) not in written:
             try:
                 _write(home, file, SKILL)  # The skill first: our exact text without a receipt is completed by a rerun.
                 receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}

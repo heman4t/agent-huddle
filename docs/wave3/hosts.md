@@ -61,7 +61,9 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   from `~/.claude/skills` when only Claude Code needs a copy, or when our copy is already there.
 - When a location is refused, or writing it fails with an operating-system error (its row says
   `fail: ` and the error), the others are still installed, the whole result is printed on stdout
-  and the command exits 2. `uninstall --yes` does the same when removing a location fails: the
+  and the command exits 2. Only the rows of hosts that location was being installed for say
+  `fail: ` and are named on stderr; a host that is not present keeps `skip: host not present`
+  although its row names the same location. `uninstall --yes` does the same when removing a location fails: the
   others are still removed, the failed row says `fail: ` and the error, and it exits 2.
 - A location that cannot even be read (for example `~/.claude/skills` with mode 000) gets a
   `fail: ` row in `plan`, `install` and `uninstall`; every other location is planned, installed or
