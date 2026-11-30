@@ -62,8 +62,10 @@ def _refuse_unsafe(path: Path) -> None:
             _owned(part, "the notices --cooldown state directory")
 
 
-def due(path: Path, marker: int, cooldown: float, now: float) -> bool:
-    """Print unless the last printed line already covered this marker and is younger than the cooldown.
+def due(path: Path, marker: list[int], cooldown: float, now: float) -> bool:
+    """Print unless the last printed line had this same marker and is younger than the cooldown.
+
+    The marker is [st_dev, st_ino, rowid]: the database file's identity and the seat's newest message.
 
     A missing file means never printed. An unreadable, malformed or oversized one is due too, and so is
     anything but a regular file (a FIFO is never waited on): when in doubt the hook speaks, and record()
@@ -82,12 +84,15 @@ def due(path: Path, marker: int, cooldown: float, now: float) -> bool:
     if not isinstance(value, dict) or set(value) != {"marker", "printed_at"}:
         return True
     last, printed_at = value["marker"], value["printed_at"]
-    if type(last) is not int or type(printed_at) not in (int, float) or not math.isfinite(printed_at):
+    if type(last) is not list or any(type(n) is not int for n in last):
         return True
-    return marker > last or not 0 <= now - printed_at < cooldown
+    if type(printed_at) not in (int, float) or not math.isfinite(printed_at):
+        return True
+    # Any difference is new: a later arrival, or another store (restored or re-created) at the same path.
+    return marker != last or not 0 <= now - printed_at < cooldown
 
 
-def record(path: Path, marker: int, printed_at: float) -> None:
+def record(path: Path, marker: list[int], printed_at: float) -> None:
     """Remember a printed line: a temporary file in the same private directory, then os.replace."""
     for directory in (path.parent.parent, path.parent):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)

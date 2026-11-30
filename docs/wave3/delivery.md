@@ -57,10 +57,17 @@ printed line, or at least N seconds have passed since it. Otherwise nothing is p
 
 - `N` must be greater than zero and at most 86,400 (24 hours), and `--cooldown` is valid only with `--text`.
   Both refusals happen before the mailbox is opened, so a mistyped hook creates no store.
-- "New" is judged by a value the store assigns: the SQLite `rowid` of the newest open message addressed to the
-  seat. Rows are never deleted (retirement only empties a body), so a later arrival always has a larger rowid.
-  Sender-chosen text (ids, bodies) and sender-process times (`created_at`) play no part. An idempotent retry of
-  the same message adds no row and is not new. Finishing the newest message is not an arrival either.
+- "New" is judged by values the store and the file system assign, never by sender-chosen text (ids, bodies) or
+  sender-process times (`created_at`). The marker is `[st_dev, st_ino, rowid]`: the identity of
+  `mailbox.sqlite3` and the SQLite `rowid` of the newest message ever addressed to the seat, in any state. Any
+  difference from the remembered marker counts as new.
+  - Rows are never deleted (retirement only empties a body), so within one database the rowid changes only when
+    mail arrives. An idempotent retry of the same message adds no row and is not new. Finishing a message is not
+    an arrival either: the newest row stays the newest.
+  - A store restored from `backup` or re-created at the same path starts its rowids again. Its database file is
+    another file (another `st_ino`), and its rowid may also be lower than the remembered one; either difference
+    makes the line speak at once instead of holding it back for up to the cooldown.
+  - The state file still holds no path or name: the identity is two numbers.
 - The marker is read before the listing, so a message that arrives between the two reads is counted in this line
   and announced again on the next call (when in doubt, the hook speaks).
 - The line is printed first and the state written after. If writing fails, the line was still delivered; the
@@ -107,7 +114,23 @@ already said is that user's business.
 - `agent-huddle/` and `notices/` are created 0700, the file 0600. Writes are atomic: a temporary file in the same
   directory, then `os.replace`.
 - Content is the announced marker and the time it was printed, nothing else (no body, sender, session or path):
-  `{"marker": 1, "printed_at": 1796047353.9878662}`.
+  `{"marker": [16777234, 230370566, 3], "printed_at": 1796049617.489273}`.
+- A restored store speaks at once (captured; the backup was taken of the empty store):
+
+  ```text
+  $ agent-huddle --root ./mail backup --out ./snap                       -> {"verified": true, ...}
+  (sent m1, m2, m3)
+  $ agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 900
+  agent-huddle: 3 open messages for reviewer (3 queued); read them with the inbox command
+  state: {"marker": [16777234, 230370566, 3], "printed_at": 1796049617.489273}
+  $ rm -r mail && cp -Rp snap mail
+  (sent "fresh": rowid 1)
+  $ agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 900
+  agent-huddle: 1 open message for reviewer (1 queued); read it with the inbox command
+  $ agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 900
+  exit=0                                                                  (nothing: same marker, inside the window)
+  state: {"marker": [16777234, 230370586, 1], "printed_at": 1796049617.61919}
+  ```
 - A missing file means "never printed". An unreadable, malformed or oversized (over 256 bytes) file, or one whose
   time lies in the future, makes the line print, and the file is rewritten.
 - The file is opened with `O_NOFOLLOW | O_NONBLOCK` and checked with `fstat`. Anything that is not a regular file
@@ -177,6 +200,14 @@ refusals, due/record rules, unreadable and malformed state, 0600/0700 modes, ato
 on failure; one Windows-only location test that is skipped elsewhere). All `HuddleTests` subprocesses now run with
 a temporary `XDG_STATE_HOME`. Seven mutations of the new code (comparison, size limit, clock check, symlink
 refusal, root check, rowid marker, `--text` requirement) were each killed by these tests.
+
+Round-3 review fixes added: `test_notices_cooldown_treats_a_restored_or_recreated_store_as_new` (the project's own
+`backup` restored at the same path, then a re-created database file with the same rowid) and a FIFO at the state
+path inside `test_unusable_cooldown_state_speaks_and_is_rewritten_but_a_symlink_is_refused` (both
+`tests/test_huddle.py`); `test_a_case_variant_of_the_root_is_still_the_root` (skipped on a case-sensitive file
+system), `test_a_state_directory_another_account_owns_or_may_write_is_refused` and the
+`[st_dev, st_ino, rowid]` rules in `test_due_unless_the_same_marker_was_said_inside_the_cooldown`
+(`tests/test_notice_state.py`). Each was seen to fail before its fix.
 
 **Finding outside this lane.** `notices` is not strictly read-only on the store today, and was not in 0.4.0 either:
 it opens the store through `Mailbox()`, which creates a missing store and runs the 24-hour retention pass

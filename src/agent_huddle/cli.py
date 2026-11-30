@@ -243,16 +243,17 @@ class Mailbox(ChannelStore):
                  "age_seconds": max(0, math.floor(now - m.created_at)), "expired": now >= m.expires_at}
                 for m in self.inbox(project, agent)]
 
-    def newest_open(self, project: str, agent: str) -> int:
-        """Store-assigned rowid of the seat's newest open message, 0 without one.
+    def newest_arrival(self, project: str, agent: str) -> int:
+        """Store-assigned rowid of the newest message ever addressed to the seat, 0 without one.
 
-        Rows are never deleted (retirement only empties a body), so a later arrival always has a
-        larger rowid: "new mail" is judged by the store, never by sender-supplied text or times.
+        Rows are never deleted (retirement only empties a body), so within one database this changes
+        only when mail arrives, never when it finishes: "new mail" is judged by the store, never by
+        sender-supplied text or times. A restored or re-created store starts again; callers pair this
+        with the database file's identity.
         """
         validate_route(self.routes, project, agent)
         return self.db.execute(
-            """SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE project = ? AND recipient = ?
-               AND state NOT IN ('completed', 'failed') AND body != ''""",
+            "SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE project = ? AND recipient = ?",
             (project, agent),
         ).fetchone()[0]
 
@@ -579,7 +580,10 @@ def main() -> int:
         elif args.command == "notices":
             from .notice_state import due, record
             # Marker first: a message arriving before the listing is counted now and announced again next time.
-            marker = None if args.cooldown is None else mailbox.newest_open(args.project, args.agent)
+            marker = None
+            if args.cooldown is not None:  # The file's identity too: a store restored at the same path is new.
+                store = os.stat(args.root / "mailbox.sqlite3")
+                marker = [store.st_dev, store.st_ino, mailbox.newest_arrival(args.project, args.agent)]
             notices = mailbox.inbox_notices(args.project, args.agent)
             now = time.time()
             if not args.text:

@@ -62,34 +62,36 @@ class NoticeStateTests(unittest.TestCase):
             with self.assertRaisesRegex(ProtocolError, "LOCALAPPDATA"):
                 self.path()
 
-    def test_due_unless_nothing_newer_arrived_inside_the_cooldown(self):
+    def test_due_unless_the_same_marker_was_said_inside_the_cooldown(self):
         path = self.path()
-        self.assertTrue(due(path, 5, 300, 1000.0))  # never printed
-        record(path, 5, 1000.0)
-        self.assertEqual(json.loads(path.read_text()), {"marker": 5, "printed_at": 1000.0})
-        self.assertFalse(due(path, 5, 300, 1000.0))
-        self.assertFalse(due(path, 4, 300, 1299.0))  # the newest open message finished: not an arrival
-        self.assertTrue(due(path, 6, 300, 1000.0))  # a newer store marker
-        self.assertTrue(due(path, 5, 300, 1300.0))  # the window has passed
-        self.assertTrue(due(path, 5, 300, 999.0))  # a clock that went back: when in doubt, speak
+        self.assertTrue(due(path, [7, 9, 5], 300, 1000.0))  # never printed
+        record(path, [7, 9, 5], 1000.0)
+        self.assertEqual(json.loads(path.read_text()), {"marker": [7, 9, 5], "printed_at": 1000.0})
+        self.assertFalse(due(path, [7, 9, 5], 300, 1299.0))
+        self.assertTrue(due(path, [7, 9, 6], 300, 1000.0))  # a newer arrival
+        self.assertTrue(due(path, [7, 9, 4], 300, 1000.0))  # rowids went back: the store was replaced
+        self.assertTrue(due(path, [7, 8, 5], 300, 1000.0))  # another database file at the same path
+        self.assertTrue(due(path, [7, 9, 5], 300, 1300.0))  # the window has passed
+        self.assertTrue(due(path, [7, 9, 5], 300, 999.0))  # a clock that went back: when in doubt, speak
 
     def test_unusable_state_is_due_and_record_rewrites_it(self):
-        path = self.path()
-        record(path, 1, 1.0)
+        path, marker = self.path(), [7, 9, 1]
+        record(path, marker, 1.0)
         valid = path.read_bytes()
-        for content in (b"", b"not json", b"\xff\xfe", b"[]", b'{"marker": 1}', b'{"marker": true, "printed_at": 1}',
-                        b'{"marker": 1, "printed_at": NaN}', b'{"marker": 1, "printed_at": "1"}',
-                        b'{"marker": 1, "printed_at": 1, "extra": 2}', valid + b" " * 300):
+        for content in (b"", b"not json", b"\xff\xfe", b"[]", b'{"marker": [7, 9, 1]}', b'{"marker": 1, "printed_at": 1}',
+                        b'{"marker": [7, 9, true], "printed_at": 1}', b'{"marker": [7, 9, 1], "printed_at": NaN}',
+                        b'{"marker": [7, 9, 1], "printed_at": "1"}', b'{"marker": [7, 9, 1], "printed_at": 1, "extra": 2}',
+                        valid + b" " * 300):
             with self.subTest(content=content[:40]):
                 path.write_bytes(content)
-                self.assertTrue(due(path, 1, 300, 1.0))
-                record(path, 1, 1.0)
-                self.assertFalse(due(path, 1, 300, 1.0))
+                self.assertTrue(due(path, marker, 300, 1.0))
+                record(path, marker, 1.0)
+                self.assertFalse(due(path, marker, 300, 1.0))
         if os.name != "nt" and os.geteuid() != 0:
             path.chmod(0)
-            self.assertTrue(due(path, 1, 300, 1.0))  # unreadable
-            record(path, 1, 1.0)
-            self.assertFalse(due(path, 1, 300, 1.0))
+            self.assertTrue(due(path, marker, 300, 1.0))  # unreadable
+            record(path, marker, 1.0)
+            self.assertFalse(due(path, marker, 300, 1.0))
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_record_is_private_and_atomic(self):

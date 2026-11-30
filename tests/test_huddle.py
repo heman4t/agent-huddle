@@ -6,6 +6,7 @@ import os
 import pathlib
 from contextlib import closing
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -424,6 +425,25 @@ class HuddleTests(unittest.TestCase):
         state.write_text(json.dumps({**remembered, "printed_at": time.time() - 301}))
         self.assertEqual(self.notices_text("claude", *cool), (0, one, ""))  # the window has passed
         self.assertEqual(self.notices_text("claude", *cool), quiet)
+
+    def test_notices_cooldown_treats_a_restored_or_recreated_store_as_new(self):
+        one = "agent-huddle: 1 open message for claude (1 queued); read it with the inbox command\n"
+        cool = ("--cooldown", "900")
+        self.run_cli("init")
+        snapshot = pathlib.Path(self.tmp.name) / "snapshot"
+        self.assertTrue(self.run_cli("backup", "--out", str(snapshot))["verified"])  # an empty store
+        for ident in ("m1", "m2", "m3"):
+            self.send(ident)
+        self.assertEqual(self.notices_text("claude", *cool)[1].count("\n"), 1)  # remembers rowid 3
+        shutil.rmtree(self.root)
+        shutil.copytree(snapshot, self.root)  # restored at the same path: rowids start again
+        self.send("fresh")  # rowid 1, below the remembered 3
+        self.assertEqual(self.notices_text("claude", *cool), (0, one, ""))
+        self.assertEqual(self.notices_text("claude", *cool), (0, "", ""))
+        # Re-created at the same path with the same rowid; the old file is kept, so its inode cannot be reused.
+        (self.root / "mailbox.sqlite3").rename(pathlib.Path(self.tmp.name) / "old.sqlite3")
+        self.send("again")
+        self.assertEqual(self.notices_text("claude", *cool), (0, one, ""))
 
     def test_notices_cooldown_never_writes_the_store_or_under_its_root(self):
         self.send("one")
