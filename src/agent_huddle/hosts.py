@@ -68,6 +68,9 @@ sending messages.
 
 Do not edit host settings, register an MCP server or install a background service as a side effect.
 """
+# Bytes read from an existing SKILL.md: the longest text any release installed, plus one. A longer file matches no
+# receipt and is not ours unchanged, so it is never read whole. A release that shortens SKILL keeps the old length.
+READ_LIMIT = len(SKILL) + 1
 
 # host: (its own directory under the home directory, the user-level skill directories it reads).
 # A host is served from the first directory, unless another it reads is being installed anyway.
@@ -174,6 +177,12 @@ def _recorded(directory):
     return digest if isinstance(digest, str) and value == {"package": NAME, "schema": 1, "sha256": digest} else None
 
 
+def _head(file):
+    """At most READ_LIMIT bytes: enough to tell any text this installer wrote from everything else."""
+    with file.open("rb") as stream:
+        return stream.read(READ_LIMIT)
+
+
 def _leftovers(directory):
     """Files staged by a run that was killed before it could rename or delete them."""
     return [entry for entry in directory.iterdir() if entry.name.startswith(STAGING)] if directory.is_dir() else []
@@ -189,7 +198,7 @@ def _install_action(home, skills):
         others = directory.is_dir() and any(entry.name != RECEIPT and not entry.name.startswith(STAGING)
                                             for entry in directory.iterdir())
         return UNRELATED if others else "install"
-    data, recorded = file.read_bytes(), _recorded(directory)
+    data, recorded = _head(file), _recorded(directory)
     if data == SKILL:  # Ours already; without its receipt an earlier install was interrupted.
         return "unchanged" if recorded == _digest(SKILL) else "install"
     if recorded is None:
@@ -205,7 +214,7 @@ def _uninstall_action(home, skills):
     file, recorded = directory / "SKILL.md", _recorded(directory)
     if recorded is None:
         return "keep: not installed by agent-huddle" if file.exists() else "remove" if _leftovers(directory) else "absent"
-    if file.exists() and _digest(file.read_bytes()) != recorded:
+    if file.exists() and _digest(_head(file)) != recorded:
         return "keep: changed since it was installed"
     return "remove"
 

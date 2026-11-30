@@ -347,6 +347,31 @@ class HostsTests(unittest.TestCase):
         self.assertIn("refused", json.loads(run.stderr)["error"])
         self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), b"someone else's\n")
 
+    @unittest.skipIf(os.name == "nt", "the resource module is POSIX only")
+    def test_a_large_existing_skill_file_is_never_read_whole(self):
+        # A 256 MiB sparse SKILL.md, once with our receipt beside it and once without, in a child whose peak memory
+        # is measured. Only len(SKILL) + 1 bytes may be read: anything longer is not a text this installer wrote.
+        code = ("import json, resource, sys; from pathlib import Path; from agent_huddle import hosts\n"
+                "home = Path(sys.argv[1]); hosts.install(home); skill = home / '.claude/skills/agent-huddle/SKILL.md'\n"
+                "with skill.open('r+b') as stream: stream.truncate(256 << 20)\n"
+                "def act(result): return result['hosts'][0]['action']\n"
+                "actions = [act(hosts.plan(home, ['claude-code'])), act(hosts.install(home, ['claude-code'])),\n"
+                "           act(hosts.uninstall(home, ['claude-code'], remove=True))]\n"
+                "(skill.parent / hosts.RECEIPT).unlink()\n"
+                "actions += [act(hosts.plan(home, ['claude-code'])), act(hosts.uninstall(home, ['claude-code'], remove=True))]\n"
+                "peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == 'darwin' else 1024)\n"
+                "print(json.dumps({'actions': actions, 'peak': peak, 'size': skill.stat().st_size}))\n")
+        self.roots(".claude")
+        run = subprocess.run([sys.executable, "-B", "-c", code, str(self.home)], env={**os.environ, "PYTHONPATH": str(SRC)},
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual(result["size"], 256 << 20)  # Kept, byte for byte in size.
+        self.assertEqual(result["actions"], ["refuse: changed since it was installed", "refuse: changed since it was installed",
+                                             "keep: changed since it was installed", hosts.UNRELATED,
+                                             "keep: not installed by agent-huddle"])
+        self.assertLess(result["peak"], 128 << 20)
+
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root writes anywhere")
     def test_a_location_that_cannot_be_written_is_reported_and_the_others_are_still_installed(self):
         self.roots(".claude/skills", ".codex")

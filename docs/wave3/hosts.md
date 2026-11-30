@@ -49,6 +49,9 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   was edited is refused as "changed since it was installed".
 - `install` is idempotent. It replaces only a file whose bytes still match its receipt (`update`),
   which is how a later release replaces this release's text.
+- An existing `SKILL.md` is read only up to `hosts.READ_LIMIT`, the skill's length plus one byte; a
+  longer file matches no receipt and is treated as edited or unrelated. A release that shortens the
+  skill must keep the earlier length in `READ_LIMIT`, or its own earlier copy would no longer match.
 - `uninstall` removes a file only while it matches its receipt and reports everything it keeps.
 - Every `plan`, `install` and `uninstall` row has `location_serves`: the hosts that read that
   location. `uninstall --host NAME` keeps a location that another present host, not named, also
