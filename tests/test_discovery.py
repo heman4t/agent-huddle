@@ -297,12 +297,14 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'nested'):
             self.discover()
 
-    def worktree(self, relative=False, name='lane'):
-        """Hand-build a linked worktree of the project as git writes one, without running git."""
+    def worktree(self, relative=False, name='lane', inside=False):
+        """Hand-build a linked worktree of the project as git writes one, without running git.
+
+        inside puts it under the main checkout, as Claude Code's .claude/worktrees/ does (absolute links only)."""
         entry = self.project / '.git' / 'worktrees' / name
         entry.mkdir(parents=True)
         (self.project / '.git' / 'config').write_bytes(b'[core]\n\trepositoryformatversion = 0\n\tbare = false\n')
-        lane = self.base / name
+        lane = self.project / '.claude' / 'worktrees' / name if inside else self.base / name
         (lane / 'src').mkdir(parents=True)
         pointer, backlink = ((f'../{self.project.name}/.git/worktrees/{name}', f'../../../../{name}/.git') if relative
                              else (str(entry), str(lane / '.git')))
@@ -642,6 +644,27 @@ class DiscoveryTests(unittest.TestCase):
         (entry / 'gitdir').write_text(f'{self.base}/moved/.git\n')
         with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*backlink'):
             team_join(self.project, 'reviewer', 'broken', None, path=lane / 'manual')
+
+    def test_a_worktree_inside_the_main_checkout_routes_by_its_own_brief(self):
+        # Claude Code keeps worktrees in <checkout>/.claude/worktrees/: below the main checkout by path, yet its own tree.
+        from agent_huddle.team import team_join
+        self.bind()
+        (self.project / '.agents' / 'huddle').mkdir(parents=True)
+        (self.project / '.agents' / 'huddle' / 'brief.json').write_text(json.dumps(
+            {'version': 1, 'purpose': 'The main checkout.', 'channels': [{'name': 'docs', 'purpose': 'Main docs.', 'paths': ['.claude/**']}]}))
+        lane, _ = self.worktree(inside=True)
+        (lane / '.agents' / 'huddle').mkdir(parents=True)
+        (lane / '.agents' / 'huddle' / 'brief.json').write_text(json.dumps(
+            {'version': 1, 'purpose': 'This worktree.', 'channels': [{'name': 'docs', 'purpose': 'The docs.', 'paths': ['manual']}]}))
+        (lane / 'manual' / 'intro').mkdir(parents=True)
+        joined = team_join(self.project, 'codex', 'nested', None, path=lane / 'manual' / 'intro')
+        self.assertEqual((joined['selection'], joined['route_path'], joined['foundation']['purpose']),
+                         ('route', 'manual', 'This worktree.'))
+        # A plain folder of the main checkout is still routed by the main checkout's brief.
+        (self.project / '.claude' / 'notes').mkdir(parents=True)
+        joined = team_join(self.project, 'reviewer', 'main-place', None, path=self.project / '.claude' / 'notes')
+        self.assertEqual((joined['selection'], joined['route_path'], joined['foundation']['purpose']),
+                         ('route', '.claude/**', 'The main checkout.'))
 
     @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
     def test_real_git_worktrees_reach_the_main_team(self):

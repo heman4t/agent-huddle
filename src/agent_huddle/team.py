@@ -9,7 +9,7 @@ import sqlite3
 from .channels import SESSION, ChannelStore, ProtocolError, channel_seats, parse_seat, roster
 from .cli import load_configuration
 from .diagnostics import _schema
-from .foundation import below, brief_directory, foundation, most_specific, routed, seated
+from .foundation import brief_directory, foundation, most_specific, routed, seated
 
 
 class _JoiningStore(ChannelStore):
@@ -45,12 +45,13 @@ def _candidates(found: dict, matched: list[str], seats: list[dict]) -> list[dict
 def team_join(workspace: Path, agent: str, session: str, channel: str | None, *, path: Path | None = None) -> dict:
     """Join the team discovered from workspace; path, where the caller works, only routes.
 
-    A launcher names its own workspace. Run in a linked worktree of that checkout, the worktree's brief applies."""
+    A launcher names its own workspace. Run in a linked worktree of that checkout, the worktree's brief applies,
+    also for a worktree kept inside the checkout's own folder (Claude Code's .claude/worktrees/)."""
     from .discovery import discover, worktree_holding
     registration = discover(workspace)
     if path is not None and "via_worktree" not in registration:
         directory = brief_directory(registration)
-        if directory is not None and below(directory, path) is None:
+        if directory is not None:
             lane = worktree_holding(directory, path)
             if lane is not None:
                 registration = {**registration, "via_worktree": str(lane)}
