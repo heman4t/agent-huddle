@@ -17,6 +17,8 @@ import venv
 
 SOURCE = Path(__file__).resolve().parents[1]
 WHEEL = "agent_huddle-0.4.0-py3-none-any.whl"
+# .agents/skills/agent-huddle/SKILL.md exactly as releases 0.3.0 and 0.4.0 wrote it into a bound workspace.
+SKILL_0_4_0 = "0f7e32901acaeec01c4ad11322a719d42573364d84b15aaa5129c7a87bf7ce58"
 
 
 class BootstrapTests(unittest.TestCase):
@@ -139,8 +141,12 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(Path(binding["launcher"]), launch.resolve())
         self.assertTrue(skill.is_file())
         self.assertIn("join.py", skill.read_text())
+        # Claude Code does not read .agents/skills, so the same skill is also where it looks.
+        claude_skill = repo / ".claude" / "skills" / "agent-huddle" / "SKILL.md"
+        self.assertEqual(claude_skill.read_bytes(), skill.read_bytes())
+        self.assertEqual((Path(binding["skill"]), Path(binding["claude_skill"])), (skill.resolve(), claude_skill.resolve()))
         self.assertTrue(agents.read_bytes().startswith(b"# Existing instructions\r\nDo not replace these bytes.\r\n"))
-        files = [launch, skill, agents, repo / "CLAUDE.md", repo / "GEMINI.md", Path(binding["team_file"])]
+        files = [launch, skill, claude_skill, agents, repo / "CLAUDE.md", repo / "GEMINI.md", Path(binding["team_file"])]
         before = [path.read_bytes() for path in files]
         self.call(*args)
         self.assertEqual(before, [path.read_bytes() for path in files])
@@ -320,3 +326,41 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(launch.read_text(), "# user-owned launcher")
         self.assertFalse((folder / "team.json").exists())
         self.assertFalse((repo / ".agents").exists())
+
+    def test_workspace_setup_refuses_a_foreign_claude_code_skill_before_binding(self):
+        repo = self.work / "foreign skill"
+        mine = repo / ".claude" / "skills" / "agent-huddle" / "SKILL.md"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("# my own skill of the same name")
+        self.assertIn("collision", self.call("--bind-workspace", str(repo), ok=False)["error"])
+        self.assertEqual(mine.read_text(), "# my own skill of the same name")
+        self.assertFalse((repo / ".agent-huddle").exists())
+        self.assertFalse((repo / ".agents").exists())
+
+    def test_rebinding_a_workspace_bound_by_0_4_0_succeeds_and_adds_the_claude_code_skill(self):
+        repo = self.work / "bound by 0.4.0"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        bootstrap = self.module()
+        args = ("--bind-workspace", str(repo), "--default-channel", "review", "--add-agent-guidance")
+        self.call(*args)
+        launch = repo / ".agent-huddle" / "join.py"
+        skill = repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md"
+        current = launch.read_bytes()
+        # Reduce the workspace to what 0.4.0 wrote: its project skill (the bytes 0.3.0 and 0.4.0 shipped), its
+        # launcher for its own interpreter, a created CLAUDE.md holding only the marked block, and no .claude skill.
+        self.assertEqual(hashlib.sha256(skill.read_bytes()).hexdigest(), SKILL_0_4_0)
+        shutil.rmtree(repo / ".claude")
+        launch.write_bytes(bootstrap.launcher_bytes(str(self.work / "runtime 0.4.0" / "envs" / ("0.4.0-" + "4" * 64) /
+                                                        ("Scripts/python.exe" if os.name == "nt" else "bin/python"))))
+        (repo / "CLAUDE.md").write_bytes(bootstrap.GUIDANCE)
+        kept = [skill, repo / "AGENTS.md", repo / "CLAUDE.md", repo / "GEMINI.md", repo / ".agent-huddle" / "team.json"]
+        before = [path.read_bytes() for path in kept]
+        binding = self.call(*args)["workspace_binding"]
+        self.assertEqual(before, [path.read_bytes() for path in kept])
+        self.assertEqual(launch.read_bytes(), current)
+        self.assertEqual(Path(binding["claude_skill"]).read_bytes(), skill.read_bytes())
+        receipt = subprocess.run([sys.executable, "-I", str(launch), "--agent", "writer", "--session", "after-upgrade"],
+                                 cwd=repo, capture_output=True, text=True, timeout=15)
+        self.assertEqual(receipt.returncode, 0, receipt.stderr)
+        self.assertIn("writer-review", receipt.stdout)

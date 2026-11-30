@@ -417,7 +417,8 @@ def bound_workspace(options, args):
 def bind_workspace(prefix, options, args, workspace):
     launcher = ".agent-huddle/join.py"
     skill = ".agents/skills/agent-huddle/SKILL.md"
-    files = [(launcher, launcher_bytes(options[0]), False), (skill, BOUND_SKILL, False)]
+    claude_skill = ".claude/skills/agent-huddle/SKILL.md"  # Claude Code does not read .agents/skills.
+    files = [(launcher, launcher_bytes(options[0]), False), (skill, BOUND_SKILL, False), (claude_skill, BOUND_SKILL, False)]
     guidance = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] if args.add_agent_guidance else []
     files.extend((name, GUIDANCE, True) for name in guidance)
     # Detect all ordinary collisions before committing the team descriptor.
@@ -435,7 +436,8 @@ def bind_workspace(prefix, options, args, workspace):
     for name, data, managed in files:
         publish_workspace_file(workspace, name, data, guidance=managed)
     return {"workspace": str(workspace), "team_file": str(expected), "launcher": str(workspace / launcher),
-            "skill": str(workspace / skill), "guidance_files": [str(workspace / path) for path in guidance]}
+            "skill": str(workspace / skill), "claude_skill": str(workspace / claude_skill),
+            "guidance_files": [str(workspace / path) for path in guidance]}
 
 
 def setup(args):
