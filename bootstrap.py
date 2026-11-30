@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 import os
@@ -414,35 +414,56 @@ def bound_workspace(options, args):
     return Path(json.loads(run(options + ["-c", resolver, *argv])))
 
 
-def claude_skill_note(workspace, skill, claude_skill):
-    """Why the Claude Code copy is not written, or None. The copy is optional and never stops the binding: a symlink
-    on its path is never written through, and a file of that name that is not this skill is left untouched."""
-    path = workspace
-    for part in Path(claude_skill).parts:
-        path = path / part
-        if path.is_symlink():
-            try:
-                served = (workspace / claude_skill).resolve() == (workspace / skill).resolve()
-            except (OSError, RuntimeError):  # A symlink loop serves nothing.
-                served = False
-            if served:
-                return f"served through the symlink {path}: it resolves to {workspace / skill}"
-            return f"not written: symlink in the path: {path}; bootstrap never writes through a symlink"
-        if part != "SKILL.md" and path.exists() and not path.is_dir():  # Below it nothing "exists": check each step.
-            return f"not written: {path} is not a directory; it was left untouched"
-    if path.exists() and (not path.is_file() or path.read_bytes() != BOUND_SKILL):
-        return f"not written: {path} exists and is not this binding's skill; it was left untouched"
-    return None
+def publish_claude_skill(workspace, skill, claude_skill):
+    """Write the Claude Code copy, best effort, after the rest of the binding: None, or why it was not written.
+
+    It never stops or half-writes the binding. A symlink on its path is never written through, anything else in its
+    place is left untouched, and an operating-system error leaves nothing behind: the copy is staged beside its target
+    and renamed into place, and a failure removes the staged file and every directory made for it."""
+    created, staged = [], None
+    try:
+        path = workspace
+        for part in Path(claude_skill).parts:
+            path = path / part
+            if path.is_symlink():
+                try:
+                    served = (workspace / claude_skill).resolve() == (workspace / skill).resolve()
+                except (OSError, RuntimeError):  # A symlink loop serves nothing.
+                    served = False
+                if served:
+                    return f"served through the symlink {path}: it resolves to {workspace / skill}"
+                return f"not written: symlink in the path: {path}; bootstrap never writes through a symlink"
+            if part != "SKILL.md" and path.exists() and not path.is_dir():  # Below it nothing "exists": check each step.
+                return f"not written: {path} is not a directory; it was left untouched"
+        if path.exists():
+            if path.is_file() and path.read_bytes() == BOUND_SKILL:
+                return None
+            return f"not written: {path} exists and is not this binding's skill; it was left untouched"
+        directory = workspace
+        for part in Path(claude_skill).parent.parts:
+            directory = directory / part
+            if not directory.is_dir():
+                directory.mkdir(mode=0o700)
+                created.append(directory)
+        fd, staged = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(BOUND_SKILL)
+        os.replace(staged, path)
+        return None
+    except OSError as error:
+        with suppress(OSError):
+            if staged is not None:
+                os.unlink(staged)
+            for directory in reversed(created):
+                directory.rmdir()
+        return f"not written: {error}; nothing was changed under {workspace / Path(claude_skill).parts[0]}"
 
 
 def bind_workspace(prefix, options, args, workspace):
     launcher = ".agent-huddle/join.py"
     skill = ".agents/skills/agent-huddle/SKILL.md"
     claude_skill = ".claude/skills/agent-huddle/SKILL.md"  # Claude Code does not read .agents/skills.
-    claude_note = claude_skill_note(workspace, skill, claude_skill)
     files = [(launcher, launcher_bytes(options[0]), False), (skill, BOUND_SKILL, False)]
-    if claude_note is None:
-        files.append((claude_skill, BOUND_SKILL, False))
     guidance = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] if args.add_agent_guidance else []
     files.extend((name, GUIDANCE, True) for name in guidance)
     # Detect all ordinary collisions before committing the team descriptor.
@@ -459,6 +480,7 @@ def bind_workspace(prefix, options, args, workspace):
         raise SetupError("team-bind returned a different workspace; no launcher was written")
     for name, data, managed in files:
         publish_workspace_file(workspace, name, data, guidance=managed)
+    claude_note = publish_claude_skill(workspace, skill, claude_skill)  # Last: it can never fail the binding.
     served = claude_note is None or claude_note.startswith("served ")
     binding = {"workspace": str(workspace), "team_file": str(expected), "launcher": str(workspace / launcher),
                "skill": str(workspace / skill), "claude_skill": str(workspace / claude_skill) if served else None,

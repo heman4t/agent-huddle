@@ -375,6 +375,58 @@ class BootstrapTests(unittest.TestCase):
                 self.assertTrue((repo / ".agent-huddle" / "join.py").is_file())
                 self.assertTrue((repo / ".agent-huddle" / "team.json").is_file())
 
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads and writes anywhere")
+    def test_a_claude_code_copy_that_cannot_be_read_or_written_is_skipped_after_the_rest_of_the_binding(self):
+        # The copy is decided last and is best effort: an operating-system error on its path never fails the bind,
+        # never stops the guidance files, and leaves what is there untouched. 0.4.0 binds each of these with exit 0.
+        causes = {"unwritable .claude/skills": (".claude/skills", 0o555, ".claude/skills/agent-huddle"),
+                  "unreadable .claude": (".claude", 0o000, ".claude/skills"),
+                  "unreadable own SKILL.md": (".claude/skills/agent-huddle/SKILL.md", 0o000, ".claude/skills/agent-huddle/SKILL.md")}
+        for name, (step, mode, denied) in causes.items():
+            with self.subTest(cause=name):
+                repo = self.work / name.replace("/", " ")
+                repo.mkdir()
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                locked = repo / step
+                if locked.suffix:
+                    locked.parent.mkdir(parents=True)
+                    locked.write_bytes(b"# my own skill of the same name\n")
+                else:
+                    locked.mkdir(parents=True)
+                before = {path: (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+                          for path in [repo / ".claude", *sorted((repo / ".claude").rglob("*"))]}
+                locked.chmod(mode)
+                self.addCleanup(locked.chmod, 0o700)
+                binding = self.call("--bind-workspace", str(repo), "--add-agent-guidance")["workspace_binding"]  # Exit 0.
+                self.assertIsNone(binding["claude_skill"])
+                self.assertEqual(binding["claude_skill_note"], f"not written: [Errno 13] Permission denied: "
+                                 f"'{repo.resolve() / denied}'; nothing was changed under {repo.resolve() / '.claude'}")
+                locked.chmod(before[locked][0])
+                self.assertEqual(before, {path: (path.lstat().st_mode, path.read_bytes() if path.is_file() else None)
+                                          for path in [repo / ".claude", *sorted((repo / ".claude").rglob("*"))]})
+                # Everything else is written, the guidance files included.
+                for path in (".agent-huddle/team.json", ".agent-huddle/join.py", ".agents/skills/agent-huddle/SKILL.md",
+                             "AGENTS.md", "CLAUDE.md", "GEMINI.md"):
+                    self.assertTrue((repo / path).is_file(), path)
+                self.assertEqual(binding["guidance_files"], [str(repo.resolve() / file) for file in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")])
+
+    def test_a_failed_claude_code_write_leaves_nothing_behind(self):
+        # Staged beside its target and renamed into place: a failure removes the staged file and every directory made for it.
+        bootstrap = self.module()
+        skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+        for existing in ((), (".claude",), (".claude", ".claude/skills")):
+            with self.subTest(existing=existing):
+                repo = self.work / f"full disk {len(existing)}"
+                for directory in (repo, *(repo / step for step in existing)):
+                    directory.mkdir()
+                with patch.object(bootstrap.os, "replace", side_effect=OSError(28, "No space left on device")):
+                    note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
+                self.assertEqual(note, f"not written: [Errno 28] No space left on device; nothing was changed under {repo / '.claude'}")
+                self.assertEqual(sorted(path.relative_to(repo).as_posix() for path in repo.rglob("*")), list(existing))
+                self.assertIsNone(bootstrap.publish_claude_skill(repo, skill, claude_skill))  # Written once nothing fails.
+                self.assertEqual((repo / claude_skill).read_bytes(), bootstrap.BOUND_SKILL)
+                self.assertEqual(sorted(path.name for path in (repo / claude_skill).parent.iterdir()), ["SKILL.md"])
+
     @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
     def test_a_symlinked_claude_code_skill_path_is_never_written_through_and_never_fails_the_bind(self):
         # A common layout points .claude/skills at .agents/skills; then the Claude Code copy is the project skill.
