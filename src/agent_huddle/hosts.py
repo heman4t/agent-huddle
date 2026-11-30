@@ -284,14 +284,15 @@ def install(home: Path, names=None) -> dict:
 def uninstall(home: Path, names=None, remove: bool = False) -> dict:
     """Remove only a skill whose bytes still match its receipt; everything else is reported and kept.
 
-    A location that a present host left out of `names` also reads is kept for that host.
+    A location that install serves a present host from is kept while that host is left out of `names`.
     """
     selected = _selected(names)
+    served = _served(home, HOSTS)  # The location the plan serves each present host from.
     rows = []
     for host in selected:
         skills = HOSTS[host][1][0]
         action = _uninstall_action(home, skills)
-        others = [other for other in _readers(skills) if other not in selected and _presence(home, other) is True]
+        others = sorted(other for other, location in served.items() if location == skills and other not in selected)
         if action == "remove" and others:
             action = f"keep: it also serves {', '.join(others)}; name each with --host to remove it"
         rows.append({"host": host, "action": action, "skill_file": str(home / skills / NAME / "SKILL.md"),

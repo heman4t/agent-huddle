@@ -54,9 +54,11 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   skill must keep the earlier length in `READ_LIMIT`, or its own earlier copy would no longer match.
 - `uninstall` removes a file only while it matches its receipt and reports everything it keeps.
 - Every `plan`, `install` and `uninstall` row has `location_serves`: the hosts that read that
-  location. `uninstall --host NAME` keeps a location that another present host, not named, also
-  reads; its row says `keep: it also serves ...` and names those hosts. Without `--host`, `uninstall`
-  removes everything it installed.
+  location. `uninstall --host NAME` keeps a location only while the plan serves another present
+  host, not named, from it (the `skill_file` of that host's `plan` row); its row says
+  `keep: it also serves ...` and names exactly those hosts. A host that merely can read the
+  location, or whose presence is `"unknown"`, keeps nothing. Without `--host`, `uninstall` removes
+  everything it installed.
 - A host that reads two of these directories (Cursor) is served from one when that is possible:
   from `~/.claude/skills` when only Claude Code needs a copy, or when our copy is already there.
 - When a location is refused, or writing it fails with an operating-system error (its row says
@@ -478,9 +480,14 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
 - With Claude Code, Codex and Cursor all present, both `~/.claude/skills` and `~/.agents/skills`
   are needed and Cursor reads both. The copies are identical; how Cursor treats two skills of one
   name is not documented.
-- `--host cursor` on `uninstall` looks only at `~/.agents/skills`. While Cursor is present, the
-  copy at `~/.claude/skills` is kept by `--host claude-code` alone, because Cursor reads it too;
-  `--host claude-code --host cursor` removes it.
+- `--host cursor` on `uninstall` looks only at `~/.agents/skills`. When the plan serves Cursor from
+  `~/.claude/skills` (Claude Code and Cursor present, no host that needs `~/.agents/skills`), that
+  copy is kept by `--host claude-code` alone; `--host claude-code --host cursor` removes it. With
+  Codex or Copilot CLI also present, Cursor is served from `~/.agents/skills` and
+  `--host claude-code` removes `~/.claude/skills`.
+- The keep rule follows the plan as it is now. A host installed by name while its presence was
+  `"unknown"` (for example `--host gemini-cli` on a machine without `~/.gemini/tmp`) is not served
+  by the plan, so `uninstall --host codex` removes the shared copy it reads.
 - `uninstall` removes each `agent-huddle` skill directory once nothing else is left in it, but
   leaves the directories above it that `install` created, such as `~/.agents/skills`, `~/.agents`
   and `~/.gemini/config/skills`.

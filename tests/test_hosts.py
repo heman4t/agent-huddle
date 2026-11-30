@@ -302,32 +302,38 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(shared.read_bytes(), installed[str(SHARED / "SKILL.md")][2])
         self.assertEqual(self.actions(hosts.uninstall(self.home, ["claude-code"], remove=True)), {"claude-code": "absent"})
 
-    def test_uninstall_of_named_hosts_keeps_a_location_another_present_host_reads(self):
+    def test_uninstall_of_named_hosts_keeps_a_location_another_present_host_is_served_from(self):
         self.roots(".claude", ".codex", ".copilot", ".cursor")
         hosts.install(self.home)
         shared, claude = self.home / SHARED / "SKILL.md", self.home / CLAUDE / "SKILL.md"
+        # Cursor reads both locations; the plan serves it from the shared copy, beside Codex and Copilot CLI.
+        self.assertEqual({row["host"]: row["skill_file"] for row in hosts.plan(self.home)["hosts"]}["cursor"], str(shared))
         installed = self.snapshot()
-        # Codex and Copilot CLI read the one shared copy; uninstalling Codex alone must not take it from Copilot CLI.
+        # Uninstalling Codex alone must not take the shared copy from Copilot CLI and Cursor.
         for remove in (False, True):
             result = hosts.uninstall(self.home, ["codex"], remove=remove)
             (row,) = result["hosts"]
             self.assertEqual(row["location_serves"], ["codex", "copilot-cli", "cursor", "gemini-cli"])
-            self.assertTrue(row["action"].startswith("keep: "), row["action"])
-            self.assertIn("copilot-cli", row["action"])
-            self.assertIn("cursor", row["action"])  # Cursor is present and reads it too.
-            self.assertNotIn("gemini-cli", row["action"])  # Not present: nothing to keep it for.
+            # Gemini CLI is not present: nothing to keep it for.
+            self.assertEqual(row["action"], "keep: it also serves copilot-cli, cursor; name each with --host to remove it")
             self.assertEqual(result["removed"], [])
             self.assertEqual(installed, self.snapshot())
-        # Cursor also reads ~/.claude/skills, so that copy stays while Cursor is present and not named.
+        # Cursor also reads ~/.claude/skills but is not served from it, so Claude Code's copy goes when it is named.
         (row,) = hosts.uninstall(self.home, ["claude-code"], remove=True)["hosts"]
-        self.assertEqual((row["location_serves"], row["action"].startswith("keep: ")), (["claude-code", "cursor"], True))
-        self.assertIn("cursor", row["action"])
-        self.assertEqual(installed, self.snapshot())
+        self.assertEqual((row["location_serves"], row["action"]), (["claude-code", "cursor"], "remove"))
+        self.assertFalse(claude.exists())
         # Naming every host a location serves removes it.
         result = hosts.uninstall(self.home, ["codex", "copilot-cli", "cursor"], remove=True)
         self.assertEqual(self.actions(result), {"codex": "remove", "copilot-cli": "remove", "cursor": "remove"})
         self.assertEqual(result["removed"], [str(shared)])
-        self.assertTrue(claude.exists())  # Claude Code was not named and reads it.
+        # With only Claude Code and Cursor, the plan serves Cursor from ~/.claude/skills: that copy stays for it.
+        home = self.home / "claude and cursor"
+        for root in (".claude", ".cursor"):
+            (home / root).mkdir(parents=True)
+        hosts.install(home)
+        (row,) = hosts.uninstall(home, ["claude-code"], remove=True)["hosts"]
+        self.assertEqual(row["action"], "keep: it also serves cursor; name each with --host to remove it")
+        self.assertEqual((home / CLAUDE / "SKILL.md").read_bytes(), hosts.SKILL)
         # Without --host, everything it installed goes.
         hosts.install(self.home)
         result = hosts.uninstall(self.home, remove=True)
