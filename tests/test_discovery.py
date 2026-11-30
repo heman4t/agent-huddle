@@ -669,6 +669,31 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual((joined['selection'], joined['route_path'], joined['foundation']['purpose']),
                          ('route', '.claude/**', 'The main checkout.'))
 
+    @unittest.skipIf(os.name == 'nt' or os.geteuid() == 0, 'POSIX search permission, which root bypasses')
+    def test_a_place_that_cannot_be_examined_never_blocks_the_join(self):
+        # Asking whether --path is in a linked worktree is routing, and routing never refuses a join: a place that
+        # cannot be examined proves no worktree and is routed as any place is (a symlink loop routes nowhere).
+        from agent_huddle.team import team_join
+        self.write_config(['planner', 'reviewer', 'tester'])  # one role per place, so no join resumes another's seat
+        self.bind()
+        (self.project / '.agents' / 'huddle').mkdir(parents=True)
+        (self.project / '.agents' / 'huddle' / 'brief.json').write_text(json.dumps(
+            {'version': 1, 'purpose': 'Main.', 'channels': [{'name': 'docs', 'purpose': 'Docs.', 'paths': ['**']}]}))
+        self.worktree()  # the checkout has linked worktrees, so the question is really asked
+        (self.project / 'loopy').symlink_to(self.project / 'loopy')
+        (self.project / 'locked').mkdir()
+        (self.project / 'stray').mkdir()
+        (self.project / 'stray' / '.git').write_text('gitdir: elsewhere\n')
+        for name, mode in (('locked', 0o000), ('stray/.git', 0o000)):
+            os.chmod(self.project / name, mode)
+            self.addCleanup(os.chmod, self.project / name, 0o700)
+        for role, place, expected in (('planner', 'loopy/x', ('default', None)), ('reviewer', 'locked/x', ('route', '**')),
+                                      ('tester', 'stray/x', ('route', '**'))):
+            with self.subTest(place=place):
+                joined = team_join(self.project, role, 'probe-' + role, None, path=self.project / place)
+                self.assertEqual((joined['selection'], joined['route_path'], joined['foundation']['purpose']),
+                                 (*expected, 'Main.'))
+
     @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
     def test_real_git_worktrees_reach_the_main_team(self):
         # A hook or `git rebase --exec` exports GIT_DIR and GIT_INDEX_FILE; git must still act only on this repository.
