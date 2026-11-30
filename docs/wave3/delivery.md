@@ -110,6 +110,19 @@ already said is that user's business.
   `{"marker": 1, "printed_at": 1796047353.9878662}`.
 - A missing file means "never printed". An unreadable, malformed or oversized (over 256 bytes) file, or one whose
   time lies in the future, makes the line print, and the file is rewritten.
+- The file is opened with `O_NOFOLLOW | O_NONBLOCK` and checked with `fstat`. Anything that is not a regular file
+  (a FIFO, a device, a directory) counts as malformed and is never read or waited on: the line prints and the entry
+  is replaced atomically by a regular file. Captured, after `rm $STATE; mkfifo $STATE`:
+
+  ```text
+  prw-r--r--                                               (ls -l $STATE)
+  $ agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 300
+  agent-huddle: 1 open message for reviewer (1 queued); read it with the inbox command
+  exit=0
+  -rw-------                                               (ls -l $STATE)
+  $ agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 300
+  exit=0                                                   (inside the cooldown: nothing printed)
+  ```
 - A symlinked `agent-huddle/` or `notices/` directory or a symlinked state file is refused with a clear error and
   exit 2, with nothing on stdout. (`~/.local/state` itself may be a symlink; dotfile setups do that.)
 - **The state is a convenience, not a security boundary.** Any process of the same OS account can edit or delete

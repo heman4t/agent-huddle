@@ -453,6 +453,11 @@ class HuddleTests(unittest.TestCase):
                 self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, "", ""))
         if os.name == "nt":
             return
+        state.unlink()
+        os.mkfifo(state, 0o600)  # not a regular file: malformed, and never waited on
+        self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, line, ""))
+        self.assertTrue(state.is_file())
+        self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, "", ""))
         target = pathlib.Path(self.tmp.name) / "elsewhere.json"
         target.write_text(state.read_text())
         state.unlink()

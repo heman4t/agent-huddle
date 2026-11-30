@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import stat
 import tempfile
 
 from .channels import ProtocolError
@@ -59,13 +60,16 @@ def _refuse_symlinks(path: Path) -> None:
 def due(path: Path, marker: int, cooldown: float, now: float) -> bool:
     """Print unless the last printed line already covered this marker and is younger than the cooldown.
 
-    A missing file means never printed. An unreadable, malformed or oversized one is due too:
-    when in doubt the hook speaks, and record() then rewrites it.
+    A missing file means never printed. An unreadable, malformed or oversized one is due too, and so is
+    anything but a regular file (a FIFO is never waited on): when in doubt the hook speaks, and record()
+    then replaces it.
     """
     _refuse_symlinks(path)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return True
             data = handle.read(_LIMIT + 1)
         value = json.loads(data) if len(data) <= _LIMIT else None
     except (OSError, ValueError):
