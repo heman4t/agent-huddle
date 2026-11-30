@@ -158,13 +158,18 @@ class ReadingTests(BriefCase):
             (b"{broken", "invalid brief JSON"),
             (b"\xff\xfe", "invalid brief JSON"),
             (b'{"version": 1, "version": 1, "purpose": "p", "channels": []}', "duplicate"),
+            # Judged before json parses, so the reason is the same on every Python: from 3.14 json no longer raises
+            # RecursionError at this depth, and the unclosed text would be refused as 'invalid brief JSON' instead.
             (b'{"channels":' + b"[" * 30000, "nested too deeply"),
+            (b'{"version": 1, "purpose": "p", "channels": [], "x": ' + b"[" * 40 + b"]" * 40 + b"}", "nested too deeply"),
             (padded, "64 KiB"),
         ]
         for raw, pattern in cases:
             with self.subTest(pattern=pattern):
                 self.write(raw=raw)
                 self.refused(pattern)
+        self.write({**VALID, "purpose": '[{"\\' * 300})  # brackets inside a string nest nothing
+        self.assertEqual(self.read()["status"], "present")
         key = json.dumps("k" * 30000)
         self.write(raw=f'{{{key}: 1, {key}: 2}}'.encode())
         self.refused("duplicate")
