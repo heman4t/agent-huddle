@@ -16,6 +16,7 @@ import stat
 import tempfile
 
 from .channels import ProtocolError
+from .discovery import _owned
 
 _LIMIT = 256  # bytes: one marker and one time, nothing else
 
@@ -51,10 +52,14 @@ def _inside(directory: Path, root: Path) -> bool:
     return any(part.exists() and os.path.samestat(part.stat(), mark) for part in (directory, *directory.parents))
 
 
-def _refuse_symlinks(path: Path) -> None:
+def _refuse_unsafe(path: Path) -> None:
+    """No symlink anywhere in the state, and no directory another account owns or may write (the team-file rule)."""
     for part in (path.parent.parent, path.parent, path):
         if part.is_symlink():
             raise ProtocolError(f"refusing a symlink in the notices --cooldown state: {part}")
+    for part in (path.parent.parent, path.parent):
+        if part.exists():
+            _owned(part, "the notices --cooldown state directory")
 
 
 def due(path: Path, marker: int, cooldown: float, now: float) -> bool:
@@ -64,7 +69,7 @@ def due(path: Path, marker: int, cooldown: float, now: float) -> bool:
     anything but a regular file (a FIFO is never waited on): when in doubt the hook speaks, and record()
     then replaces it.
     """
-    _refuse_symlinks(path)
+    _refuse_unsafe(path)
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as handle:
@@ -86,7 +91,7 @@ def record(path: Path, marker: int, printed_at: float) -> None:
     """Remember a printed line: a temporary file in the same private directory, then os.replace."""
     for directory in (path.parent.parent, path.parent):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _refuse_symlinks(path)
+    _refuse_unsafe(path)
     fd, temporary = tempfile.mkstemp(prefix=".notice-", dir=path.parent)  # created 0600
     try:
         with os.fdopen(fd, "w", encoding="ascii") as out:

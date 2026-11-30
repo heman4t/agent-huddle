@@ -106,6 +106,22 @@ class NoticeStateTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text()), {"marker": 2, "printed_at": 2.0})
         self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
 
+    @unittest.skipIf(os.name == "nt", "POSIX owners and modes: Windows skips them, as for team files")
+    def test_a_state_directory_another_account_owns_or_may_write_is_refused(self):
+        for name in ("agent-huddle", "notices"):
+            with self.subTest(directory=name), mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.top / ("state-" + name))}):
+                path = self.path()
+                record(path, 1, 1.0)
+                directory = path.parent if name == "notices" else path.parent.parent
+                for mode, uid, error in ((0o777, os.getuid(), "writable by another account"),
+                                         (0o700, os.getuid() + 1, "not owned by the current user")):
+                    directory.chmod(mode)
+                    with mock.patch("os.getuid", return_value=uid):
+                        for call in (lambda: due(path, 1, 300, 1.0), lambda: record(path, 2, 2.0)):
+                            with self.assertRaisesRegex(ProtocolError, error):
+                                call()
+                self.assertEqual(json.loads(path.read_text())["marker"], 1)  # nothing was written
+
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_symlinked_directory_or_file_is_refused(self):
         elsewhere = self.top / "elsewhere"

@@ -125,9 +125,22 @@ already said is that user's business.
   ```
 - A symlinked `agent-huddle/` or `notices/` directory or a symlinked state file is refused with a clear error and
   exit 2, with nothing on stdout. (`~/.local/state` itself may be a symlink; dotfile setups do that.)
+- An existing `agent-huddle/` or `notices/` directory that another account owns, or that another account may write,
+  is refused the same way (exit 2, nothing on stdout, nothing written). The rule is the one team files use, through
+  the same function (`discovery._owned`): owned by the caller, never writable by others, and writable by the group
+  only when that group is the caller's own private group. Windows skips the check, as it does for team files.
+  `mkdir(mode=0o700, exist_ok=True)` never tightens a directory that already exists, which is why this is checked.
+  Captured (the path is shortened here):
+
+  ```text
+  $ chmod 777 $XDG_STATE_HOME/agent-huddle/notices
+  $ agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 300
+  {"error": "the notices --cooldown state directory is writable by another account: $XDG_STATE_HOME/agent-huddle/notices"}
+  exit=2
+  ```
 - **The state is a convenience, not a security boundary.** Any process of the same OS account can edit or delete
-  it. The worst it can do is make a hook repeat a line, or hold one back until new mail arrives or the cooldown
-  passes. It never hides mail from `inbox`.
+  it; the ownership check above keeps other accounts out. The worst an edit can do is make a hook repeat a line, or
+  hold one back until new mail arrives or the cooldown passes. It never hides mail from `inbox`.
 
 **The store is unchanged (proved once against v0.4.0).** In a scratch directory with a temporary HOME and
 `XDG_STATE_HOME`, `git archive v0.4.0 | tar -x -C v040`, then:
