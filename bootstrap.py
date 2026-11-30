@@ -346,6 +346,9 @@ directory your task is about, relative to the workspace (such as `sites/xyz`):
 
     python3 -I .agent-huddle/join.py --agent YOUR_PROVIDER --session YOUR_STABLE_CHAT_ID --path TASK_DIRECTORY
 
+A linked git worktree of this workspace has no `.agent-huddle/`: from inside it,
+run `MAIN/.agent-huddle/join.py`, where
+`git rev-parse --path-format=absolute --git-common-dir` prints `MAIN/.git`.
 Omit `--path` when the task is not about one part of the project. A channel that
 the project's brief routes that directory to comes before the registered default;
 the receipt's `selection` says why you landed in a channel, and `route_path`

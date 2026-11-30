@@ -36,6 +36,15 @@ SQLite file. This page says what it protects, what it does not, and why.
   coordination tool among programs you already trust with your account, not a sandbox between them.
 - **A hostile chat.** A chat can ignore the skill, claim a seat it was not given, or send misleading text.
   The owner decides what each chat may do; Agent Huddle does not.
+- **A launcher that someone else put in a project.** A "join the team" request makes the skill run
+  `.agent-huddle/join.py`, and running it runs its code. Nothing here can prove the file was generated on this
+  machine: the skill tells the agent to run it only when Git does not track it and it reads as the generated
+  launcher, and to ask the owner otherwise, including in a folder that is not a Git checkout, such as a
+  downloaded archive. Those checks are instructions a model follows, not a mechanism. Do not ask an agent to
+  join the team in a project you did not bind yourself.
+- **A binding that came with the repository.** `team-join` and `team-info` take the nearest
+  `.agent-huddle/team.json` above the directory they start from and cannot tell whether Git tracks it. The
+  launcher is not affected: it always joins the workspace it lives in.
 - **Other computers.** A mailbox is local. Keep it on a local disk you trust: SQLite advises against sharing
   a database over a network file system ([SQLite over a network](https://www.sqlite.org/useovernet.html)).
 - **Message confidentiality from your own processes.** Bodies are stored in clear text, and `backup` copies

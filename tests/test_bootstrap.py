@@ -267,6 +267,44 @@ class BootstrapTests(unittest.TestCase):
         usage = subprocess.run([sys.executable, "-I", str(launch), "--help"], capture_output=True, text=True, timeout=15).stdout
         self.assertIn("--path", usage)
 
+    def test_the_user_skill_finds_and_checks_the_main_checkouts_launcher_from_a_worktree(self):
+        # A linked worktree has no .agent-huddle/ and a bootstrap install puts nothing on PATH: the skill's own git
+        # commands must lead to the main checkout's launcher, and its checks must pass for a generated one.
+        from agent_huddle.hosts import SKILL
+        text = " ".join(SKILL.decode("utf-8").split())
+        bootstrap = self.module()
+        header = bootstrap.LAUNCHER.splitlines()[0]
+        self.assertIn(f"`{header}`", text)
+        (common,) = re.findall(r"`(git rev-parse [^`]+)`", text)
+        self.assertIn(f"`{common}`", " ".join(bootstrap.BOUND_SKILL.decode("utf-8").split()))  # the project skill too
+        repo, lane = self.work / "main", self.work / "lane"
+        (repo / "site").mkdir(parents=True)
+        (repo / "site" / "index.html").write_text("<p>site</p>\n")
+        self.git("init", "-q", str(repo))
+        (repo / ".agents" / "huddle").mkdir(parents=True)
+        (repo / ".agents" / "huddle" / "brief.json").write_text(json.dumps({"version": 1, "purpose": "Ship the site.", "channels": [
+            {"name": "web", "purpose": "The site.", "paths": ["site"]}]}))
+        self.git("-C", str(repo), "add", ".agents", "site")
+        self.git("-C", str(repo), "commit", "-q", "-m", "brief")
+        self.call("--bind-workspace", str(repo), "--default-channel", "review")
+        self.git("-C", str(repo), "worktree", "add", "-q", str(lane))
+        self.assertFalse((lane / ".agent-huddle").exists())
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env.update(HOME=str(self.work / "git home"), GIT_CONFIG_NOSYSTEM="1")
+
+        def run(command, cwd):
+            return subprocess.run(command.split(), cwd=cwd, env=env, capture_output=True, text=True, check=True,
+                                  timeout=30).stdout
+        launch =Path(run(common, lane / "site").strip()).parent / ".agent-huddle" / "join.py"
+        self.assertEqual(launch, (repo / ".agent-huddle" / "join.py").resolve())
+        (tracked,) = re.findall(r"`(git ls-files [^`]+)`", text)
+        self.assertEqual(run(tracked, launch.parent.parent), "")
+        self.assertEqual(launch.read_text(encoding="utf-8").splitlines()[0], header)
+        seat = subprocess.run([sys.executable, "-I", str(launch), "--agent", "writer", "--session", "lane-chat", "--path", "site"],
+                              cwd=lane, capture_output=True, text=True, timeout=15)
+        self.assertEqual(seat.returncode, 0, seat.stderr)
+        self.assertEqual([json.loads(seat.stdout)[key] for key in ("identity", "selection")], ["writer-web", "route"])
+
     def test_the_launcher_joins_its_own_workspace_wherever_inside_it_the_task_is(self):
         # Discovery stops at any .git, below a folder others may write and at the nearest descriptor, even a tracked
         # one that came with the repository. The launcher names its own workspace and routes by --path alone.
