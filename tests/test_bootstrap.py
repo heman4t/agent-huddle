@@ -777,8 +777,9 @@ class ReleaseListTests(unittest.TestCase):
     def test_every_tracked_shipped_file_is_in_both_lists(self):
         tracked = subprocess.run(["git", "-C", str(SOURCE), "ls-files", "-z"], capture_output=True, check=True,
                                  timeout=30).stdout.decode("utf-8").split("\0")
-        # Only the CI workflow and .gitignore stay behind; the documentation ships.
-        shipped = {name for name in tracked if name and not name.startswith(".github/") and name != ".gitignore"}
+        # Only the CI workflow, .gitignore and .gitattributes stay behind; the documentation ships.
+        shipped = {name for name in tracked if name and not name.startswith(".github/")
+                   and name not in (".gitignore", ".gitattributes")}
         listed = self.load("bundle").SOURCE
         self.assertEqual(sorted(set(listed) ^ shipped), [])
         self.assertEqual(len(listed), len(set(listed)))

@@ -658,6 +658,18 @@ class PluginManifestTests(unittest.TestCase):
         for copy in copies:
             self.assertEqual(copy.read_bytes(), hosts.SKILL, f"{copy} differs from agent_huddle.hosts.SKILL")
 
+    def test_a_git_checkout_keeps_lf_line_endings_whatever_core_autocrlf_says(self):
+        # Git for Windows defaults to core.autocrlf=true: without a rule the copy above would be checked out with CRLF,
+        # and a release ZIP built there would ship a skill that differs from the one `hosts install` writes.
+        if not (ROOT / ".git").exists():
+            self.skipTest("not a git checkout; an sdist ships the bytes as they are")
+        environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        files = ["plugins/agent-huddle/skills/agent-huddle/SKILL.md", "bootstrap.py", "docs/commands.md"]
+        report = subprocess.run(["git", "-C", str(ROOT), "check-attr", "text", "eol", "--", *files], env=environment,
+                                capture_output=True, text=True, check=True, timeout=30).stdout.splitlines()
+        self.assertEqual(report, [f"{name}: {attribute}: {value}" for name in files
+                                  for attribute, value in (("text", "auto"), ("eol", "lf"))])
+
     def test_each_manifest_names_the_plugin_at_the_package_version(self):
         manifests = {".claude-plugin/plugin.json": None, "gemini-extension.json": None,
                      "plugin.json": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
