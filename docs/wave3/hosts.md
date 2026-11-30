@@ -59,9 +59,11 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
 - Every `plan`, `install` and `uninstall` row has `location_serves`: the hosts that read that
   location. `uninstall --host NAME` keeps a copy only while another present host, not named,
   reads it now: the copy is the first in that host's read order that holds a `SKILL.md` this
-  installer wrote (its receipt is there, edited or not). Its row says `keep: it also serves ...`
-  and names exactly those hosts. Where the plan would install that host does not matter: a host
-  whose copy comes earlier in its read order, or whose presence is `"unknown"`, keeps nothing.
+  installer wrote (its receipt is there, edited or not, and no symlink is on the way to it; a
+  symlink or a skill without our receipt earlier in the order does not count). Its row says
+  `keep: it also serves ...` and names exactly those hosts. Where the plan would install that
+  host does not matter: a host whose copy comes earlier in its read order, or whose presence is
+  `"unknown"`, keeps nothing.
   Only the hosts that read the copy are checked, and only when it is about to be removed. When
   such a check cannot be made (an operating-system error) and it decides the outcome, the copy is
   kept, the row says `fail: kept, since it cannot be checked whether HOST reads it: ERROR` and

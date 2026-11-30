@@ -324,6 +324,24 @@ class HostsTests(unittest.TestCase):
         self.assertFalse(claude.exists())
         self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
 
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
+    def test_only_a_plain_copy_with_our_receipt_earlier_in_the_read_order_frees_a_later_one(self):
+        # Claude Code and Cursor: our only copy is in ~/.claude/skills. Something at ~/.agents/skills, which Cursor reads
+        # first, frees it only when it is a copy of ours there: reached through no symlink, with our receipt beside it.
+        earlier = {"a symlink to our copy": lambda path: path.symlink_to(Path("..", "..", ".claude", "skills", "agent-huddle")),
+                   "a skill without our receipt": lambda path: (path.mkdir(), (path / "SKILL.md").write_bytes(b"# mine\n"))}
+        for name, make in earlier.items():
+            with self.subTest(earlier=name):
+                home = self.home / name
+                for root in (".claude", ".cursor"):
+                    (home / root).mkdir(parents=True)
+                self.assertEqual(hosts.install(home)["written"], [str(home / CLAUDE / "SKILL.md")])
+                (home / SHARED).parent.mkdir(parents=True)
+                make(home / SHARED)
+                (row,) = hosts.uninstall(home, ["claude-code"], remove=True)["hosts"]
+                self.assertEqual(row["action"], "keep: it also serves cursor; name each with --host to remove it")
+                self.assertEqual((home / CLAUDE / "SKILL.md").read_bytes(), hosts.SKILL)
+
     def test_uninstall_of_named_hosts_keeps_a_location_another_present_host_reads(self):
         self.roots(".claude", ".codex", ".copilot", ".cursor")
         hosts.install(self.home)
