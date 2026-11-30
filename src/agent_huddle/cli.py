@@ -525,6 +525,8 @@ def main() -> int:
         from . import __version__
         emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,
               "channel_session_required_for": ["send", "ack"], "transport": "local-sqlite",
+              # Any process of the same OS account can read the store, so a session is a label, not a secret.
+              "seat_ownership": "cooperative",
               "network_service": False,
               "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
                                               "transports": ["stdio", "streamable-http-loopback"]}}, "executes_messages": False, "background_wake_verified": False})

@@ -150,3 +150,38 @@ it opens the store through `Mailbox()`, which creates a missing store and runs t
 (`retire_finished`, a write transaction that only changes rows when something is due). The cooldown adds no write
 of its own. If `notices` must become strictly read-only (for a served mailbox), it should open the store the way
 `doctor` and the MCP read tools do (`mode=ro`, `query_only`).
+
+## 3. Seat ownership is stated honestly: `"seat_ownership": "cooperative"`
+
+**User-facing behaviour.** `capabilities` now says how seats are owned:
+
+```text
+$ agent-huddle capabilities
+{"package_version": "0.4.0", "protocol_version": 1, "commands": ["ack", "backup", "capabilities", "channels", "doctor", "inbox", "init", "join", "leave", "notices", "prompt", "send", "show", "team-bind", "team-info", "team-join", "watch"], "channel_session_required_for": ["send", "ack"], "transport": "local-sqlite", "seat_ownership": "cooperative", "network_service": false, "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp", "transports": ["stdio", "streamable-http-loopback"]}}, "executes_messages": false, "background_wake_verified": false}
+```
+
+(`package_version` still reads 0.4.0: the version bump is the integrator's.)
+
+**What "cooperative" means, for the security-model page.** A seat's session is its only credential. Any process
+running under the same OS account can read the SQLite file, and with it every session. So sessions keep honest
+chats from colliding and from taking a seat by accident. They do not stop a hostile process of the same account,
+and nothing here claims they do. What the tool does guarantee is that no output hands a session to another chat:
+no listing, notice, diagnostic, receipt of `send`/`ack`, cooldown state or MCP result prints one. The only place a
+session appears is the caller's own `join` or `team-join` receipt.
+
+**Decision: per-seat secret tokens deferred.** Under one OS account a token can be read from transcripts or the
+environment as easily as a session from the database, so it would add lockouts (for example after a context
+compaction) without stopping the real threat. Revisit when a seat impersonation is recorded, when lane sessions
+start holding seats, or when chats bind through MCP. The network plan (0.6.0) adds `seat_ownership_by_transport`
+and `transports` beside this field without changing it; neither is added now.
+
+**Tests.** New `tests/test_session_privacy.py` joins seats with distinctive session strings (CLI `join`,
+`team-join` and an MCP adapter), sends mail with them, then checks that none of the sessions appears in the stdout
+or stderr of: `channels` (all and one role), `inbox`, `show`, `watch --once`, `notices` (JSON, `--text`,
+`--text --cooldown` printing and quiet), `ack` and `send` receipts, `capabilities`, `doctor`, `team-info`, the
+cooldown state file (name and content), and the MCP `huddle_info` (before and after joining), `huddle_join` and
+`huddle_inbox` results. The `join`/`team-join` receipts must contain their own session and no other. Every
+checked output is non-empty (except the quiet cooldown call, which must be empty), so each check can fail. Twelve
+mutations that made one output print a session (channels, notices JSON, notices text, show, watch, inbox, doctor,
+team-info, capabilities, MCP info, join and inbox) were each caught, naming the output that leaked. The MCP half
+is skipped when the optional `mcp` extra is absent, like `tests/test_mcp_server.py`.
