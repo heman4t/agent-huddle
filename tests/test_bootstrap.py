@@ -1,4 +1,5 @@
 """Offline handoff contract. Build the 0.4.0 wheel before running these tests."""
+import errno
 import hashlib
 import importlib.util
 import io
@@ -6,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
-from contextlib import closing, redirect_stderr
+from contextlib import closing, redirect_stderr, redirect_stdout
 import sqlite3
 import subprocess
 import sys
@@ -358,6 +359,33 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(json.loads(subprocess.run([str(script), "capabilities"], check=True, capture_output=True,
                                                    text=True, timeout=30).stdout)["package_version"], "0.4.0")
         self.assertTrue(self.call()["environment_reused"])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_mailbox_root_in_a_symlink_loop_is_one_json_error_on_every_python(self):
+        bootstrap = self.module()
+        loop = self.work / "loop"
+        loop.symlink_to(loop)
+        mailbox, runtime = ("--root", str(loop / "mailbox")), ("--install-dir", str(loop / "runtime"))
+
+        def resolve_until_312(path, strict=False):  # Path.resolve() before 3.13: RuntimeError for a symlink loop
+            try:
+                os.stat(os.path.realpath(path))
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise RuntimeError(f"Symlink loop from {error.filename!r}") from None
+            return type(path)(os.path.realpath(path, strict=strict))
+
+        for python, resolve in (("3.10-3.12", resolve_until_312),
+                                ("3.13+", lambda path, strict=False: type(path)(os.path.realpath(path, strict=strict)))):
+            for looped in (mailbox, runtime):
+                argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail), *looped,
+                        "--project", "demo", "--agent", "writer", "--agents", "writer", "reader"]
+                with self.subTest(python=python, option=looped[0]), patch.object(sys, "argv", argv), \
+                        patch.object(Path, "resolve", resolve):
+                    with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(bootstrap.main(), 2)
+                    self.assertEqual((out.getvalue(), len(err.getvalue().splitlines())), ("", 1), err.getvalue())
+                    self.assertIs(json.loads(err.getvalue())["ready"], False)
 
     @unittest.skipIf(os.name == "nt", "a recorded holder is always treated as running on Windows")
     def test_lock_of_a_dead_bootstrap_is_stale_but_a_live_one_is_refused(self):

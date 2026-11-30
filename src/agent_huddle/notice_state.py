@@ -43,7 +43,7 @@ def state_file(root: Path, project: str, agent: str) -> Path:
         if error.errno != errno.ELOOP and getattr(error, "winerror", None) != 1921:  # ERROR_CANT_RESOLVE_FILENAME
             raise
         raise ProtocolError(f"the notices --cooldown state directory is in a symlink loop: {directory}") from None
-    root = root.resolve()
+    root = Path(os.path.realpath(root))  # not Path.resolve(): a loop in the root raised RuntimeError before 3.13
     if _inside(directory.resolve(), root):
         raise ProtocolError("the notices --cooldown state directory must be outside the mailbox root")
     key = json.dumps([str(root), project, agent]).encode("utf-8")

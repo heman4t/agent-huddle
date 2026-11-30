@@ -541,7 +541,9 @@ def main() -> int:
         if unfinished:
             raise ProtocolError(unfinished)
         return 0
-    args.root = (args.root if args.root is not None else Path.home() / ".agent-huddle").expanduser().resolve()
+    # os.path.realpath, as Path.resolve() is from Python 3.13: until then resolve() raised RuntimeError for a symlink
+    # loop, which escaped the one-line JSON error. A loop now fails at first use with an OSError on every version.
+    args.root = Path(os.path.realpath((args.root if args.root is not None else Path.home() / ".agent-huddle").expanduser()))
     if args.command == "capabilities":
         from . import __version__
         emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,

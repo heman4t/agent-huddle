@@ -79,7 +79,7 @@ def doctor(root: Path) -> dict:
     """
     from .cli import load_configuration
 
-    root = root.expanduser().resolve()
+    root = Path(os.path.realpath(root.expanduser()))  # not Path.resolve(): a loop raised RuntimeError before 3.13
     routes = load_configuration(root)
     path = root / "mailbox.sqlite3"
     if not path.is_file():

@@ -1,12 +1,42 @@
 """Distribution contract tests, using real CLI processes and isolated stores."""
+from contextlib import redirect_stderr, redirect_stdout
+import errno
+import io
 import json
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "huddle.py"
+
+
+def in_process(*argv):
+    """The CLI in this process, so a test can stand in another Python version's pathlib."""
+    from agent_huddle.cli import entrypoint
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(sys, "argv", ["agent-huddle", *argv]), redirect_stdout(out), redirect_stderr(err):
+        code = entrypoint()
+    return code, out.getvalue(), err.getvalue()
+
+
+def resolve_until_312(path, strict=False):
+    """Path.resolve() on 3.10-3.12: a symlink loop raises RuntimeError, strict or not."""
+    try:
+        os.stat(os.path.realpath(path))
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise RuntimeError(f"Symlink loop from {error.filename!r}") from None
+    return type(path)(os.path.realpath(path, strict=strict))
+
+
+def resolve_from_313(path, strict=False):
+    """Path.resolve() from 3.13 is os.path.realpath(): a loop raises nothing unless strict."""
+    return type(path)(os.path.realpath(path, strict=strict))
+
 
 class ConfigurationTests(unittest.TestCase):
     def setUp(self):
@@ -77,6 +107,36 @@ class ConfigurationTests(unittest.TestCase):
             self.cli("send", "--project", project, "--sender", "a", "--recipient", "b", "--body", project, "--id", "shared")
             rows = self.cli("inbox", "--project", project, "--agent", "b")
             self.assertEqual([row["body"] for row in rows], [project])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_mailbox_root_in_a_symlink_loop_is_one_json_error_on_every_python(self):
+        from agent_huddle.mcp_server import binding
+        temp = pathlib.Path(self.temp.name)
+        loop = temp / "loop"
+        loop.symlink_to(loop)
+        self.cli("init", "--project", "demo", "--agents", "a", "b")
+        looped = ("--root", str(loop / "mailbox"))
+        commands = {"init": (*looped, "init", "--project", "demo", "--agents", "a", "b"), "doctor": (*looped, "doctor"),
+                    "inbox": (*looped, "inbox", "--project", "demo", "--agent", "a"),
+                    "notices": (*looped, "notices", "--project", "demo", "--agent", "a", "--text", "--cooldown", "60"),
+                    "backup": (*looped, "backup", "--out", str(temp / "snapshot")),
+                    "backup --out": ("--root", str(self.root), "backup", "--out", str(loop / "snapshot"))}
+        mcp = {"AGENT_HUDDLE_MCP_ROOT": str(loop / "mailbox"), "AGENT_HUDDLE_MCP_PROJECT": "demo",
+               "AGENT_HUDDLE_MCP_CHANNEL": "work", "HUDDLE_AGENT": "a", "HUDDLE_SESSION": "chat-1"}
+        state = {"XDG_STATE_HOME": str(temp / "state"), "LOCALAPPDATA": str(temp / "state")}
+        # Path.resolve() raised RuntimeError for a loop up to Python 3.12, and returns without raising from 3.13.
+        for python, resolve in (("3.10-3.12", resolve_until_312), ("3.13+", resolve_from_313)):
+            with mock.patch.object(pathlib.Path, "resolve", resolve), mock.patch.dict(os.environ, state):
+                for name, argv in commands.items():
+                    with self.subTest(python=python, command=name):
+                        code, out, err = in_process(*argv)
+                        self.assertEqual((code, out, len(err.splitlines())), (2, "", 1), err)
+                        self.assertEqual(set(json.loads(err)), {"error"})
+                with self.subTest(python=python, command="capabilities"):  # it never opens the root
+                    self.assertEqual(in_process(*looped, "capabilities")[0], 0)
+                with self.subTest(python=python, command="MCP adapter"), self.assertRaises(OSError):
+                    binding(mcp)  # main() reports it as one setup error line, exit 2
+        self.assertEqual(sorted(path.name for path in temp.iterdir()), ["loop", "mailbox"])
 
 if __name__ == "__main__":
     unittest.main()

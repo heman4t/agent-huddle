@@ -551,8 +551,10 @@ def setup(args):
                 raise SetupError("channel seat identity is ambiguous with the project roster")
     bundle = Path(__file__).resolve().parent
     wheel, digest = verify_bundle(bundle)
-    target = args.install_dir.expanduser().resolve()
-    root = (args.root if args.root is not None else target / "mailbox").expanduser().resolve()
+    # os.path.realpath, as Path.resolve() is from Python 3.13: before, resolve() raised RuntimeError for a symlink loop,
+    # which escaped the one-line JSON error. A loop now fails at first use with an OSError on every version.
+    target = Path(os.path.realpath(args.install_dir.expanduser()))
+    root = Path(os.path.realpath((args.root if args.root is not None else target / "mailbox").expanduser()))
     if target.is_relative_to(root) or any(root.is_relative_to(target / name) for name in ("venv", "envs", "contexts")):
         raise SetupError("mailbox must be separate from install, environments, and contexts")
     with installation_lock(target):

@@ -58,7 +58,8 @@ def binding(env):
     else:
         if not root or not Path(root).is_absolute() or not project or not channel:
             raise ValueError("configure WORKSPACE or absolute ROOT with PROJECT and CHANNEL")
-        reg = {"root": str(Path(root).resolve()), "project": project, "aliases": {}, "default_channel": channel}
+        # realpath, not Path.resolve(): a symlink loop raised RuntimeError before Python 3.13, OSError at first use now.
+        reg = {"root": os.path.realpath(root), "project": project, "aliases": {}, "default_channel": channel}
     agent = env.get(key + "AGENT") or env.get("HUDDLE_AGENT")
     session = env.get(key + "SESSION") or env.get("HUDDLE_SESSION")
     if agent == "codex" and not session:

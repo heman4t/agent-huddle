@@ -30,11 +30,12 @@ def backup(root: Path, out: Path) -> dict:
     """
     from .cli import load_configuration
 
-    root = root.expanduser().resolve(strict=True)
+    # Not Path.resolve(): before Python 3.13 it raised RuntimeError for a symlink loop; realpath raises OSError.
+    root = Path(os.path.realpath(root.expanduser(), strict=True))
     requested = out.expanduser()
     if requested.is_symlink():
         raise ValueError("backup destination cannot be a symlink")
-    out = requested.resolve()
+    out = Path(os.path.realpath(requested))
     if root == out or root in out.parents or out in root.parents:
         raise ValueError("backup source and destination must be separate, non-overlapping directories")
     config = root / "config.json"
