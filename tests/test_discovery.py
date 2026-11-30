@@ -418,10 +418,21 @@ class DiscoveryTests(unittest.TestCase):
                 linked_worktree(lane)
         extra.write_bytes(b'[core]\n\tsparseCheckout = true\n')
         self.assertEqual(linked_worktree(lane)[1], self.project)
-        for case, breaks in (('missing', config.unlink), ('symlinked', lambda: config.symlink_to(extra))):
-            with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
-                breaks()
-                linked_worktree(lane)
+        good = self.base / 'elsewhere'
+        good.write_bytes(accepted[0])  # core.bare = false: only the regular-file check can refuse a link to it
+        for path in (config, extra):
+            for target in (good, self.base / 'gone'):
+                with self.subTest(path=path.name, target=target.name):
+                    saved = path.read_bytes()
+                    path.unlink()
+                    path.symlink_to(target)
+                    with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*not a regular file'):
+                        linked_worktree(lane)
+                    path.unlink()
+                    path.write_bytes(saved)
+        config.unlink()
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+            linked_worktree(lane)
 
     @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
     def test_linked_worktree_refuses_entries_another_account_could_plant(self):

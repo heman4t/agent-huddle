@@ -254,7 +254,9 @@ main checkout's `.git/config` origin, and 0.7.0 a main checkout's `remote.json`.
   after a byte order mark, a partial byte order mark, a bare `bare`, a later true, no
   `core.bare`, `2`, a quoted value, a trailing `\v`, a long s, a non-ASCII letter after the key, a continued line that hides a later `bare = true` (git reads `core.foo =
   'a[remote "o"]'` and then `core.bare = true`), a key on the header line, `[include]`, `[includeIf]`, invalid UTF-8,
-  over 64 KiB, `bare = true` in `config.worktree`, also after a byte order mark, a missing and a symlinked config. A `config.worktree` without
+  over 64 KiB, `bare = true` in `config.worktree`, also after a byte order mark, a missing config, and a `config` or
+  `config.worktree` that is a symlink, dangling or to a file that sets `core.bare = false` (so only the regular-file
+  check can refuse it). A `config.worktree` without
   `core.bare` (as sparse checkout writes it) is accepted.
 - `test_linked_worktree_refuses_entries_another_account_could_plant` (POSIX): writable gitfile, commondir, entry,
   main checkout and repository config; entry owned by another account.
