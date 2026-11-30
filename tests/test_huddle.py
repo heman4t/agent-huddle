@@ -16,6 +16,7 @@ import time
 import unittest
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "huddle.py"
+NOTES = SCRIPT.parent / "docs" / "wave3" / "delivery.md"  # in the source tree only
 
 
 def close_standard_input():
@@ -498,19 +499,19 @@ class HuddleTests(unittest.TestCase):
         self.assertEqual((code, out), (2, ""))
         self.assertIn("symlink", json.loads(err)["error"])
 
-    # The Claude Code PostToolUse recipe in docs/wave3/delivery.md, character for character: keep them identical.
-    CLAUDE_POST_TOOL_USE = (
-        "input=$(cat 2>/dev/null); case $input in *'\"agent_id\"'*) exit 0;; esac;"
-        " line=$(/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent"
-        " claude-release --text --cooldown 900 2>/dev/null); if [ -n \"$line\" ]; then printf '{\"hookSpecificOutput\":"
-        "{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"%s\"}}\\n' \"$line\"; else :; fi; exit 0")
-
     @unittest.skipIf(os.name == "nt", "the recipe is POSIX sh")
+    @unittest.skipUnless(NOTES.exists() or (SCRIPT.parent / ".git").exists(),
+                         "the lane notes are not shipped in the sdist or the release bundle")
     def test_claude_post_tool_use_recipe_leaves_subagent_calls_and_the_cooldown_alone(self):
+        # The recipe as the notes publish it, between fixed markers, so the test and the published text cannot drift.
+        block = NOTES.read_text(encoding="utf-8").split("<!-- recipe: claude-code start -->")[1]
+        published = json.loads(block.split("<!-- recipe: claude-code end -->")[0].strip()
+                               .removeprefix("```json").removesuffix("```"))
         launcher = pathlib.Path(self.tmp.name) / "agent-huddle"
         launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B {shlex.quote(str(SCRIPT))} "$@"\n')
         launcher.chmod(0o700)
-        command = (self.CLAUDE_POST_TOOL_USE.replace("/absolute/path/to/agent-huddle", shlex.quote(str(launcher)))
+        recipe = published["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        command = (recipe.replace("/absolute/path/to/agent-huddle", shlex.quote(str(launcher)))
                    .replace("/absolute/path/to/mailbox", shlex.quote(str(self.root))).replace("claude-release", "claude"))
         # Shaped like the hooks page's PostToolUse example; a subagent's call also carries agent_id and agent_type.
         main = {"session_id": "abc123", "hook_event_name": "PostToolUse", "tool_name": "Bash",

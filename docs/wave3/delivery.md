@@ -407,6 +407,7 @@ Source: https://code.claude.com/docs/en/hooks
     task, a background subagent "reporting back to the session that started it", a message "to your main
     conversation"), all in the main conversation.
 
+<!-- recipe: claude-code start -->
 ```json
 {
   "hooks": {
@@ -435,6 +436,7 @@ Source: https://code.claude.com/docs/en/hooks
   }
 }
 ```
+<!-- recipe: claude-code end -->
 
 Both commands run through `sh -c` against a scratch store (one message waiting for `claude-release`, a temporary
 `XDG_STATE_HOME`), each fed a JSON input shaped like the page's examples, in this order:
@@ -446,10 +448,15 @@ main chat, inside cooldown     PostToolUse       rc=0 stderr='' state_files=1 st
 prompt, inside cooldown        UserPromptSubmit  rc=0 stderr='' state_files=1 stdout=''
 ```
 
-The guarded command is pinned verbatim by
-`tests/test_huddle.py::test_claude_post_tool_use_recipe_leaves_subagent_calls_and_the_cooldown_alone`
-(`HuddleTests.CLAUDE_POST_TOOL_USE`; keep the two identical). The `claude-post` rows in the common driver table
-above were captured before the guard was added; the guard changes only what happens when the input names a subagent.
+The guarded command is pinned by
+`tests/test_huddle.py::test_claude_post_tool_use_recipe_leaves_subagent_calls_and_the_cooldown_alone`, which reads
+the JSON block above from this file, between the `<!-- recipe: claude-code start -->` and
+`<!-- recipe: claude-code end -->` markers, and runs its `PostToolUse` command. There is no copy to drift: with the
+guard removed from the block, the test fails. If these notes are folded into another guide, move the block with its
+markers and point the test's `NOTES` at that file. The test is skipped, with that reason, only where the notes are
+absent and there is no `.git` (an unpacked sdist or release bundle, which do not ship them); in a checkout a missing
+file fails it. The `claude-post` rows in the common driver table above were captured before the guard was added; the
+guard changes only what happens when the input names a subagent.
 
 `UserPromptSubmit` fires only when a prompt arrives (typed, or one of the cases quoted above), so it never wakes an
 idle chat by itself. `PostToolUse` covers long
