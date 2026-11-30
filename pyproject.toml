@@ -27,6 +27,8 @@ source-include = [
     "examples/brief.json",
     "examples/provider-mcp.json",
     "INSTALL.md",
+    "CHANGELOG.md",
+    "docs/*.md",
     "PROVIDERS.md",
     "NOTICE.md",
     "bootstrap.py",
