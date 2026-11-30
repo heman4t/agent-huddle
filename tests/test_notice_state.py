@@ -18,9 +18,13 @@ class NoticeStateTests(unittest.TestCase):
         self.top = Path(temp.name).resolve()
         self.root = self.top / "mail"
         self.root.mkdir()
-        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.top / "state"), "HOME": str(self.top / "home")})
+        state = str(self.top / "state")
+        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": state, "LOCALAPPDATA": state, "HOME": str(self.top / "home")})
         env.start()
         self.addCleanup(env.stop)
+
+    def test_both_platform_locations_point_into_the_test_directory(self):
+        self.assertEqual((os.environ["XDG_STATE_HOME"], os.environ["LOCALAPPDATA"]), (str(self.top / "state"),) * 2)
 
     def path(self, root=None, project="demo", agent="claude-work"):
         return state_file(root or self.root, project, agent)

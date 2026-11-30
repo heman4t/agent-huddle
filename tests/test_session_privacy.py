@@ -30,7 +30,7 @@ class SessionPrivacyTests(unittest.TestCase):
         top = Path(temp.name).resolve()
         self.root, self.workspace, self.state = top / "mail", top / "repo", top / "state"
         (self.workspace / ".git").mkdir(parents=True)
-        self.env = {**os.environ, "XDG_STATE_HOME": str(self.state)}
+        self.env = {**os.environ, "XDG_STATE_HOME": str(self.state), "LOCALAPPDATA": str(self.state)}
         self.cli("init", "--project", "demo", "--agents", "builder", "reviewer", "watcher")
         self.cli("team-bind", "--workspace", str(self.workspace), "--project", "demo", "--default-channel", "work")
         joined = self.cli("join", "--project", "demo", "--channel", "work", "--agent", "builder",
@@ -55,6 +55,8 @@ class SessionPrivacyTests(unittest.TestCase):
                     self.assertNotIn(session, output)
 
     def test_cli_outputs_and_cooldown_state_never_print_a_session(self):
+        # The cooldown state goes to XDG_STATE_HOME on POSIX and LOCALAPPDATA on Windows: both stay in the test directory.
+        self.assertEqual((self.env["XDG_STATE_HOME"], self.env["LOCALAPPDATA"]), (str(self.state),) * 2)
         team = self.cli("team-join", "--workspace", str(self.workspace), "--agent", "reviewer",
                         "--session", SESSIONS["reviewer"], root=False)
         self.assertIn(SESSIONS["reviewer"], team)

@@ -201,8 +201,11 @@ state file               -> $B/home/state/agent-huddle/notices/4bbc99a3...e11b8.
 after), `test_unusable_cooldown_state_speaks_and_is_rewritten_but_a_symlink_is_refused`,
 `test_notices_cooldown_is_bounded_and_needs_text`. New `tests/test_notice_state.py` (location, hash naming,
 refusals, due/record rules, unreadable and malformed state, 0600/0700 modes, atomic write that leaves the old file
-on failure; one Windows-only location test that is skipped elsewhere). All `HuddleTests` subprocesses now run with
-a temporary `XDG_STATE_HOME`. Seven mutations of the new code (comparison, size limit, clock check, symlink
+on failure; one Windows-only location test that is skipped elsewhere). All `HuddleTests` and
+`SessionPrivacyTests` subprocesses, and every `NoticeStateTests` test, run with both `XDG_STATE_HOME` and
+`LOCALAPPDATA` pointing into the test's temporary directory, so no platform writes cooldown state into the runner's
+real profile; each class pins that with an assertion. (The Windows half has not run: there is no Windows host here
+and CI has no Windows job.) Seven mutations of the new code (comparison, size limit, clock check, symlink
 refusal, root check, rowid marker, `--text` requirement) were each killed by these tests.
 
 Round-3 review fixes added: `test_notices_cooldown_treats_a_restored_or_recreated_store_as_new` (the project's own

@@ -35,7 +35,7 @@ class HuddleTests(unittest.TestCase):
         (self.root / "config.json").write_text(json.dumps({"version": 1, "projects": {"demo": ["codex", "claude", "gemini"]}}))
         # notices --cooldown keeps per-user state; never let a test reach the real one.
         self.state_home = pathlib.Path(self.tmp.name) / "state"
-        self.env = {**os.environ, "XDG_STATE_HOME": str(self.state_home)}
+        self.env = {**os.environ, "XDG_STATE_HOME": str(self.state_home), "LOCALAPPDATA": str(self.state_home)}
 
     def run_cli(self, *args, ok=True, stdin=None):
         result = subprocess.run(
@@ -382,6 +382,10 @@ class HuddleTests(unittest.TestCase):
                 )
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, line, ""))
 
+    def test_cooldown_state_stays_in_the_test_directory_on_every_platform(self):
+        # notice_state uses XDG_STATE_HOME on POSIX and LOCALAPPDATA on Windows.
+        self.assertEqual((self.env["XDG_STATE_HOME"], self.env["LOCALAPPDATA"]), (str(self.state_home),) * 2)
+
     def notices_text(self, agent, *extra, env=None):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--root", str(self.root), "notices", "--project", "demo",
@@ -454,7 +458,7 @@ class HuddleTests(unittest.TestCase):
             self.notices_text("claude", "--cooldown", "300")
         self.assertEqual(files(), before)
         self.assertRegex(self.notice_state().name, r"\A[0-9a-f]{64}\.json\Z")  # no path or name in it
-        inside = {**self.env, "XDG_STATE_HOME": str(self.root / "state")}
+        inside = {**self.env, "XDG_STATE_HOME": str(self.root / "state"), "LOCALAPPDATA": str(self.root / "state")}
         code, out, err = self.notices_text("claude", "--cooldown", "300", env=inside)
         self.assertEqual((code, out), (2, ""))
         self.assertIn("outside the mailbox root", json.loads(err)["error"])
