@@ -9,6 +9,7 @@ import sqlite3
 from .channels import SESSION, ChannelStore, ProtocolError, channel_seats, parse_seat, roster
 from .cli import load_configuration
 from .diagnostics import _schema
+from .foundation import brief_directory, foundation, seated
 
 
 class _JoiningStore(ChannelStore):
@@ -46,6 +47,8 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
         raise ProtocolError("a stable session identifier is required")
     if channel is not None:
         channel_seats(agents, channel)
+    # Reference data only: a missing or refused brief is reported in the receipt and never blocks the join.
+    found = foundation(brief_directory(registration), agents)
     # mode=rw cannot create a database at a mistyped root. Use the schema guard
     # on this same connection; full integrity/foreign-key scans belong to doctor.
     uri = (root / "mailbox.sqlite3").as_uri() + "?mode=rw"
@@ -83,6 +86,8 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
             if db.execute("SELECT 1 FROM seats WHERE project=? AND identity=?", (project, identity)).fetchone():
                 raise ProtocolError(f"requested seat {identity} is held by another session")
             store.membership(project, role, name, session, leave=False)
+        occupied = {row[0] for row in db.execute("SELECT identity FROM seats WHERE project=?", (project,))}
         return {"status": "already_joined" if held is not None else "joined", "selection": selection,
                 "identity": identity, "agent": role, "channel": name, "project": project, "root": str(root),
-                "session": session, "identity_claimed": True, "peer_connection_verified": False}
+                "session": session, "identity_claimed": True, "peer_connection_verified": False,
+                "foundation": seated(found, agents, occupied, allowed_channels)}
