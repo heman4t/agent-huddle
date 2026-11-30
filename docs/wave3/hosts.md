@@ -468,7 +468,9 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
 - `--host cursor` on `uninstall` looks only at `~/.agents/skills`. While Cursor is present, the
   copy at `~/.claude/skills` is kept by `--host claude-code` alone, because Cursor reads it too;
   `--host claude-code --host cursor` removes it.
-- `uninstall` leaves the empty directories that `install` created.
+- `uninstall` removes each `agent-huddle` skill directory once nothing else is left in it, but
+  leaves the directories above it that `install` created, such as `~/.agents/skills`, `~/.agents`
+  and `~/.gemini/config/skills`.
 - A `CLAUDE.md` that 0.4.0 created (only the marked block) is an existing file and is not rewritten.
   Its owner should replace it with the line `@AGENTS.md`, or put that line first.
 - A `.claude/CLAUDE.md` or `CLAUDE.local.md` also stops Claude Code from reading `AGENTS.md`;

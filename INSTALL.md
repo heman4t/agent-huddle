@@ -205,7 +205,9 @@ Remove only what the owner names.
 - User-level skill: `"$HUDDLE_PYTHON" -I -B -m agent_huddle hosts uninstall` prints what would be
   removed and exits 2; add `--yes` to remove it. A file that was edited after it was installed, or
   that this tool did not install, is kept and reported. With `--host NAME`, a file that another
-  installed host also reads is kept, and the output names that host. Empty directories stay.
+  installed host also reads is kept, and the output names that host. Each `agent-huddle` skill
+  directory goes once nothing else is left in it; the directories above it, such as
+  `~/.agents/skills`, stay.
 - A plugin: the Remove column above.
 - A workspace binding: delete `.agent-huddle/join.py`, `.agents/skills/agent-huddle/` and
   `.claude/skills/agent-huddle/`; delete the lines from `<!-- agent-huddle:workspace-join:start -->`
