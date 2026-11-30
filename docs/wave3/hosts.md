@@ -84,6 +84,14 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   host a row with `"present": "unknown"` and `fail: ` plus the error. Every other host is
   planned, installed or removed as usual, the whole result is printed and `plan`, `install` and
   `uninstall` exit 2.
+- Both rules above hold on every supported Python. Every check that decides presence, a refused
+  location or whether a copy of ours is there calls `os.stat` or `os.lstat` (`hosts._is`), and only
+  `FileNotFoundError` and `NotADirectoryError` count as "not there"; any other error is reported.
+  `pathlib`'s `exists()` and `is_*()` are not used for these checks: from Python 3.14 they return
+  `False` for every `OSError`, so an unreadable `~/.gemini` would read as a missing one. A test
+  runs the cases with `pathlib` patched to behave as 3.14's does. One difference from the round-3
+  behaviour on Python 3.10-3.13: a host root that is a symlink loop (`ELOOP`) was "not present"
+  and is now a `fail: ` row.
 
 ### Captured output
 
@@ -868,7 +876,12 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
 - The skill's step 2 needs `agent-huddle` on PATH. A bootstrap install does not put it there;
   `INSTALL.md` has the optional `uv tool install` of the verified wheel.
 - A plugin and `hosts install` both deliver the skill. Using both for one host lists it twice.
-- Not exercised on Python 3.10, Linux or Windows in this lane; CI covers 3.10 and Linux.
+- Not exercised on Python 3.10, Linux or Windows in this lane; CI covers 3.10 and Linux. Python
+  3.14 is not run either: its `pathlib` change is covered only by the patched test above, and CI
+  does not test 3.14.
+- On Windows, `pathlib` on 3.10-3.13 also read "drive not ready" (WinError 21), "invalid name"
+  (123) and "cannot resolve file name" (1921) as "not there". `hosts._is` reports them as
+  `fail: ` rows instead; this was not exercised on Windows.
 
 ## Sources
 

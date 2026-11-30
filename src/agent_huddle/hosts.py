@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 
 from .channels import ProtocolError
@@ -124,12 +125,22 @@ def _readers(skills):
     return sorted(host for host, (_, directories) in HOSTS.items() if skills in directories)
 
 
+def _is(path, kind=None, follow=True):
+    """Whether the path exists, and is of this stat kind. Only a missing path is False; every other operating-system
+    error is raised, on every Python: from 3.14, pathlib's exists() and is_*() return False for all of them."""
+    try:
+        mode = (os.stat if follow else os.lstat)(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return kind is None or kind(mode)
+
+
 def _presence(home, host):
     """True, False, or "unknown" when only a root that another host shares exists."""
-    if not (home / HOSTS[host][0]).is_dir():
+    if not _is(home / HOSTS[host][0], stat.S_ISDIR):
         return False
     data = OWN_DATA.get(host)
-    return True if data is None or any((home / directory).is_dir() for directory in data) else "unknown"
+    return True if data is None or any(_is(home / directory, stat.S_ISDIR) for directory in data) else "unknown"
 
 
 def _unknown(host):
@@ -155,14 +166,14 @@ def _blocked(home, skills):
     path = home
     for part in (*Path(skills).parts, NAME):
         path = path / part
-        if path.is_symlink():
+        if _is(path, stat.S_ISLNK, follow=False):
             return f"symlink in the path: {path}"
-        if path.exists() and not path.is_dir():
+        if _is(path) and not _is(path, stat.S_ISDIR):
             return f"not a directory: {path}"
     for file in (path / "SKILL.md", path / RECEIPT):
-        if file.is_symlink():
+        if _is(file, stat.S_ISLNK, follow=False):
             return f"symlink in the path: {file}"
-        if file.exists() and not file.is_file():
+        if _is(file) and not _is(file, stat.S_ISREG):
             return f"not a plain file: {file}"
     return None
 
@@ -187,7 +198,7 @@ def _head(file):
 def _reads_ours_at(home, host):
     """The first skills directory in this host's read order that holds a SKILL.md this installer wrote, edited or not."""
     return next((skills for skills in HOSTS[host][1] if not _blocked(home, skills)
-                 and (home / skills / NAME / "SKILL.md").is_file() and _recorded(home / skills / NAME) is not None), None)
+                 and _is(home / skills / NAME / "SKILL.md", stat.S_ISREG) and _recorded(home / skills / NAME) is not None), None)
 
 
 def _kept(home, skills, names):
@@ -206,7 +217,7 @@ def _kept(home, skills, names):
 
 def _leftovers(directory):
     """Files staged by a run that was killed before it could rename or delete them."""
-    return [entry for entry in directory.iterdir() if entry.name.startswith(STAGING)] if directory.is_dir() else []
+    return [entry for entry in directory.iterdir() if entry.name.startswith(STAGING)] if _is(directory, stat.S_ISDIR) else []
 
 
 def _install_action(home, skills):
@@ -216,8 +227,8 @@ def _install_action(home, skills):
             return "refuse: " + blocked
         directory = home / skills / NAME
         file = directory / "SKILL.md"
-        if not file.exists():
-            others = directory.is_dir() and any(entry.name != RECEIPT and not entry.name.startswith(STAGING)
+        if not _is(file):
+            others = _is(directory, stat.S_ISDIR) and any(entry.name != RECEIPT and not entry.name.startswith(STAGING)
                                                 for entry in directory.iterdir())
             return UNRELATED if others else "install"
         data, recorded = _head(file), _recorded(directory)
@@ -238,8 +249,8 @@ def _uninstall_action(home, skills):
         directory = home / skills / NAME
         file, recorded = directory / "SKILL.md", _recorded(directory)
         if recorded is None:
-            return "keep: not installed by agent-huddle" if file.exists() else "remove" if _leftovers(directory) else "absent"
-        if file.exists() and _digest(_head(file)) != recorded:
+            return "keep: not installed by agent-huddle" if _is(file) else "remove" if _leftovers(directory) else "absent"
+        if _is(file) and _digest(_head(file)) != recorded:
             return "keep: changed since it was installed"
         return "remove"
     except OSError as error:
@@ -250,7 +261,7 @@ def _write(home, file, data):
     directory = home
     for part in file.parent.relative_to(home).parts:
         directory = directory / part
-        if not directory.is_dir():
+        if not _is(directory, stat.S_ISDIR):
             directory.mkdir(mode=0o700)
     fd, staged = tempfile.mkstemp(dir=directory, prefix=STAGING)  # Created 0600.
     try:

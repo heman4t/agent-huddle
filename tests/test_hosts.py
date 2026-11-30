@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from agent_huddle import __version__, hosts
 
@@ -536,6 +537,37 @@ class HostsTests(unittest.TestCase):
         self.assertEqual((actions["codex"], actions["claude-code"]), ("remove", "absent"))
         self.assertEqual(actions["antigravity"], f"fail: [Errno 13] Permission denied: '{locked / 'config'}'")
         self.assertFalse((self.home / SHARED).exists())
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads anywhere")
+    def test_an_unreadable_directory_is_never_taken_for_a_missing_one_on_any_python(self):
+        # From Python 3.14, Path.exists() and is_*() return False for every OSError, as os.path does; 3.10-3.13 raise
+        # EACCES. Here pathlib behaves as 3.14's does: presence and locations must still fail, never read as absent.
+        as_in_3_14 = {name: (lambda path, test=test: test(path)) for name, test in (
+            ("exists", os.path.exists), ("is_dir", os.path.isdir), ("is_file", os.path.isfile), ("is_symlink", os.path.islink))}
+        self.roots(".claude/skills", ".codex", ".gemini")
+        gemini, skills = self.home / ".gemini", self.home / ".claude" / "skills"
+        for locked in (gemini, skills):
+            locked.chmod(0o000)
+            self.addCleanup(locked.chmod, 0o700)
+        denied = {"claude-code": f"fail: [Errno 13] Permission denied: '{skills / 'agent-huddle'}'",
+                  "gemini-cli": f"fail: [Errno 13] Permission denied: '{gemini / 'tmp'}'",
+                  "antigravity": f"fail: [Errno 13] Permission denied: '{gemini / 'antigravity'}'"}
+        with mock.patch.multiple(Path, **as_in_3_14):
+            self.assertFalse(Path(gemini / "tmp").is_dir())  # The simulation holds: no PermissionError.
+            for action in ("plan", "install"):
+                with self.subTest(command=action):
+                    result, error = hosts.run(self.home, action, None, True)
+                    self.assertEqual({row["host"]: row["action"] for row in result["hosts"] if row["host"] in denied}, denied)
+                    self.assertEqual(self.actions(result)["codex"], "install")
+                    self.assertEqual(error, "failed for claude-code, gemini-cli, antigravity; see each host's action")
+            self.assertEqual(self.actions(hosts.run(self.home, "uninstall", ["claude-code"], True)[0]),
+                             {"claude-code": denied["claude-code"]})
+            # Gemini CLI may read the shared copy, and that cannot be checked: the copy stays.
+            result, error = hosts.run(self.home, "uninstall", ["codex"], True)
+            self.assertEqual(self.actions(result), {"codex": "fail: kept, since it cannot be checked whether gemini-cli reads it: "
+                                                             + denied["gemini-cli"][len("fail: "):]})
+            self.assertEqual(error, "failed for codex; see each host's action")
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
 
     def test_skill_text_follows_the_agent_skills_format(self):
         text = hosts.SKILL.decode("utf-8")
