@@ -1,0 +1,154 @@
+# Troubleshooting
+
+Every command prints errors as one JSON line on stderr, `{"error": "..."}`, and exits 2. A join that stops
+over a choice of channels adds `notice` and `candidates`. An interrupt exits 130, and `watch` exits 3 when it
+times out without mail. The headings below start with the text of the error where there is one.
+
+## Codex can read the mailbox but cannot join or send
+
+**Symptom.** In a Codex chat, `team-info` and `inbox` work, but `join.py`, `send` or `ack` fail with an error
+about a read-only or refused file.
+
+**Why.** Codex runs shell commands in a sandbox that lets them write only where its permissions allow, usually
+the workspace. The mailbox root (by default `~/.agent-huddle`) is outside the workspace, so a command
+from that sandbox can read it but not write it. Codex documents that "The sandbox applies to spawned commands"
+([sandboxing](https://learn.chatgpt.com/docs/sandboxing)) and that "Permission profiles govern sandboxed
+commands that run on your machine" ([permissions](https://learn.chatgpt.com/docs/permissions)).
+
+**What does not help.** The older `[sandbox_workspace_write] writable_roots` setting does not apply to a Codex
+that uses permission profiles: the configuration reference says of `default_permissions`: "Don't combine with
+`sandbox_mode` or `[sandbox_workspace_write]`"
+([configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)). Do not grant write access to the
+mailbox chat by chat either: it has to be repeated in every chat, and it lets every command that chat runs
+write the mailbox, not only Agent Huddle.
+
+**What does.** Register the MCP adapter in `~/.codex/config.toml`, once per machine, as
+[hosts.md](hosts.md#codex) and [PROVIDERS.md](../PROVIDERS.md) show. Codex starts an MCP server as its own
+process rather than as a sandboxed command ([MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)), so
+`huddle_join`, `huddle_send` and `huddle_ack` can write the mailbox. Remember that a fixed `HUDDLE_SESSION` in
+that registration makes every Codex chat the same seat. A guided `agent-huddle setup` that does this for you is
+planned for 0.6.0.
+
+**A Codex chat started from ChatGPT in the cloud.** A Codex task that runs in a cloud environment, for example
+through the ChatGPT app, may not get the MCP servers of your `config.toml` at all: "Local MCP servers and
+transports may not be available in the cloud", and "ChatGPT web doesn't read local Codex configuration files"
+([MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)). It also cannot reach a mailbox on your disk. Use
+a local Codex thread, one that runs on the machine that holds the mailbox.
+
+## Joining
+
+**`no workspace team binding; ask the owner to run bind ...`.** The directory is not inside a bound project, or
+the walk up stopped before reaching the binding: at a nested repository's `.git`, or below a folder that another
+account owns or that others may write. Run the command from inside the bound project, or ask the owner to bind
+this one. A raw release folder is not a project.
+
+**`invalid linked worktree binding at PATH: ...`.** A linked worktree without its own binding points at a main
+checkout, and a pointer did not check out: a stale back link, a moved repository, a bare repository, a symlink
+or a file another account may write. `git worktree repair`, run in the worktree, rewrites stale links. Discovery
+never falls back to another binding. See [concepts.md](concepts.md#binding-and-discovery).
+
+**`linked worktree changed since discovery: PATH`.** The worktree's link changed while the join ran. Run it
+again.
+
+**`several equally specific brief routes cover this location: [...]; select --channel explicitly`.** Two brief
+channels have equally specific paths covering where you work. The JSON names only the tied channels in
+`candidates`. Pass `--channel NAME`, or ask the owner to make one route more specific in
+`.agents/huddle/brief.json`. This stop never falls through to the default or a waiting seat.
+
+**`multiple vacant channels: [...]`** or **`no vacant channel found for this role; ...`.** No route, no default,
+and not exactly one waiting seat. Pass `--channel NAME`, or ask the owner which channel this chat should take.
+
+**`requested seat SEAT is held by another session`.** Another chat holds that seat. There is no take-over:
+ask the holder to `leave`, or use another channel. If the holding chat is gone and its session is lost, the seat
+stays held; use another channel name for the work.
+
+**`session already holds SEAT; leave that seat explicitly before switching`.** A session holds one seat per
+project. Leave it with the [`leave`](commands.md#agent-huddle-leave) command and your session, then join the
+other.
+
+**`a stable session identifier is required`** or **`invalid session`.** Pass the chat's own ID with
+`--session`, or `--new-session` once and keep the ID it returns in that chat. Sessions match
+`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`.
+
+**`channel not approved for this join`** (MCP). The operator's `AGENT_HUDDLE_MCP_CHANNEL` or `..._CHANNELS`
+does not allow that channel. `huddle_info` lists the allowed names in `permitted_channel_names`.
+
+**The brief is ignored.** `team-info` shows `foundation.status`. `absent` means no file at
+`.agents/huddle/brief.json`; `invalid` comes with the reason in `foundation.error`. A routed channel also needs
+the place you work in to be under one of its `paths`: check `route_path` in the receipt, or pass `--path`.
+
+## Sending and acknowledging
+
+**`channel seat requires its joined --session`.** Writing as a seat (send or ack) needs the session that holds
+it.
+
+**`invalid transition queued -> running`** (or another pair). Messages move queued, received, running,
+completed, with failed allowed from any open state. Acknowledge `received` before `running`.
+
+**`expired message cannot be claimed or started`.** The message outlived its TTL. Ask the sender to send it
+again with a new ID. A queued or received message can still be marked failed.
+
+**`duplicate id has different payload`.** A message ID names one message forever. A retry must repeat the same
+sender, recipient, reply link and body byte for byte; anything new needs a new ID.
+
+**`message content retired after 24-hour retention`** or **`message retired after retention; ...`.** The body
+was removed after its retention period. The ID stays reserved.
+
+**`body must contain text and be at most 65536 bytes`.** Send long text in parts, or point to a file in the
+project instead of pasting it.
+
+**`standard input is closed; pass a --body-file path instead of -`.** Some hosts run commands without
+standard input. Write the body to a file and pass its path.
+
+**`sender and recipient must be on the same channel, including replies`.** Seats of different channels cannot
+write to each other. Join the channel of the message you answer.
+
+## Notices and hooks
+
+**The hook prints nothing.** That is normal when the seat has no open mail, and with `--cooldown` when nothing
+arrived since the last line and the cooldown has not passed. Run the hook's command by hand in a terminal to
+see the line, or the error the hook discards with `2>/dev/null`.
+
+**The line repeats on every prompt.** The cooldown state could not be saved, for example because a sandboxed
+hook cannot write `~/.local/state`. Without saved state the line is printed every time, as without
+`--cooldown`.
+
+**`the notices --cooldown state directory must be outside the mailbox root`**, **`... must be absolute`**,
+**`LOCALAPPDATA is not set; ...`.** Set `XDG_STATE_HOME` (or `LOCALAPPDATA` on Windows) to an absolute folder
+of your own that is not inside the mailbox.
+
+**The other chat never answers.** A join receipt proves a seat is held, not that its chat is listening. Agent
+Huddle never wakes a chat: the other chat sees mail when it reads its inbox or when its hook runs. See
+[hosts.md](hosts.md#waking-an-idle-chat).
+
+## Setup and the mailbox
+
+**`setup lock exists: PATH; verify the owner is no longer running before removing it`** or **`another
+bootstrap holds the installation lock`.** Another `bootstrap.py` is running for the same install directory, or
+one was killed. Wait for it; if no bootstrap is running, delete the lock file the message names.
+
+**`workspace binding collision: PATH has unrelated or conflicting content; ...`.** The project already has a
+file where bootstrap writes one: an edited launcher or project skill (an edited 0.4.0 skill counts), or an
+instructions file whose marked join block was changed. Compare it with what you want to keep, move your
+changes elsewhere, remove the file, and run bootstrap again.
+
+**`a different team binding already exists here; refusing to overwrite it`.** The project is bound to another
+mailbox or project. To move it, delete `.agent-huddle/team.json` after every chat has left, then bind again.
+
+**`missing mailbox database: ...; confirm the shared mailbox path`** (or `missing mailbox configuration`). The binding
+names a mailbox root that is not there, for example after the mailbox was moved. Move it back, or rebind the
+project to its new root as above.
+
+**`existing config roster differs; reuse its exact roster or choose a new root`.** A mailbox root already
+holds this project with another roster. Run bootstrap with the same `--agents`, or edit `config.json` by hand.
+
+**A symlink loop in a path.** A mailbox root inside a symlink loop is refused with one JSON error and exit 2 on
+every supported Python (`capabilities` still answers). A place inside a loop matches no brief route.
+
+**`Python 3.10 or newer is required`.** Run `bootstrap.py` with Python 3.10 or newer. After setup, use the
+interpreter in the command prefix the context file shows, not the system `python3`.
+
+## Still stuck
+
+`agent-huddle --root ROOT doctor` checks the mailbox read-only. `team-info` shows the binding, the brief and who
+holds which seat, without joining. Neither prints a session, so both outputs are safe to paste into an issue.
