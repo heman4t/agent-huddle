@@ -148,6 +148,10 @@ class ReadingTests(BriefCase):
             with self.subTest(pattern=pattern):
                 self.write(raw=raw)
                 self.refused(pattern)
+        key = json.dumps("k" * 30000)
+        self.write(raw=f'{{{key}: 1, {key}: 2}}'.encode())
+        self.refused("duplicate")
+        self.assertLessEqual(len(self.read()["error"]), 300)  # a refusal never echoes the file back
         self.file.unlink()
         self.file.mkdir()
         self.refused("regular file")

@@ -150,7 +150,7 @@ def foundation(directory: Path | None, agents, allowed=None) -> dict:
         brief["channels"] = [c for c in brief["channels"] if allowed is None or c["name"] in allowed]
         return {**found, "status": "present", "notice": NOTICE, **brief}
     except ProtocolError as error:
-        return {**found, "status": "invalid", "notice": NOTICE, "error": str(error)}
+        return {**found, "status": "invalid", "notice": NOTICE, "error": str(error)[:300]}
     except OSError as error:
         return {**found, "status": "invalid", "notice": NOTICE,
                 "error": "brief cannot be read: " + (error.strerror or type(error).__name__)}
