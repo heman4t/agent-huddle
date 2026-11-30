@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import sqlite3
 import stat
+import unicodedata
 
 from .channels import ProtocolError, channel_seats, roster
 from .cli import load_configuration, unique_object
@@ -216,15 +217,38 @@ def _literal(glob: str) -> int:
     return sum(not any(mark in part for mark in "*?") for part in glob.split("/"))
 
 
-def below(directory: Path, location: Path) -> tuple[str, ...] | None:
-    """location's segments below directory, both judged where they really are; None when it is not inside.
+def _stored(parent: Path, typed: str) -> str:
+    """The name parent's directory stores for typed, which a case- or form-insensitive file system also opens."""
+    try:
+        status, names = os.lstat(parent / typed), os.listdir(parent)
+    except OSError:
+        return typed  # nothing there yet, or nothing to examine: the typed name is all there is
+    if typed in names:
+        return typed
+    return next((name for name in names if os.path.samestat(os.lstat(parent / name), status)), typed)
 
+
+def below(directory: Path, location: Path) -> tuple[str, ...] | None:
+    """location's segments below directory, each as its folder stores it, in Unicode NFC; None when not inside.
+
+    macOS and Windows open a name in any letter case, and macOS in any Unicode form, so neither path's text says
+    where it is: directory is found among location's parents by identity, and each name below by its entry.
     ~ is expanded, as discovery expands it in the same --path."""
     # os.path.realpath, as Path.resolve() is from Python 3.13 (until then resolve() raised RuntimeError for a loop).
-    base, where = Path(os.path.realpath(directory)), Path(os.path.realpath(location.expanduser()))
-    if where != base and base not in where.parents:
+    base, where = os.stat(os.path.realpath(directory)), Path(os.path.realpath(location.expanduser()))
+    for depth, above in enumerate((where, *where.parents)):
+        try:
+            if os.path.samestat(os.stat(above), base):
+                break
+        except OSError:  # not there yet, or not to be examined (a loop): judged by the folders above it
+            continue
+    else:
         return None
-    return where.relative_to(base).parts
+    parts = []
+    for typed in where.parts[len(where.parts) - depth:]:
+        parts.append(_stored(above, typed))
+        above = above / parts[-1]
+    return tuple(unicodedata.normalize("NFC", part) for part in parts)
 
 
 def routed(found: dict, directory: Path | None, location: Path | None) -> list[tuple[str, str]]:
@@ -243,7 +267,8 @@ def routed(found: dict, directory: Path | None, location: Path | None) -> list[t
         return []
     matches = []
     for channel in found["channels"]:
-        covering = [glob for glob in channel["paths"] if _covers(tuple(glob.split("/")), parts)]
+        covering = [glob for glob in channel["paths"]
+                    if _covers(tuple(unicodedata.normalize("NFC", glob).split("/")), parts)]
         if covering:
             matches.append((channel["name"], max(covering, key=_literal)))
     return matches

@@ -354,6 +354,21 @@ class RouteTests(BriefCase):
             self.assertEqual(routed(self.read(), self.work, tilde), [("api", "sites/xyz")])
             self.assertEqual(below(self.work, tilde), ("sites", "xyz", "src"))
 
+    def test_a_location_is_matched_as_its_folders_store_their_names(self):
+        # macOS and Windows open any case of a name, and macOS any Unicode form; the brief names the stored folder.
+        from agent_huddle.foundation import below, routed
+        self.write({**VALID, "channels": [channel(paths=["sites/xyz"]), channel(name="cafe", paths=["café"])]})
+        (self.work / "sites" / "xyz" / "pages").mkdir(parents=True)
+        decomposed = "café"  # as Finder can leave a name typed café
+        (self.work / decomposed).mkdir()
+        found = self.read()
+        self.assertEqual(routed(found, self.work, self.work / decomposed), [("cafe", "café")])
+        insensitive = os.path.isdir(self.work / "SITES")
+        variant = self.work.parent / self.work.name.upper() / "Sites" / "XYZ" / "pages"
+        self.assertEqual(routed(found, self.work, variant), [("api", "sites/xyz")] if insensitive else [])
+        self.assertEqual(below(self.work, variant), ("sites", "xyz", "pages") if insensitive else None)
+        self.assertEqual(routed(found, self.work, self.work / "Sites" / "new"), [])  # not on disk: as typed
+
     @unittest.skipIf(os.name == "nt", "POSIX symlinks")
     def test_a_location_reached_through_a_symlink_is_judged_where_it_really_is(self):
         from agent_huddle.foundation import routed

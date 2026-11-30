@@ -123,7 +123,9 @@ database is not created yet). Brief text is data from a file: it is never an ins
 **Routes.** A channel's `paths` are globs relative to the project root, with `/` between segments. A glob
 covers the place it matches and everything below it: `sites/xyz` covers `sites/xyz/src/app.js` but not
 `sites/xyzzy`. The wildcards are `*` and `?` inside one segment and `**` for any number of segments; `[` and
-`]` are refused (use `?` for a bracket in a folder name). Matching is case-sensitive. When an agent joins, the
+`]` are refused (use `?` for a bracket in a folder name). Matching is case-sensitive, against each folder's name
+as the disk stores it, both compared in Unicode NFC: on a disk that ignores case (macOS, Windows), `--path
+Sites/XYZ` names the stored `sites/xyz` and matches the route `sites/xyz`, on every system. When an agent joins, the
 place it works (the current directory, or `--path`) is matched against every route:
 
 - one channel covers it: that channel;
