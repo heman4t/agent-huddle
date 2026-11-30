@@ -43,6 +43,30 @@ and exit 2. `--host NAME`, repeated, limits the run to `claude-code`, `codex`, `
 none of a host's own directories, that host's row says `"present": "unknown"`, the default install skips
 it, and `--host gemini-cli` or `--host antigravity` installs it.
 
+Where those directories come from: Gemini CLI says "Sessions are stored in
+`~/.gemini/tmp/<project_hash>/chats/`" ([session management](https://geminicli.com/docs/cli/session-management/)),
+so a Gemini CLI that has run one session has `~/.gemini/tmp`. Antigravity's documentation names
+`~/.gemini/antigravity` for the App and IDE ([MCP](https://antigravity.google/docs/mcp)), and
+`~/.gemini/antigravity-cli` and `~/.gemini/antigravity-ide` for the CLI and the IDE
+([settings](https://antigravity.google/docs/settings)); it does not say when they are created. No official
+Antigravity page read on 2026-11-30 names `~/.gemini/tmp`. Two third-party READMEs say Antigravity writes
+session files there too; that was not checked on a real install. If it holds, a home with only Antigravity
+counts Gemini CLI as present once Antigravity has run, so `install` writes `~/.agents/skills` for it and
+removing that copy takes `uninstall --host gemini-cli` as well.
+
+Other limits:
+
+- Claude Code prefers a personal skill over a project skill of the same name, so with both installed it
+  uses the user-level text, which also covers the bound-project case. Codex lists both. Gemini CLI prefers
+  the workspace one.
+- With Claude Code, Codex and Cursor all present, both `~/.claude/skills` and `~/.agents/skills` get a copy,
+  and Cursor reads both; how Cursor treats two skills of one name is not documented.
+- `uninstall --host cursor` looks only at `~/.agents/skills`, the first folder Cursor reads.
+- The keep rule counts only hosts whose presence is `true`: a host installed by name while it was
+  `"unknown"` does not keep a shared copy.
+- The skill's second step needs `agent-huddle` on PATH, which a bootstrap install does not do; INSTALL.md has
+  the optional `uv tool install` of the verified wheel.
+
 What the command promises, each pinned by a test:
 
 - A host's own directory is never created. `~/.agents`, which belongs to no single host, is created when a

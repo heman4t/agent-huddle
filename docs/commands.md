@@ -141,6 +141,11 @@ root, a symlink, a directory another account owns or may write, or a directory w
 refused with exit 2, checked before the mailbox opens. The state is a convenience, not a security
 boundary: editing it can only repeat a line or hold one back until new mail or the cooldown.
 
+One known case holds a line back: restoring a snapshot *into* the existing `mailbox.sqlite3` (for example with
+`cp` or SQLite's `.restore`) keeps the file's identity, so if the seat's newest row number comes back equal to
+the remembered one, that arrival is announced only when the cooldown passes. `inbox` still lists the mail, and
+the next arrival speaks at once. Switching to a snapshot in its own folder avoids it.
+
 `notices` opens the mailbox like the other commands, so it runs the normal retention pass. It never
 claims or acknowledges anything.
 

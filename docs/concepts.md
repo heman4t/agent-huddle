@@ -74,6 +74,11 @@ places in the worktree. If the worktree's link changes between discovery and use
 `linked worktree changed since discovery`. A worktree with its own binding uses it, and `team-bind` run in a
 worktree binds that worktree.
 
+A worktree has no launcher of its own either. From inside the worktree, run the main checkout's
+`.agent-huddle/join.py` by its path: it joins the team of the current directory, so the worktree's. The back
+link is compared as the operating system spells the path, so a worktree reached under another spelling (letter
+case on a case-insensitive disk, say) is refused until `git worktree repair` is run from that spelling.
+
 ## The brief and routes
 
 The **brief** is an optional file the owner writes at `.agents/huddle/brief.json`, next to `.agent-huddle/`. It
