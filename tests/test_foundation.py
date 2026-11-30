@@ -305,6 +305,9 @@ class RouteTests(BriefCase):
         found = self.read()
         self.assertEqual(routed(found, self.work, self.work / "shortcut"), ["api"])
         self.assertEqual(routed(found, self.work, self.work / "sites" / "away"), [])
+        (self.work / "sites" / "round").symlink_to(self.work / "sites" / "about")
+        (self.work / "sites" / "about").symlink_to(self.work / "sites" / "round")
+        self.assertEqual(routed(found, self.work, self.work / "sites" / "round" / "xyz"), [])  # a loop is nowhere
 
     def test_many_wildcards_cannot_stall_a_join(self):
         import threading

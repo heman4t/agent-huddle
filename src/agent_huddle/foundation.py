@@ -172,7 +172,10 @@ def routed(found: dict, directory: Path | None, location: Path | None) -> list[s
     """The listed channels whose path globs cover where the caller works, in brief order."""
     if found["status"] != "present" or directory is None or location is None:
         return []
-    base, where = directory.resolve(), Path(location).resolve()
+    try:
+        base, where = directory.resolve(), Path(location).resolve()
+    except RuntimeError:  # a symlink loop, which Python 3.13 and later resolve without raising
+        return []
     if where != base and base not in where.parents:
         return []
     parts = where.relative_to(base).parts
