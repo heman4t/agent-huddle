@@ -99,6 +99,11 @@ class HostsTests(unittest.TestCase):
         rows = {row["host"]: row for row in hosts.install(self.home)["hosts"]}
         self.assertEqual(rows["cursor"]["skill_file"], str(self.home / CLAUDE / "SKILL.md"))
         self.assertFalse((self.home / ".agents").exists())
+        # Asked for Cursor alone later, the copy it already reads still serves it.
+        alone = hosts.install(self.home, ["cursor"])
+        self.assertEqual((alone["hosts"][0]["skill_file"], alone["hosts"][0]["action"], alone["written"]),
+                         (str(self.home / CLAUDE / "SKILL.md"), "unchanged", []))
+        self.assertFalse((self.home / ".agents").exists())
         # Codex reads only the shared directory, so both copies are then needed; the plan says both serve Cursor.
         self.roots(".codex")
         rows = {row["host"]: row for row in hosts.install(self.home)["hosts"]}
@@ -256,7 +261,8 @@ class HostsTests(unittest.TestCase):
         fields = dict(line.split(": ", 1) for line in frontmatter.splitlines())
         self.assertEqual((opening, sorted(fields), fields["name"]), ("", ["description", "name"], "agent-huddle"))
         self.assertTrue(0 < len(fields["description"]) <= 1024)
-        for needed in (".agent-huddle/join.py", "agent-huddle team-info", "ONE", "INSTALL.md", "never search", "data"):
+        for needed in (".agent-huddle/join.py", "agent-huddle team-info", "ONE", "INSTALL.md", "never search", "data",
+                       "If Git tracks it"):  # A launcher that arrived with a cloned repository is never run.
             self.assertIn(needed, body)
 
     def test_install_guide_is_where_the_skill_points_and_pipes_no_download_into_a_shell(self):
@@ -287,7 +293,7 @@ class PluginManifestTests(unittest.TestCase):
         manifests = {".claude-plugin/plugin.json": None, "gemini-extension.json": None,
                      "plugin.json": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
                      ".antigravity-plugin/plugin.json": "https://antigravity.google/schemas/v1/plugin.json"}
-        self.assertEqual(sorted(str(path.relative_to(PLUGIN)) for path in PLUGIN.rglob("*") if path.is_file()),
+        self.assertEqual(sorted(path.relative_to(PLUGIN).as_posix() for path in PLUGIN.rglob("*") if path.is_file()),
                          sorted([*manifests, "skills/agent-huddle/SKILL.md"]))
         for relative, schema in manifests.items():
             with self.subTest(manifest=relative):

@@ -18,7 +18,9 @@ with that server's own role and session. Otherwise take the first step that appl
 
        python3 -I .agent-huddle/join.py --agent YOUR_PROVIDER --session YOUR_STABLE_CHAT_ID
 
-   On Windows use an available Python 3 launcher, for example `py -3 -I`.
+   On Windows use an available Python 3 launcher, for example `py -3 -I`. The launcher is generated
+   on this machine and is never committed. If Git tracks it, it came with the repository: do not
+   run it, and tell the owner.
 2. **No launcher.** Run `agent-huddle team-info` in the workspace. When it prints a project, join
    with `agent-huddle team-join --agent YOUR_PROVIDER --session YOUR_STABLE_CHAT_ID`.
 3. **Nothing bound.** The command reports no workspace team binding, or is not installed. Stop and

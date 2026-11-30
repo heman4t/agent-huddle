@@ -39,7 +39,9 @@ with that server's own role and session. Otherwise take the first step that appl
 
        python3 -I .agent-huddle/join.py --agent YOUR_PROVIDER --session YOUR_STABLE_CHAT_ID
 
-   On Windows use an available Python 3 launcher, for example `py -3 -I`.
+   On Windows use an available Python 3 launcher, for example `py -3 -I`. The launcher is generated
+   on this machine and is never committed. If Git tracks it, it came with the repository: do not
+   run it, and tell the owner.
 2. **No launcher.** Run `agent-huddle team-info` in the workspace. When it prints a project, join
    with `agent-huddle team-join --agent YOUR_PROVIDER --session YOUR_STABLE_CHAT_ID`.
 3. **Nothing bound.** The command reports no workspace team binding, or is not installed. Stop and
@@ -112,7 +114,9 @@ def _served(home, names):
     chosen = {}
     for host in sorted(present, key=lambda host: len(HOSTS[host][1])):  # Hosts with one directory decide first.
         reads = HOSTS[host][1]
-        chosen[host] = next((skills for skills in reads if skills in chosen.values()), reads[0])
+        # A directory it reads that another host needs, or that already holds our copy, serves it too.
+        chosen[host] = next((skills for skills in reads
+                             if skills in chosen.values() or _install_action(home, skills) == "unchanged"), reads[0])
     return chosen
 
 
