@@ -260,6 +260,10 @@ NEW_DIR must exist and NEW_DIR must not; it may not be inside the mailbox. Wait 
 `"verified": true`. The copy holds message bodies and seat assignments: keep it private. Pause roster
 edits while backing up, since `config.json` is copied as a separate file.
 
+A snapshot is a complete mailbox root. To rehearse a restore, copy it to an isolated folder and run `doctor`
+there. To switch to it for real, stop every chat of the old mailbox first, then point the binding at the
+snapshot (delete `.agent-huddle/team.json` and bind again with `--root` naming it). Never run chats on both.
+
 ### `agent-huddle capabilities`
 
 ```text
