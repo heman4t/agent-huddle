@@ -50,6 +50,18 @@ def state_file(root: Path, project: str, agent: str) -> Path:
     return directory / (hashlib.sha256(key).hexdigest() + ".json")
 
 
+def _status(path: Path, follow: bool = True) -> os.stat_result | None:
+    """The entry's status, or None when nothing is there; any other failure raises.
+
+    Not Path.exists() or is_symlink(): from Python 3.14 they answer False to every OSError, so an entry that
+    cannot be examined would pass for an absent one.
+    """
+    try:
+        return os.stat(path) if follow else os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
 def _inside(directory: Path, root: Path) -> bool:
     """Compared by file identity, so a case variant or another alias of the root is the root.
 
@@ -57,19 +69,21 @@ def _inside(directory: Path, root: Path) -> bool:
     """
     if directory.is_relative_to(root):
         return True
-    if not root.exists():
+    mark = _status(root)
+    if mark is None:
         return False
-    mark = root.stat()
-    return any(part.exists() and os.path.samestat(part.stat(), mark) for part in (directory, *directory.parents))
+    return any((found := _status(part)) is not None and os.path.samestat(found, mark)
+               for part in (directory, *directory.parents))
 
 
 def _refuse_unsafe(path: Path) -> None:
     """No symlink anywhere in the state, and no directory another account owns or may write (the team-file rule)."""
-    for part in (path.parent.parent, path.parent, path):
-        if part.is_symlink():
+    found = {part: _status(part, follow=False) for part in (path.parent.parent, path.parent, path)}
+    for part, status in found.items():
+        if status is not None and stat.S_ISLNK(status.st_mode):
             raise ProtocolError(f"refusing a symlink in the notices --cooldown state: {part}")
     for part in (path.parent.parent, path.parent):
-        if part.exists():
+        if found[part] is not None:
             _owned(part, "the notices --cooldown state directory")
 
 

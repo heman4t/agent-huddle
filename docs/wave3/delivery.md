@@ -225,6 +225,13 @@ Round-4 review fixes added, in `tests/test_notice_state.py` (each seen to fail b
 `test_a_symlink_loop_in_the_state_location_is_a_json_error_on_every_python` runs `state_file` and the CLI in-process
 under both `Path.resolve()` behaviours (3.10-3.12 and 3.13+, the one not native to the runner stood in with
 `unittest.mock`), and expects exit 2, the JSON error and nothing on stdout from each.
+`test_an_entry_that_cannot_be_examined_is_an_error_not_absent_on_every_python` covers the other pathlib change that
+decided a refusal: from Python 3.14, `Path.exists()`, `is_dir()`, `is_file()` and `is_symlink()` return False for
+every `OSError` (https://docs.python.org/3/library/pathlib.html, "Querying file type and status", "Changed in version
+3.14"), where 3.10-3.13 raise all but a few. The symlink, ownership and "inside the root" checks therefore read
+`os.lstat`/`os.stat` themselves and treat only `FileNotFoundError` as "nothing there"; an unsearchable `agent-huddle/`
+or mailbox parent is an error (exit 2) on every version, never "no symlink" or "a root that does not exist". The test
+runs natively and with those four methods given the 3.14 behaviour through `unittest.mock`.
 
 **Finding outside this lane.** `notices` is not strictly read-only on the store today, and was not in 0.4.0 either:
 it opens the store through `Mailbox()`, which creates a missing store and runs the 24-hour retention pass

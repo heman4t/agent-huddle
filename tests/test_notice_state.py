@@ -1,5 +1,5 @@
 """Caller-side cooldown state for `notices --text --cooldown`: location, naming, refusals, atomic private writes."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import errno
 import io
 import json
@@ -37,6 +37,24 @@ def resolve_until_312(path, strict=False):
 def resolve_from_313(path, strict=False):
     """Path.resolve() from 3.13 is os.path.realpath(): a loop raises nothing unless strict."""
     return type(path)(os.path.realpath(path, strict=strict))
+
+
+def lenient(query):
+    """A Path query as Python 3.14 has it: False for any OSError, not only for a missing file."""
+    def answer(path, *args, **kwargs):
+        try:
+            return query(path, *args, **kwargs)
+        except OSError:
+            return False
+    return answer
+
+
+@contextmanager
+def pathlib_from_314():
+    with ExitStack() as stack:
+        for name in ("exists", "is_dir", "is_file", "is_symlink"):
+            stack.enter_context(mock.patch.object(Path, name, lenient(getattr(Path, name))))
+        yield
 
 
 class NoticeStateTests(unittest.TestCase):
@@ -102,6 +120,23 @@ class NoticeStateTests(unittest.TestCase):
                 code, out, err = cli(*root, "notices", "--project", "demo", "--agent", "reviewer", "--text", "--cooldown", "300")
                 self.assertEqual((code, out), (2, ""), err)
                 self.assertIn("symlink loop", json.loads(err)["error"])
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX search permission, which root bypasses")
+    def test_an_entry_that_cannot_be_examined_is_an_error_not_absent_on_every_python(self):
+        path = self.path()
+        record(path, 1, 1.0)
+        locked = self.top / "locked"
+        (locked / "mail").mkdir(parents=True)
+        for directory in (path.parent.parent, locked):  # their entries can no longer be looked at
+            directory.chmod(0o600)
+            self.addCleanup(directory.chmod, 0o700)
+        for name, pathlib in (("native", nullcontext()), ("3.14", pathlib_from_314())):
+            with self.subTest(pathlib=name), pathlib:
+                with self.assertRaises(PermissionError):  # not "no symlink and no directory there"
+                    due(path, 1, 300, 1.0)
+                with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.top / "state-other")}):
+                    with self.assertRaises(PermissionError):  # not "a root that does not exist yet"
+                        state_file(locked / "mail", "demo", "claude-work")
 
     @unittest.skipUnless(os.name == "nt", "LOCALAPPDATA is the Windows location")
     def test_windows_location_is_local_app_data(self):
