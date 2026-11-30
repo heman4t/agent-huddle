@@ -414,11 +414,31 @@ def bound_workspace(options, args):
     return Path(json.loads(run(options + ["-c", resolver, *argv])))
 
 
+def claude_skill_link(workspace, skill, claude_skill):
+    """Why the Claude Code copy is not written, or None. A symlink on its path is never written through,
+    and the copy is optional: it never stops the binding."""
+    path = workspace
+    for part in Path(claude_skill).parts:
+        path = path / part
+        if path.is_symlink():
+            try:
+                served = (workspace / claude_skill).resolve() == (workspace / skill).resolve()
+            except (OSError, RuntimeError):  # A symlink loop serves nothing.
+                served = False
+            if served:
+                return f"served through the symlink {path}: it resolves to {workspace / skill}"
+            return f"not written: symlink in the path: {path}; bootstrap never writes through a symlink"
+    return None
+
+
 def bind_workspace(prefix, options, args, workspace):
     launcher = ".agent-huddle/join.py"
     skill = ".agents/skills/agent-huddle/SKILL.md"
     claude_skill = ".claude/skills/agent-huddle/SKILL.md"  # Claude Code does not read .agents/skills.
-    files = [(launcher, launcher_bytes(options[0]), False), (skill, BOUND_SKILL, False), (claude_skill, BOUND_SKILL, False)]
+    claude_note = claude_skill_link(workspace, skill, claude_skill)
+    files = [(launcher, launcher_bytes(options[0]), False), (skill, BOUND_SKILL, False)]
+    if claude_note is None:
+        files.append((claude_skill, BOUND_SKILL, False))
     guidance = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] if args.add_agent_guidance else []
     files.extend((name, GUIDANCE, True) for name in guidance)
     # Detect all ordinary collisions before committing the team descriptor.
@@ -435,9 +455,13 @@ def bind_workspace(prefix, options, args, workspace):
         raise SetupError("team-bind returned a different workspace; no launcher was written")
     for name, data, managed in files:
         publish_workspace_file(workspace, name, data, guidance=managed)
-    return {"workspace": str(workspace), "team_file": str(expected), "launcher": str(workspace / launcher),
-            "skill": str(workspace / skill), "claude_skill": str(workspace / claude_skill),
-            "guidance_files": [str(workspace / path) for path in guidance]}
+    served = claude_note is None or claude_note.startswith("served ")
+    binding = {"workspace": str(workspace), "team_file": str(expected), "launcher": str(workspace / launcher),
+               "skill": str(workspace / skill), "claude_skill": str(workspace / claude_skill) if served else None,
+               "guidance_files": [str(workspace / path) for path in guidance]}
+    if claude_note is not None:
+        binding["claude_skill_note"] = claude_note
+    return binding
 
 
 def setup(args):

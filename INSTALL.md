@@ -129,7 +129,10 @@ It writes, inside the workspace only:
 
 - `.agent-huddle/team.json`, the binding, and `.agent-huddle/join.py`, a launcher for this machine
   (do not commit the launcher);
-- `.agents/skills/agent-huddle/SKILL.md` and `.claude/skills/agent-huddle/SKILL.md`, the project skill;
+- `.agents/skills/agent-huddle/SKILL.md` and `.claude/skills/agent-huddle/SKILL.md`, the project skill.
+  Nothing is written through a symlink: when `.claude/skills` links to `.agents/skills` the one copy
+  serves both, and any other link skips the Claude Code copy; `claude_skill_note` in the output says
+  which;
 - with `--add-agent-guidance`, a marked pointer appended to `AGENTS.md` and `GEMINI.md`, and to an
   existing `CLAUDE.md`. A missing `CLAUDE.md` is created as the one line `@AGENTS.md`, so Claude Code
   keeps reading the project's `AGENTS.md`.

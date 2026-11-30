@@ -284,7 +284,19 @@ $ cat ROOT/project/CLAUDE.md
 `.claude/skills/agent-huddle/SKILL.md` gets the same bytes as `.agents/skills/agent-huddle/SKILL.md`
 (`bootstrap.BOUND_SKILL`, unchanged). It goes through the same path as the existing skill:
 collision check before the team descriptor is written, identical file left alone, different file
-stops the run, symlinked component refused. The binding result has a new key, `claude_skill`.
+stops the run. The binding result has a new key, `claude_skill`.
+
+A symlink on the way to the Claude Code copy is never written through, and never stops the binding
+(`bootstrap.claude_skill_link`). A common layout links `.claude/skills` to `../.agents/skills`.
+
+| Symlink on `.claude/skills/agent-huddle/SKILL.md`'s path | Result (exit 0, the rest of the binding written) |
+| --- | --- |
+| none | written; `claude_skill` is its path |
+| resolves to `.agents/skills/agent-huddle/SKILL.md`, the file bootstrap writes | not written again; `claude_skill` is its path and `claude_skill_note` says `served through the symlink LINK: ...` |
+| any other | not written; `claude_skill` is `null` and `claude_skill_note` says `not written: symlink in the path: LINK; ...` |
+
+A workspace that 0.4.0 bound with `.claude/skills` linked to `.agents/skills` rebinds with exit 0
+(a test builds that state as the upgrade test below does).
 
 Upgrade from 0.4.0. `BOUND_SKILL` has the same SHA-256 in 0.3.0, 0.4.0 and this branch
 (`0f7e3290...bf7ce58`); a test pins it. A real rehearsal: a bundle built from `main` (0.4.0) bound a

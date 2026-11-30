@@ -337,6 +337,78 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse((repo / ".agent-huddle").exists())
         self.assertFalse((repo / ".agents").exists())
 
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
+    def test_a_symlinked_claude_code_skill_path_is_never_written_through_and_never_fails_the_bind(self):
+        # A common layout points .claude/skills at .agents/skills; then the Claude Code copy is the project skill.
+        bootstrap = self.module()
+        elsewhere = self.work / "dotfiles"
+        layouts = {"no symlink": {}, "skills to .agents": {".claude/skills": "../.agents/skills"},
+                   ".claude to .agents": {".claude": ".agents"}, ".claude elsewhere": {".claude": elsewhere / "claude"},
+                   "skill directory elsewhere": {".claude/skills/agent-huddle": elsewhere / "agent-huddle"}}
+        for name, links in layouts.items():
+            with self.subTest(layout=name):
+                repo = self.work / name
+                (repo / ".agents" / "skills").mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                for link, target in links.items():
+                    if isinstance(target, Path):
+                        target.mkdir(parents=True)
+                    (repo / link).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / link).symlink_to(target)
+                binding = self.call("--bind-workspace", str(repo))["workspace_binding"]  # Exit 0.
+                skill = repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md"
+                self.assertEqual(skill.read_bytes(), bootstrap.BOUND_SKILL)  # The rest of the binding is written.
+                self.assertTrue((repo / ".agent-huddle" / "join.py").is_file())
+                for link, target in links.items():
+                    self.assertTrue((repo / link).is_symlink())
+                    if isinstance(target, Path):
+                        self.assertEqual(list(target.iterdir()), [])  # Nothing was written through the link.
+                claude = (repo / ".claude" / "skills" / "agent-huddle" / "SKILL.md").absolute()
+                if not links:
+                    self.assertEqual((Path(binding["claude_skill"]), claude.read_bytes()), (claude.resolve(), bootstrap.BOUND_SKILL))
+                    self.assertNotIn("claude_skill_note", binding)
+                    continue
+                (link,) = links
+                self.assertIn(str(repo.resolve() / link), binding["claude_skill_note"])
+                if name.endswith("to .agents"):
+                    self.assertEqual(Path(binding["claude_skill"]).resolve(), skill.resolve())
+                    self.assertIn("served through the symlink", binding["claude_skill_note"])
+                    self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), ["SKILL.md"])
+                else:
+                    self.assertIsNone(binding["claude_skill"])
+                    self.assertIn("not written: symlink in the path", binding["claude_skill_note"])
+
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
+    def test_rebinding_a_0_4_0_workspace_whose_claude_skills_links_to_agents_skills_succeeds(self):
+        repo = self.work / "linked skills"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        bootstrap = self.module()
+        args = ("--bind-workspace", str(repo), "--default-channel", "review", "--add-agent-guidance")
+        self.call(*args)
+        launch = repo / ".agent-huddle" / "join.py"
+        skill = repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md"
+        current = launch.read_bytes()
+        # What 0.4.0 wrote, as in the upgrade test above, and the owner's link from .claude/skills to .agents/skills.
+        self.assertEqual(hashlib.sha256(skill.read_bytes()).hexdigest(), SKILL_0_4_0)
+        shutil.rmtree(repo / ".claude")
+        launch.write_bytes(bootstrap.launcher_bytes(str(self.work / "runtime 0.4.0" / "envs" / ("0.4.0-" + "4" * 64) / "bin/python")))
+        (repo / "CLAUDE.md").write_bytes(bootstrap.GUIDANCE)
+        (repo / ".claude").mkdir()
+        (repo / ".claude" / "skills").symlink_to(Path("..", ".agents", "skills"))
+        kept = [skill, repo / "AGENTS.md", repo / "CLAUDE.md", repo / "GEMINI.md", repo / ".agent-huddle" / "team.json"]
+        before = [path.read_bytes() for path in kept]
+        binding = self.call(*args)["workspace_binding"]
+        self.assertEqual(before, [path.read_bytes() for path in kept])
+        self.assertEqual(launch.read_bytes(), current)
+        self.assertTrue((repo / ".claude" / "skills").is_symlink())
+        self.assertEqual(sorted(path.name for path in (repo / ".agents" / "skills" / "agent-huddle").iterdir()), ["SKILL.md"])
+        self.assertIn("served through the symlink", binding["claude_skill_note"])
+        receipt = subprocess.run([sys.executable, "-I", str(launch), "--agent", "writer", "--session", "after-upgrade"],
+                                 cwd=repo, capture_output=True, text=True, timeout=15)
+        self.assertEqual(receipt.returncode, 0, receipt.stderr)
+        self.assertIn("writer-review", receipt.stdout)
+
     def test_rebinding_a_workspace_bound_by_0_4_0_succeeds_and_adds_the_claude_code_skill(self):
         repo = self.work / "bound by 0.4.0"
         repo.mkdir()
