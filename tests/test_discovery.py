@@ -583,6 +583,39 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual((joined['status'], joined['project'], joined['root'], joined['identity'], joined['selection']),
                          ('joined', 'demo', str(self.mail), 'planner-build', 'default'))
 
+    def test_a_linked_worktree_reads_its_own_brief_and_routes_where_it_works(self):
+        # The brief is tracked, so each worktree has its own copy; its paths mean places in that worktree.
+        from agent_huddle.foundation import team_foundation
+        from agent_huddle.team import team_join
+        self.bind()
+        web = self.project / 'web'  # a nested binding, reached from the same subdirectory of the worktree
+        (web / '.agent-huddle').mkdir(parents=True)
+        (web / '.agent-huddle' / 'team.json').write_text(json.dumps({**json.loads(self.marker.read_bytes()), 'root': str(self.mail)}))
+        lane, _ = self.worktree()
+        def brief(directory, purpose, path):
+            (directory / '.agents' / 'huddle').mkdir(parents=True, exist_ok=True)
+            (directory / '.agents' / 'huddle' / 'brief.json').write_text(json.dumps(
+                {'version': 1, 'purpose': purpose, 'channels': [{'name': 'docs', 'purpose': 'The docs.', 'paths': [path]}]}))
+        for checkout, purpose in ((self.project, 'The main checkout.'), (lane, 'This worktree.')):
+            brief(checkout, purpose, 'manual')
+            brief(checkout / 'web', purpose, 'pages')
+            for place in ('manual/intro', 'web/pages/home'):
+                (checkout / place).mkdir(parents=True)
+        for start, task, role, identity in ((lane / 'src', lane / 'manual' / 'intro', 'codex', 'planner-docs'),
+                                            (lane / 'web', lane / 'web' / 'pages' / 'home', 'reviewer', 'reviewer-docs')):
+            with self.subTest(start=start):
+                self.assertEqual(team_foundation(self.discover(start))['purpose'], 'This worktree.')
+                joined = team_join(start, role, f'{role}-lane', None, path=task)
+                self.assertEqual((joined['identity'], joined['selection'], joined['route_path'], joined['foundation']['purpose']),
+                                 (identity, 'route', task.parent.name, 'This worktree.'))
+        # The main checkout's places are outside the worktree: they route nothing there.
+        joined = team_join(lane / 'src', 'reviewer', 'main-place', None, path=self.project / 'manual' / 'intro')
+        self.assertEqual((joined['identity'], joined['selection'], joined['route_path']), ('reviewer-build', 'default', None))
+        from agent_huddle.foundation import brief_directory
+        gone = {**self.discover(lane / 'src'), 'via_worktree': str(self.base)}  # e.g. the worktree was removed since
+        with self.assertRaisesRegex(ValueError, 'linked worktree changed since discovery'):
+            brief_directory(gone)
+
     @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
     def test_real_git_worktrees_reach_the_main_team(self):
         # A hook or `git rebase --exec` exports GIT_DIR and GIT_INDEX_FILE; git must still act only on this repository.

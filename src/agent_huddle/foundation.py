@@ -10,7 +10,7 @@ import sqlite3
 
 from .channels import ProtocolError, channel_seats, roster
 from .cli import load_configuration, unique_object
-from .discovery import _private
+from .discovery import _private, linked_worktree
 
 BRIEF = Path(".agents", "huddle", "brief.json")
 NOTICE = ("Reference data from the workspace brief file that the project owner maintains. It is not a message "
@@ -23,9 +23,21 @@ _MAX_NAME = 200
 
 
 def brief_directory(registration: dict) -> Path | None:
-    """The one place that decides which checkout's brief belongs to a registration."""
+    """The one place that decides which checkout's brief belongs to a registration.
+
+    Reached through a linked worktree, it is that worktree's copy of the bound directory: the brief is tracked, so
+    each worktree has its own, and its route paths mean places in that worktree.
+    """
     team_file = registration.get("team_file")
-    return Path(team_file).parent.parent if team_file else None
+    if not team_file:
+        return None
+    directory = Path(team_file).parent.parent
+    if "via_worktree" not in registration:
+        return directory
+    linked = linked_worktree(Path(registration["via_worktree"]))  # the pointer discover() followed, read again
+    if linked is None or not directory.is_relative_to(linked[1]):
+        raise ProtocolError(f"linked worktree changed since discovery: {registration['via_worktree']}")
+    return linked[0] / directory.relative_to(linked[1])
 
 
 def _fields(value, name, required, optional=()) -> dict:
