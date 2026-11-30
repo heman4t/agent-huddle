@@ -35,8 +35,11 @@ agent-huddle hosts [plan|install|uninstall] [--host NAME]... [--yes]
 | Skill file | Serves | A host counts as present when this exists |
 | --- | --- | --- |
 | `~/.claude/skills/agent-huddle/SKILL.md` | Claude Code; Cursor also reads it | `~/.claude` |
-| `~/.agents/skills/agent-huddle/SKILL.md` | Codex, Gemini CLI, Cursor, Copilot CLI | `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.copilot` |
-| `~/.gemini/config/skills/agent-huddle/SKILL.md` | Antigravity | `~/.gemini/antigravity`, `~/.gemini/antigravity-ide` or `~/.gemini/antigravity-cli`. With only `~/.gemini`, which is also Gemini CLI's, Antigravity is `"present": "unknown"` and is installed only when named with `--host antigravity` |
+| `~/.agents/skills/agent-huddle/SKILL.md` | Codex, Gemini CLI, Cursor, Copilot CLI | `~/.codex`, `~/.gemini/tmp` (Gemini CLI), `~/.cursor`, `~/.copilot`. With `~/.gemini` but no `~/.gemini/tmp`, Gemini CLI is `"present": "unknown"` and is installed only when named with `--host gemini-cli` |
+| `~/.gemini/config/skills/agent-huddle/SKILL.md` | Antigravity | `~/.gemini/antigravity`, `~/.gemini/antigravity-ide` or `~/.gemini/antigravity-cli`. With `~/.gemini` but none of these, Antigravity is `"present": "unknown"` and is installed only when named with `--host antigravity` |
+
+`~/.gemini` belongs to both Gemini CLI and Antigravity, so on its own it makes neither present;
+each needs a directory that its own documentation names for its data (Decisions, item 2).
 
 Rules, each pinned by a test in `tests/test_hosts.py`:
 
@@ -65,8 +68,9 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   `fail: ` and the error), the others are still installed, the whole result is printed on stdout
   and the command exits 2. Only the rows of hosts that location was being installed for say
   `fail: ` and are named on stderr; a host that is not present keeps `skip: host not present`
-  although its row names the same location. `uninstall --yes` does the same when removing a location fails: the
-  others are still removed, the failed row says `fail: ` and the error, and it exits 2.
+  although its row names the same location. `uninstall --yes` does the same when removing a
+  location fails: the others are still removed, the failed row says `fail: ` and the error, and it
+  exits 2.
 - A location that cannot even be read (for example `~/.claude/skills` with mode 000) gets a
   `fail: ` row in `plan`, `install` and `uninstall`; every other location is planned, installed or
   removed as usual. `plan` then prints the whole plan and exits 2 (`failed for HOST; see each
@@ -74,11 +78,13 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
 
 ### Captured output
 
-`~/.claude`, `~/.codex`, `~/.gemini` and `~/.gemini/antigravity` exist; Cursor and Copilot CLI are
-not installed. Without `~/.gemini/antigravity` the Antigravity row would read `"present": "unknown"`
-and `"action": "skip: unknown whether antigravity is installed: ~/.gemini is shared with another host
-and none of ~/.gemini/antigravity, ~/.gemini/antigravity-ide, ~/.gemini/antigravity-cli exists; name
-it with --host antigravity to install"`.
+`~/.claude`, `~/.codex`, `~/.gemini/tmp` and `~/.gemini/antigravity` exist; Cursor and Copilot CLI
+are not installed. Without `~/.gemini/antigravity` the Antigravity row would read
+`"present": "unknown"` and `"action": "skip: unknown whether antigravity is installed: ~/.gemini is
+shared with another host and holds none of antigravity's own data directories
+(~/.gemini/antigravity, ~/.gemini/antigravity-ide, ~/.gemini/antigravity-cli); name it with --host
+antigravity to install"`. Without `~/.gemini/tmp` the Gemini CLI row reads the same way (see the
+Antigravity-only run below).
 
 ```console
 $ agent-huddle hosts plan
@@ -231,6 +237,119 @@ stderr: {"error": "unknown host 'emacs'; known hosts: claude-code, codex, gemini
 exit 2
 ```
 
+Only `~/.gemini/antigravity` exists (Antigravity installed, Gemini CLI not known to be). Nothing is
+written to `~/.agents` until the owner names Gemini CLI:
+
+```console
+$ agent-huddle hosts install --yes
+{"command": "install", "applied": true, "written": ["/home/dev/.gemini/config/skills/agent-huddle/SKILL.md"]}
+   claude-code  skip: host not present
+   codex        skip: host not present
+   gemini-cli   skip: unknown whether gemini-cli is installed: ~/.gemini is shared with another host and holds none of gemini-cli's own data directories (~/.gemini/tmp); name it with --host gemini-cli to install
+   cursor       skip: host not present
+   copilot-cli  skip: host not present
+   antigravity  install
+exit 0
+
+$ find ~ -type f
+~/.gemini/config/skills/agent-huddle/.agent-huddle-receipt.json
+~/.gemini/config/skills/agent-huddle/SKILL.md
+
+$ agent-huddle hosts install --yes --host gemini-cli
+{"command": "install", "applied": true, "written": ["/home/dev/.agents/skills/agent-huddle/SKILL.md"]}
+   gemini-cli  install
+exit 0
+```
+
+Claude Code, Codex, Cursor and Copilot CLI present. The plan serves Cursor from `~/.agents/skills`,
+so that copy is kept for it, and `~/.claude/skills` serves Claude Code alone:
+
+```console
+$ agent-huddle hosts install --yes
+{"command": "install", "applied": true, "written": ["/home/dev/.claude/skills/agent-huddle/SKILL.md", "/home/dev/.agents/skills/agent-huddle/SKILL.md"]}
+   claude-code  install
+   codex        install
+   gemini-cli   skip: host not present
+   cursor       install
+   copilot-cli  install
+   antigravity  skip: host not present
+exit 0
+
+$ agent-huddle hosts uninstall --host codex
+{"command": "uninstall", "applied": false, "removed": []}
+   codex  keep: it also serves copilot-cli, cursor; name each with --host to remove it
+stderr: {"error": "hosts uninstall changes host skill directories; review the printed plan, then repeat with --yes"}
+exit 2
+
+$ agent-huddle hosts uninstall --yes --host claude-code
+{"command": "uninstall", "applied": true, "removed": ["/home/dev/.claude/skills/agent-huddle/SKILL.md"]}
+   claude-code  remove
+exit 0
+
+$ find ~ -type f
+~/.agents/skills/agent-huddle/.agent-huddle-receipt.json
+~/.agents/skills/agent-huddle/SKILL.md
+```
+
+Operating-system errors, each confined to its own location. `~/.claude/skills` with mode 000
+(Claude Code and Codex present):
+
+```console
+$ agent-huddle hosts plan
+{"command": "plan", "applied": false}
+   claude-code  fail: [Errno 13] Permission denied: '/home/dev/.claude/skills/agent-huddle'
+   codex        install
+   gemini-cli   skip: host not present
+   cursor       skip: host not present
+   copilot-cli  skip: host not present
+   antigravity  skip: host not present
+stderr: {"error": "failed for claude-code; see each host's action"}
+exit 2
+
+$ agent-huddle hosts install --yes
+{"command": "install", "applied": true, "written": ["/home/dev/.agents/skills/agent-huddle/SKILL.md"]}
+   claude-code  fail: [Errno 13] Permission denied: '/home/dev/.claude/skills/agent-huddle'
+   codex        install
+   gemini-cli   skip: host not present
+   cursor       skip: host not present
+   copilot-cli  skip: host not present
+   antigravity  skip: host not present
+stderr: {"error": "failed for claude-code; see each host's action"}
+exit 2
+```
+
+After a full install for Claude Code and Codex, `~/.claude/skills/agent-huddle` set to mode 500:
+
+```console
+$ agent-huddle hosts uninstall --yes
+{"command": "uninstall", "applied": true, "removed": ["/home/dev/.agents/skills/agent-huddle/SKILL.md"]}
+   claude-code  fail: [Errno 13] Permission denied: '/home/dev/.claude/skills/agent-huddle/SKILL.md'
+   codex        remove
+   gemini-cli   remove
+   cursor       remove
+   copilot-cli  remove
+   antigravity  absent
+stderr: {"error": "failed for claude-code; see each host's action"}
+exit 2
+```
+
+`uninstall` rows describe each host's location whether or not the host is present, so every host
+that reads `~/.agents/skills` says `remove` above. `install` rows follow the plan: with Codex and
+Copilot CLI present and `~/.agents/skills` set to mode 500, only those two fail:
+
+```console
+$ agent-huddle hosts install --yes
+{"command": "install", "applied": true, "written": []}
+   claude-code  skip: host not present
+   codex        fail: [Errno 13] Permission denied: '/home/dev/.agents/skills/agent-huddle'
+   gemini-cli   skip: host not present
+   cursor       skip: host not present
+   copilot-cli  fail: [Errno 13] Permission denied: '/home/dev/.agents/skills/agent-huddle'
+   antigravity  skip: host not present
+stderr: {"error": "failed for codex, copilot-cli; see each host's action"}
+exit 2
+```
+
 ### The user-level skill
 
 `agent_huddle.hosts.SKILL` is the single source (the wheel ships only Python files). It has `name`
@@ -318,6 +437,52 @@ written. A common layout links `.claude/skills` to `../.agents/skills`.
 
 0.4.0 binds and rebinds a repository that has its own `.claude/skills/agent-huddle/SKILL.md`; so
 does this branch (a test binds such a repository fresh and over a 0.4.0 binding).
+
+Captured with a bundle built from this branch (`--bind-workspace ROOT/ownskill`, the repository's own
+`.claude/skills/agent-huddle/SKILL.md` holding `# my own skill of the same name`):
+
+```console
+$ python3 -I bootstrap.py --install-dir ROOT/runtime --root ROOT/mail --project demo --agent writer \
+    --agents writer reader --bind-workspace ROOT/ownskill
+exit 0
+  "workspace_binding": {
+    "workspace": "ROOT/ownskill",
+    "team_file": "ROOT/ownskill/.agent-huddle/team.json",
+    "launcher": "ROOT/ownskill/.agent-huddle/join.py",
+    "skill": "ROOT/ownskill/.agents/skills/agent-huddle/SKILL.md",
+    "claude_skill": null,
+    "guidance_files": [],
+    "claude_skill_note": "not written: ROOT/ownskill/.claude/skills/agent-huddle/SKILL.md exists and is not this binding's skill; it was left untouched"
+  }
+
+$ find ROOT/ownskill -type f -not -path '*/.git/*'
+./.agent-huddle/join.py
+./.agent-huddle/team.json
+./.agents/skills/agent-huddle/SKILL.md
+./.claude/skills/agent-huddle/SKILL.md
+
+$ cat ROOT/ownskill/.claude/skills/agent-huddle/SKILL.md
+# my own skill of the same name
+```
+
+The same command where `.claude` is a regular file (before this fix, team-bind ran and then the
+publish failed with `[Errno 20] Not a directory`, exit 2, half the binding written):
+
+```console
+exit 0
+  "workspace_binding": {
+    ...
+    "claude_skill": null,
+    "guidance_files": [],
+    "claude_skill_note": "not written: ROOT/claudefile/.claude is not a directory; it was left untouched"
+  }
+
+$ find ROOT/claudefile -type f -not -path '*/.git/*'
+./.agent-huddle/join.py
+./.agent-huddle/team.json
+./.agents/skills/agent-huddle/SKILL.md
+./.claude
+```
 
 A workspace that 0.4.0 bound with `.claude/skills` linked to `.agents/skills` rebinds with exit 0
 (a test builds that state as the upgrade test below does).
@@ -449,6 +614,22 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
    not say when they are created, so their absence is not proof either: with only `~/.gemini` the
    plan reports `"present": "unknown"` with the reason, the default install skips it, and
    `--host antigravity` installs it. `~/.gemini/config` is never created otherwise.
+
+   **Gemini CLI follows the same rule, with `~/.gemini/tmp`.** Gemini CLI's documentation says
+   "Your session history is recorded automatically as you interact with the model." and
+   "Sessions are stored in `~/.gemini/tmp/<project_hash>/chats/`, where `<project_hash>` is a
+   unique identifier based on your project's root directory."
+   (<https://geminicli.com/docs/cli/session-management/>; the same text is in
+   `docs/cli/session-management.md` of github.com/google-gemini/gemini-cli). Its configuration
+   reference also keeps shell history at `~/.gemini/tmp/<project_hash>/shell_history`
+   (<https://geminicli.com/docs/reference/configuration/>). So a Gemini CLI that has run one
+   session has `~/.gemini/tmp`. None of the Antigravity pages read for this lane (skills, settings,
+   mcp, rules, plugins, cli/gcli-migration) names `~/.gemini/tmp`; the migration page calls
+   `~/.gemini/settings.json` the "Legacy Gemini config" and lists `~/.gemini/skills/` as a skills
+   path of the Antigravity CLI, so neither of those is Gemini CLI's alone. `~/.gemini/GEMINI.md`
+   is read by both. With `~/.gemini` but no `~/.gemini/tmp` (a Gemini CLI that never ran a
+   session, or none at all), Gemini CLI is `"present": "unknown"`, skipped by the default install
+   and installed by `--host gemini-cli`.
 3. **The receipt lives beside the skill**, as `.agent-huddle-receipt.json`. The only other
    user-level directory this project knows is `~/.agent-huddle`, the default mailbox root, which
    this command must never touch. The receipt is what lets a later release replace this one's text.
@@ -488,6 +669,12 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
 - The keep rule follows the plan as it is now. A host installed by name while its presence was
   `"unknown"` (for example `--host gemini-cli` on a machine without `~/.gemini/tmp`) is not served
   by the plan, so `uninstall --host codex` removes the shared copy it reads.
+- Gemini CLI's presence rests on `~/.gemini/tmp`, which its documentation names for session data.
+  No Antigravity page read for this lane names it; if a future Antigravity wrote there, Gemini CLI
+  would count as present on an Antigravity-only machine.
+- A host root that cannot be read while checking presence (for example `~/.gemini` with mode 000,
+  checked for `~/.gemini/tmp`) still stops the whole command with one JSON error; only the
+  classification of a location is confined to its row.
 - `uninstall` removes each `agent-huddle` skill directory once nothing else is left in it, but
   leaves the directories above it that `install` created, such as `~/.agents/skills`, `~/.agents`
   and `~/.gemini/config/skills`.
@@ -517,6 +704,9 @@ before quoting it in public documentation.
 | Gemini CLI user skills: `~/.gemini/skills/` or the `~/.agents/skills/` alias | <https://geminicli.com/docs/cli/skills/> |
 | Gemini extension: `gemini-extension.json` in the extension root, name matching the directory, skills in `skills/`; install from a GitHub URL or local path | <https://geminicli.com/docs/extensions/reference/> |
 | Gemini CLI: `gemini mcp add [options] <name> <commandOrUrl> [args...]`, `-s user` writes `~/.gemini/settings.json` | <https://geminicli.com/docs/tools/mcp-server/> |
+| Gemini CLI's own data: "Your session history is recorded automatically as you interact with the model."; "Sessions are stored in `~/.gemini/tmp/<project_hash>/chats/`" | <https://geminicli.com/docs/cli/session-management/>, <https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md> |
+| Gemini CLI's own data: shell history at `~/.gemini/tmp/<project_hash>/shell_history` | <https://geminicli.com/docs/reference/configuration/> |
+| Antigravity CLI migration: `~/.gemini/settings.json` is the "Legacy Gemini config"; `~/.gemini/skills/` is an Antigravity CLI skills path; `~/.gemini/GEMINI.md` is read; no `~/.gemini/tmp` on this page or on the skills, settings, mcp, rules and plugins pages | <https://antigravity.google/docs/cli/gcli-migration> |
 | Cursor loads `~/.agents/skills/`, `~/.cursor/skills/` and, "For compatibility", the Claude and Codex directories | <https://cursor.com/docs/context/skills> |
 | Cursor: an Agent Plugins plugin "loads in Cursor"; `.cursor-plugin/marketplace.json` shape; local plugins in `~/.cursor/plugins/local/` | <https://cursor.com/docs/reference/plugins>, <https://cursor.com/docs/plugins> |
 | Cursor MCP config: `~/.cursor/mcp.json`; no add command documented | <https://cursor.com/docs/context/mcp> |
