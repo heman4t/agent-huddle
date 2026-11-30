@@ -138,9 +138,9 @@ def _unknown(host):
             f" of {host}'s own data directories ({data}); name it with --host {host} to install")
 
 
-def _served(home, names, named=()):
+def _served(home, presence, named=()):
     """Each present host, or unknown host the owner named, with the one skills directory that serves it."""
-    present = [host for host in names if _presence(home, host) is True or host in named and _presence(home, host)]
+    present = [host for host, found in presence.items() if found is True or host in named and found == "unknown"]
     chosen = {}
     for host in sorted(present, key=lambda host: len(HOSTS[host][1])):  # Hosts with one directory decide first.
         reads = HOSTS[host][1]
@@ -192,8 +192,15 @@ def _reads_ours_at(home, host):
 
 def _kept(home, skills, names):
     """A copy to be removed stays while a present host left out of `names` reads it: no earlier copy of ours is in its way."""
-    others = [other for other in _readers(skills) if other not in names
-              and _presence(home, other) is True and _reads_ours_at(home, other) == skills]
+    others, unsure = [], []
+    for other in _readers(skills):
+        try:
+            if other not in names and _presence(home, other) is True and _reads_ours_at(home, other) == skills:
+                others.append(other)
+        except OSError as error:  # Fail safe: a copy that a present host may read is kept, and the reason named.
+            unsure.append(f"whether {other} reads it: {error}")
+    if unsure:
+        return f"fail: kept, since it cannot be checked {'; '.join(unsure)}"
     return f"keep: it also serves {', '.join(others)}; name each with --host to remove it" if others else "remove"
 
 
@@ -256,16 +263,22 @@ def _write(home, file, data):
 
 def plan(home: Path, names=None, command: str = "plan") -> dict:
     """What install would do for each host; writes nothing."""
-    selected = _selected(names)
-    chosen = _served(home, selected, names or ())
+    selected, presence = _selected(names), {}
+    for host in selected:
+        try:
+            presence[host] = _presence(home, host)
+        except OSError as error:  # Reported in this host's row; the other hosts are still planned.
+            presence[host] = error
+    chosen = _served(home, presence, names or ())
     rows = []
     for host in selected:
         root, reads = HOSTS[host]
-        skills, presence = chosen.get(host, reads[0]), _presence(home, host)
+        skills, found = chosen.get(host, reads[0]), presence[host]
+        failed = isinstance(found, OSError)
         rows.append({
-            "host": host, "root": str(home / root), "present": presence,
-            "action": _install_action(home, skills) if host in chosen else
-                      _unknown(host) if presence == "unknown" else "skip: host not present",
+            "host": host, "root": str(home / root), "present": "unknown" if failed else found,
+            "action": f"fail: {found}" if failed else _install_action(home, skills) if host in chosen else
+                      _unknown(host) if found == "unknown" else "skip: host not present",
             "skill_file": str(home / skills / NAME / "SKILL.md"),
             "location_serves": _readers(skills), "mcp_registration": MCP[host]})
     return {"command": command, "applied": False, "hosts": rows, "mcp_note": MCP_NOTE}

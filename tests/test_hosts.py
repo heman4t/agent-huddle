@@ -502,6 +502,41 @@ class HostsTests(unittest.TestCase):
                 self.assertEqual(result.get("written", result.get("removed")), None if args[0] == "plan" else [str(self.home / SHARED / "SKILL.md")])
         self.assertFalse((self.home / SHARED).exists())
 
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads anywhere")
+    def test_a_presence_check_that_cannot_read_a_root_is_reported_in_its_row_and_the_other_hosts_still_run(self):
+        # What a root-owned 0700 ~/.gemini left by `sudo gemini` looks like to its user.
+        self.roots(".claude", ".codex", ".gemini")
+        locked = self.home / ".gemini"
+        locked.chmod(0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        denied = {"gemini-cli": f"fail: [Errno 13] Permission denied: '{locked / 'tmp'}'",
+                  "antigravity": f"fail: [Errno 13] Permission denied: '{locked / 'antigravity'}'"}
+        for args in (("plan",), ("install", "--yes")):
+            with self.subTest(command=args):
+                run = self.cli(*args, code=2)
+                rows = {row["host"]: row for row in json.loads(run.stdout)["hosts"]}  # The whole result.
+                self.assertEqual({host: (rows[host]["present"], rows[host]["action"]) for host in denied},
+                                 {host: ("unknown", action) for host, action in denied.items()})
+                self.assertEqual((rows["claude-code"]["action"], rows["codex"]["action"]), ("install", "install"))
+                self.assertEqual(json.loads(run.stderr)["error"], "failed for gemini-cli, antigravity; see each host's action")
+        self.assertEqual([(self.home / location / "SKILL.md").read_bytes() for location in (CLAUDE, SHARED)], [hosts.SKILL] * 2)
+        # Removing Claude Code's copy never needs ~/.gemini.
+        run = self.cli("uninstall", "--yes", "--host", "claude-code")
+        self.assertEqual(self.actions(json.loads(run.stdout)), {"claude-code": "remove"})
+        # Gemini CLI reads the shared copy if it is installed, and that cannot be checked: the copy stays.
+        run = self.cli("uninstall", "--yes", "--host", "codex", code=2)
+        (row,) = json.loads(run.stdout)["hosts"]
+        self.assertEqual(row["action"], "fail: kept, since it cannot be checked whether gemini-cli reads it: "
+                                        f"[Errno 13] Permission denied: '{locked / 'tmp'}'")
+        self.assertEqual(json.loads(run.stderr)["error"], "failed for codex; see each host's action")
+        self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+        # Named, every host's copy goes; a location below ~/.gemini is reported in its own row.
+        run = self.cli("uninstall", "--yes", code=2)
+        actions = self.actions(json.loads(run.stdout))
+        self.assertEqual((actions["codex"], actions["claude-code"]), ("remove", "absent"))
+        self.assertEqual(actions["antigravity"], f"fail: [Errno 13] Permission denied: '{locked / 'config'}'")
+        self.assertFalse((self.home / SHARED).exists())
+
     def test_skill_text_follows_the_agent_skills_format(self):
         text = hosts.SKILL.decode("utf-8")
         opening, frontmatter, body = text.split("---\n", 2)
