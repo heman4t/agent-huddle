@@ -46,6 +46,21 @@ def _text(value, name, limit=_MAX_TEXT) -> str:
     return value
 
 
+def _utf8(text: str) -> str:
+    """Refuse a lone UTF-16 surrogate escape (\\ud83d): JSON carries it, but no UTF-8 output can, after a join."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ProtocolError("brief text cannot be encoded as UTF-8 (a lone surrogate escape): "
+                            + ascii(text[:40])) from None
+    return text
+
+
+def _object(pairs: list[tuple[str, object]]) -> dict:
+    """unique_object, once every key is encodable, so no refusal repeats a key UTF-8 cannot carry."""
+    return unique_object([(_utf8(key), value) for key, value in pairs])
+
+
 def _items(value, name) -> list:
     if not isinstance(value, list) or len(value) > _MAX_ITEMS:
         raise ProtocolError(f"brief {name} must be a list of at most {_MAX_ITEMS} entries")
@@ -83,11 +98,19 @@ def _load(directory: Path):
     if len(data) > _MAX_BRIEF:
         raise ProtocolError("brief exceeds 64 KiB")
     try:
-        return json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=_object)
     except RecursionError:
         raise ProtocolError("brief is nested too deeply") from None
     except ValueError as error:
         raise ProtocolError(f"invalid brief JSON: {error}") from None
+    values = [obj]  # every value, before any check that could quote one
+    while values:
+        value = values.pop()
+        if isinstance(value, str):
+            _utf8(value)
+        elif isinstance(value, (dict, list)):
+            values.extend(value.values() if isinstance(value, dict) else value)
+    return obj
 
 
 def _validate(obj, directory: Path, agents) -> dict:

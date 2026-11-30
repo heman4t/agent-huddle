@@ -214,6 +214,27 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.call(direct, "huddle_info")["foundation"], absent)  # no workspace, so no brief
         self.assertEqual(self.call(direct, "huddle_join")["foundation"], absent)
 
+    def test_a_brief_utf8_cannot_encode_is_refused_and_never_breaks_info_or_join(self):
+        from agent_huddle.mcp_server import build
+        # JSON may escape a lone UTF-16 surrogate, which json.loads accepts and no UTF-8 output can carry.
+        cases = {"key": r'{"version": 1, "purpose": "Ship.", "channels": [], "roles": {"\ud83d": "Reviews."}}',
+                 "value": r'{"version": 1, "purpose": "Ship \ud83d the shop.", "channels": [{"name": "work", "purpose": "W."}]}',
+                 "duplicate key": r'{"\ud83d": 1, "\ud83d": 2}'}
+        path = self.brief()
+        for index, (case, raw) in enumerate(cases.items()):
+            with self.subTest(case):
+                path.write_text(raw)
+                session = f"chat-{index}"  # a new seat each time: the result follows a committed join
+                server = build({**self.settings, "HUDDLE_SESSION": session, "AGENT_HUDDLE_MCP_CHANNELS": session})
+                joined = self.call(server, "huddle_join", {"channel": session})
+                self.assertEqual((joined["status"], joined["identity"]), ("joined", f"reviewer-{session}"))
+                for found in (joined["foundation"], self.call(server, "huddle_info")["foundation"]):
+                    self.assertEqual((found["status"], set(found)), ("invalid", {"status", "file", "notice", "error"}))
+                    self.assertIn("cannot be encoded as UTF-8", found["error"])
+        with sqlite3.connect(self.root/"mailbox.sqlite3") as db:
+            self.assertEqual(sorted(db.execute("SELECT identity, session FROM seats")),
+                             [("reviewer-chat-0", "chat-0"), ("reviewer-chat-1", "chat-1"), ("reviewer-chat-2", "chat-2")])
+
     def test_mcp_writes_retire_finished_bodies_after_retention(self):
         from agent_huddle.mcp_server import build
         send = {**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"}

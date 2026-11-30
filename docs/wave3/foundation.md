@@ -78,6 +78,10 @@ The whole brief is refused when any of these is true:
 
 - a key the format does not know, a missing required key, or a wrong type;
 - the file is larger than 64 KiB, is not valid UTF-8 JSON, repeats a key, or is nested too deeply;
+- a key or a text anywhere in the file holds a character UTF-8 cannot encode. JSON allows a lone
+  surrogate escape such as `\ud83d` and Python's parser accepts it, but no UTF-8 output can print
+  it. The check runs before any check that could quote brief text, and its error quotes the text
+  escaped (`'\ud83d'`);
 - a `paths` or `read_first` entry is absolute, starts with `~`, has a backslash, a drive letter, a
   control character, or an empty, `.` or `..` segment (so no leading or trailing `/`);
 - `.agents`, `.agents/huddle` or `brief.json` is a symlink;
@@ -87,7 +91,8 @@ The whole brief is refused when any of these is true:
 
 A refused brief does not stop anything. `foundation.status` becomes `"invalid"` with the reason in
 `error`, and the team binding and the join work as before. The error text is at most 300
-characters and holds no machine path.
+characters, holds no machine path, and holds only characters UTF-8 can encode, so `team-info`,
+`team-join` and MCP `huddle_info` / `huddle_join` always print their result.
 
 ## The `foundation` key
 
@@ -452,7 +457,7 @@ to `pyproject.toml` `source-include`):
 
 - `src/agent_huddle/foundation.py`: the reader, the roster and the route matcher. Standard library
   only. It imports `_private` from `discovery.py` read-only.
-- `tests/test_foundation.py`: 23 tests. One of them reads `examples/brief.json` and
+- `tests/test_foundation.py`: 24 tests. One of them reads `examples/brief.json` and
   `examples/config.json`, so an sdist without `examples/brief.json` fails that test.
 - `examples/brief.json`: the example above. Its roles match `examples/config.json` project
   `my-project`.
@@ -471,8 +476,8 @@ Changed:
 - `src/agent_huddle/mcp_server.py`: only `huddle_info` and `huddle_join`. The `foundation` import
   is inside `huddle_info` so the import block is untouched.
 - `tests/test_team.py`: the old class is split into `TeamCase` (fixtures) and `TeamTests` (the six
-  0.4 tests, unchanged). New `FoundationTests` (4) and `RouteTests` (10).
-- `tests/test_mcp_server.py`: three new tests and a `brief()` helper in `TransportTests`.
+  0.4 tests, unchanged). New `FoundationTests` (5) and `RouteTests` (10).
+- `tests/test_mcp_server.py`: four new tests and a `brief()` helper in `TransportTests`.
 
 Public names in `foundation.py`: `BRIEF`, `NOTICE`, `brief_directory(registration)`,
 `foundation(directory, agents, allowed=None)`, `routed(found, directory, location)`,

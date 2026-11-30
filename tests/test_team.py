@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -24,6 +25,12 @@ BRIEF = {
     "roles": {"builder": "Writes the change."},
 }
 ABSENT = {"status": "absent", "file": ".agents/huddle/brief.json"}
+# JSON may escape a lone UTF-16 surrogate, which json.loads accepts and no UTF-8 output can carry.
+UNENCODABLE = {
+    "key": r'{"version": 1, "purpose": "Ship.", "channels": [], "roles": {"\ud83d": "Writes."}}',
+    "value": r'{"version": 1, "purpose": "Ship \ud83d the shop.", "channels": [{"name": "api", "purpose": "A."}]}',
+    "duplicate key": r'{"\ud83d": 1, "\ud83d": 2}',
+}
 
 
 class TeamCase(unittest.TestCase):
@@ -50,9 +57,9 @@ class TeamCase(unittest.TestCase):
         path.write_text(json.dumps({**BRIEF, **changes}))
         return path
 
-    def cli(self, *args, cwd=None):
+    def cli(self, *args, cwd=None, env=None):
         return subprocess.run([sys.executable, "-B", str(SOURCE / "huddle.py"), *args], cwd=cwd or self.workspace,
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, timeout=20, env={**os.environ, **(env or {})})
 
 
 class TeamTests(TeamCase):
@@ -208,6 +215,25 @@ class FoundationTests(TeamCase):
         self.assertEqual((seat["foundation"]["purpose"], seat["foundation"]["channels"][0]["purpose"]), (hostile, hostile))
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT identity, session FROM seats").fetchall(), [("builder-default", "chat-1")])
+
+    def test_cli_info_and_join_print_their_result_for_a_brief_utf8_cannot_encode(self):
+        self.bind()
+        path = self.brief()
+        utf8 = {"PYTHONIOENCODING": "utf-8"}  # the readable (non-ASCII) output path, whatever the runner's locale
+        for index, (case, raw) in enumerate(UNENCODABLE.items()):
+            with self.subTest(case):
+                path.write_text(raw)
+                session = f"chat-{index}"  # a new seat each time: the receipt follows a committed join
+                for args in (("team-join", "--agent", "provider", "--session", session, "--channel", session), ("team-info",)):
+                    run = self.cli(*args, env=utf8)
+                    self.assertEqual((run.returncode, run.stderr, len(run.stdout.splitlines())), (0, "", 1))
+                    found = json.loads(run.stdout)["foundation"]
+                    self.assertEqual((found["status"], set(found)), ("invalid", {"status", "file", "notice", "error"}))
+                    self.assertIn("cannot be encoded as UTF-8", found["error"])
+                    self.assertEqual(json.loads(run.stdout).get("status", "joined"), "joined")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            self.assertEqual(sorted(db.execute("SELECT identity, session FROM seats")),
+                             [("builder-chat-0", "chat-0"), ("builder-chat-1", "chat-1"), ("builder-chat-2", "chat-2")])
 
 
 OVERLAPPING = [{"name": "web-all", "purpose": "Every site.", "paths": ["sites"]},
