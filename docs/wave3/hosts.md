@@ -57,11 +57,15 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   skill must keep the earlier length in `READ_LIMIT`, or its own earlier copy would no longer match.
 - `uninstall` removes a file only while it matches its receipt and reports everything it keeps.
 - Every `plan`, `install` and `uninstall` row has `location_serves`: the hosts that read that
-  location. `uninstall --host NAME` keeps a location only while the plan serves another present
-  host, not named, from it (the `skill_file` of that host's `plan` row); its row says
-  `keep: it also serves ...` and names exactly those hosts. A host that merely can read the
-  location, or whose presence is `"unknown"`, keeps nothing. Without `--host`, `uninstall` removes
-  everything it installed.
+  location. `uninstall --host NAME` keeps a copy only while another present host, not named,
+  reads it now: the copy is the first in that host's read order that holds a `SKILL.md` this
+  installer wrote (its receipt is there, edited or not). Its row says `keep: it also serves ...`
+  and names exactly those hosts. Where the plan would install that host does not matter: a host
+  whose copy comes earlier in its read order, or whose presence is `"unknown"`, keeps nothing.
+  Only the hosts that read the copy are checked, and only when it is about to be removed. When
+  such a check cannot be made (an operating-system error), the copy is kept, the row says
+  `fail: kept, since it cannot be checked whether HOST reads it: ERROR` and the command exits 2.
+  Without `--host`, `uninstall` removes everything it installed.
 - A host that reads two of these directories (Cursor) is served from one when that is possible:
   from `~/.claude/skills` when only Claude Code needs a copy, or when our copy is already there.
 - When a location is refused, or writing it fails with an operating-system error (its row says
@@ -75,6 +79,11 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   `fail: ` row in `plan`, `install` and `uninstall`; every other location is planned, installed or
   removed as usual. `plan` then prints the whole plan and exits 2 (`failed for HOST; see each
   host's action`); a `plan` whose only problem is a refused location still exits 0.
+- A presence check that cannot read a host root (for example `~/.gemini` with mode 000, or the
+  root-owned 0700 `~/.gemini` a `sudo gemini` leaves, checked for `~/.gemini/tmp`) gives that
+  host a row with `"present": "unknown"` and `fail: ` plus the error. Every other host is
+  planned, installed or removed as usual, the whole result is printed and `plan`, `install` and
+  `uninstall` exit 2.
 
 ### Captured output
 
@@ -261,8 +270,9 @@ $ agent-huddle hosts install --yes --host gemini-cli
 exit 0
 ```
 
-Claude Code, Codex, Cursor and Copilot CLI present. The plan serves Cursor from `~/.agents/skills`,
-so that copy is kept for it, and `~/.claude/skills` serves Claude Code alone:
+Claude Code, Codex, Cursor and Copilot CLI present. Cursor reads `~/.agents/skills` before
+`~/.claude/skills`, so the shared copy is kept for it, and `~/.claude/skills` serves Claude Code
+alone:
 
 ```console
 $ agent-huddle hosts install --yes
@@ -290,6 +300,111 @@ $ find ~ -type f
 ~/.agents/skills/agent-huddle/.agent-huddle-receipt.json
 ~/.agents/skills/agent-huddle/SKILL.md
 ```
+
+Only Claude Code and Cursor present: one copy, in `~/.claude/skills`, serves both. Then Codex is
+installed. The plan would now serve Cursor from `~/.agents/skills`, but nothing is there yet, so
+Cursor still reads the `~/.claude/skills` copy and it is kept (round 2 removed it here):
+
+```console
+$ agent-huddle hosts install --yes
+{"command": "install", "applied": true, "written": ["/home/dev/.claude/skills/agent-huddle/SKILL.md"]}
+   claude-code  install
+   codex        skip: host not present
+   gemini-cli   skip: host not present
+   cursor       install
+   copilot-cli  skip: host not present
+   antigravity  skip: host not present
+exit 0
+
+$ mkdir ~/.codex
+$ agent-huddle hosts plan
+{"command": "plan", "applied": false}
+   claude-code  unchanged
+   codex        install
+   gemini-cli   skip: host not present
+   cursor       install
+   copilot-cli  skip: host not present
+   antigravity  skip: host not present
+exit 0
+(the cursor row's skill_file is /home/dev/.agents/skills/agent-huddle/SKILL.md)
+
+$ agent-huddle hosts uninstall --yes --host claude-code
+{"command": "uninstall", "applied": true, "removed": []}
+   claude-code  keep: it also serves cursor; name each with --host to remove it
+exit 0
+
+$ agent-huddle hosts install --yes
+{"command": "install", "applied": true, "written": ["/home/dev/.agents/skills/agent-huddle/SKILL.md"]}
+   claude-code  unchanged
+   codex        install
+   gemini-cli   skip: host not present
+   cursor       install
+   copilot-cli  skip: host not present
+   antigravity  skip: host not present
+exit 0
+
+$ agent-huddle hosts uninstall --yes --host claude-code
+{"command": "uninstall", "applied": true, "removed": ["/home/dev/.claude/skills/agent-huddle/SKILL.md"]}
+   claude-code  remove
+exit 0
+
+$ find ~ -type f
+~/.agents/skills/agent-huddle/.agent-huddle-receipt.json
+~/.agents/skills/agent-huddle/SKILL.md
+```
+
+A host root that cannot be read while checking presence. `~/.claude`, `~/.codex` and `~/.gemini`
+exist, `~/.gemini` with mode 000; the two hosts that share `~/.gemini` get their own `fail: `
+rows and `"present": "unknown"` (shown in brackets here):
+
+```console
+$ agent-huddle hosts plan
+{"command": "plan", "applied": false}
+   claude-code  install
+   codex        install
+   gemini-cli   fail: [Errno 13] Permission denied: '/home/dev/.gemini/tmp'  (present: "unknown")
+   cursor       skip: host not present
+   copilot-cli  skip: host not present
+   antigravity  fail: [Errno 13] Permission denied: '/home/dev/.gemini/antigravity'  (present: "unknown")
+stderr: {"error": "failed for gemini-cli, antigravity; see each host's action"}
+exit 2
+
+$ agent-huddle hosts install --yes
+{"command": "install", "applied": true, "written": ["/home/dev/.claude/skills/agent-huddle/SKILL.md", "/home/dev/.agents/skills/agent-huddle/SKILL.md"]}
+   claude-code  install
+   codex        install
+   gemini-cli   fail: [Errno 13] Permission denied: '/home/dev/.gemini/tmp'  (present: "unknown")
+   cursor       skip: host not present
+   copilot-cli  skip: host not present
+   antigravity  fail: [Errno 13] Permission denied: '/home/dev/.gemini/antigravity'  (present: "unknown")
+stderr: {"error": "failed for gemini-cli, antigravity; see each host's action"}
+exit 2
+
+$ agent-huddle hosts uninstall --yes --host claude-code
+{"command": "uninstall", "applied": true, "removed": ["/home/dev/.claude/skills/agent-huddle/SKILL.md"]}
+   claude-code  remove
+exit 0
+
+$ agent-huddle hosts uninstall --yes --host codex
+{"command": "uninstall", "applied": true, "removed": []}
+   codex  fail: kept, since it cannot be checked whether gemini-cli reads it: [Errno 13] Permission denied: '/home/dev/.gemini/tmp'
+stderr: {"error": "failed for codex; see each host's action"}
+exit 2
+
+$ agent-huddle hosts uninstall --yes
+{"command": "uninstall", "applied": true, "removed": ["/home/dev/.agents/skills/agent-huddle/SKILL.md"]}
+   claude-code  absent
+   codex        remove
+   gemini-cli   remove
+   cursor       remove
+   copilot-cli  remove
+   antigravity  fail: [Errno 13] Permission denied: '/home/dev/.gemini/config'
+stderr: {"error": "failed for antigravity; see each host's action"}
+exit 2
+```
+
+Before this round, each of these commands exited 2 with nothing on stdout and the one error
+`[Errno 13] Permission denied: '.../.gemini/tmp'`; `uninstall --host claude-code` did too.
 
 Operating-system errors, each confined to its own location. `~/.claude/skills` with mode 000
 (Claude Code and Codex present):
@@ -421,10 +536,13 @@ $ cat ROOT/project/CLAUDE.md
 `.claude/skills/agent-huddle/SKILL.md` gets the same bytes as `.agents/skills/agent-huddle/SKILL.md`
 (`bootstrap.BOUND_SKILL`, unchanged). The binding result has a new key, `claude_skill`.
 
-The Claude Code copy is optional: nothing about it ever stops the binding or leaves it half written
-(`bootstrap.claude_skill_note` decides before the team descriptor is written). The
-`.agents/skills` copy keeps the 0.4.0 rule: a different file there stops the run before anything is
-written. A common layout links `.claude/skills` to `../.agents/skills`.
+The Claude Code copy is optional and best effort. `bootstrap.publish_claude_skill` decides and
+writes it last, after team-bind, the launcher, the `.agents/skills` copy and the guidance files,
+and it never raises: nothing about it can stop the binding or leave it half written. It is staged
+beside its target (`SKILL.md.*.tmp`) and renamed into place with `os.replace`; a failure removes
+the staged file and every directory made for it. The `.agents/skills` copy keeps the 0.4.0 rule: a
+different file there stops the run before anything is written. A common layout links
+`.claude/skills` to `../.agents/skills`.
 
 | On `.claude/skills/agent-huddle/SKILL.md`'s path | Result (exit 0, the rest of the binding written) |
 | --- | --- |
@@ -434,6 +552,41 @@ written. A common layout links `.claude/skills` to `../.agents/skills`.
 | any other symlink | not written; `claude_skill` is `null` and `claude_skill_note` says `not written: symlink in the path: LINK; ...` |
 | a different `SKILL.md`, such as the project's own skill of that name, or a directory in its place | left untouched; `claude_skill` is `null` and `claude_skill_note` says `not written: PATH exists and is not this binding's skill; it was left untouched` |
 | a file where a directory belongs: `.claude`, `.claude/skills` or `.claude/skills/agent-huddle` | left untouched; `claude_skill` is `null` and `claude_skill_note` says `not written: PATH is not a directory; it was left untouched` |
+| any operating-system error while inspecting or writing it: an unreadable `.claude`, an unreadable project `SKILL.md`, an unwritable `.claude/skills`, a full disk | nothing left behind; `claude_skill` is `null` and `claude_skill_note` says `not written: ERROR; nothing was changed under WORKSPACE/.claude` |
+
+`claude_skill: null` with a `claude_skill_note` is how a skipped copy is reported; the binding
+output has no separate `skipped` value.
+
+Each operating-system case, captured with a bundle built from this branch (wheel from
+`uv build --no-cache`, this `bootstrap.py`, a `SHA256SUMS.txt`), a temporary `HOME` and
+`--bind-workspace ROOT/repo --add-agent-guidance`. Round 2 failed all three with exit 2; in the
+first, team-bind, the launcher and the `.agents` skill were already written and the three guidance
+files were not.
+
+```console
+# .claude/skills with mode 555
+exit 0
+    "claude_skill": null,
+    "guidance_files": ["ROOT/repo/AGENTS.md", "ROOT/repo/CLAUDE.md", "ROOT/repo/GEMINI.md"],
+    "claude_skill_note": "not written: [Errno 13] Permission denied: 'ROOT/repo/.claude/skills/agent-huddle'; nothing was changed under ROOT/repo/.claude"
+
+# .claude with mode 000
+exit 0
+    "claude_skill": null,
+    "guidance_files": ["ROOT/repo/AGENTS.md", "ROOT/repo/CLAUDE.md", "ROOT/repo/GEMINI.md"],
+    "claude_skill_note": "not written: [Errno 13] Permission denied: 'ROOT/repo/.claude/skills'; nothing was changed under ROOT/repo/.claude"
+
+# the project's own .claude/skills/agent-huddle/SKILL.md with mode 000
+exit 0
+    "claude_skill": null,
+    "guidance_files": ["ROOT/repo/AGENTS.md", "ROOT/repo/CLAUDE.md", "ROOT/repo/GEMINI.md"],
+    "claude_skill_note": "not written: [Errno 13] Permission denied: 'ROOT/repo/.claude/skills/agent-huddle/SKILL.md'; nothing was changed under ROOT/repo/.claude"
+```
+
+In each, after the modes were restored: `.agent-huddle/join.py`, `.agent-huddle/team.json`,
+`.agents/skills/agent-huddle/SKILL.md`, `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` exist; `.claude`
+holds exactly what it held before (nothing, `skills/`, or the project's own `SKILL.md` with its
+bytes `# my own skill of the same name`).
 
 0.4.0 binds and rebinds a repository that has its own `.claude/skills/agent-huddle/SKILL.md`; so
 does this branch (a test binds such a repository fresh and over a 0.4.0 binding).
@@ -465,8 +618,8 @@ $ cat ROOT/ownskill/.claude/skills/agent-huddle/SKILL.md
 # my own skill of the same name
 ```
 
-The same command where `.claude` is a regular file (before this fix, team-bind ran and then the
-publish failed with `[Errno 20] Not a directory`, exit 2, half the binding written):
+The same command where `.claude` is a regular file (before the round-2 fix, team-bind ran and then
+the publish failed with `[Errno 20] Not a directory`, exit 2, half the binding written):
 
 ```console
 exit 0
@@ -684,14 +837,17 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
 - With Claude Code, Codex and Cursor all present, both `~/.claude/skills` and `~/.agents/skills`
   are needed and Cursor reads both. The copies are identical; how Cursor treats two skills of one
   name is not documented.
-- `--host cursor` on `uninstall` looks only at `~/.agents/skills`. When the plan serves Cursor from
-  `~/.claude/skills` (Claude Code and Cursor present, no host that needs `~/.agents/skills`), that
-  copy is kept by `--host claude-code` alone; `--host claude-code --host cursor` removes it. With
-  Codex or Copilot CLI also present, Cursor is served from `~/.agents/skills` and
-  `--host claude-code` removes `~/.claude/skills`.
-- The keep rule follows the plan as it is now. A host installed by name while its presence was
-  `"unknown"` (for example `--host gemini-cli` on a machine without `~/.gemini/tmp`) is not served
-  by the plan, so `uninstall --host codex` removes the shared copy it reads.
+- `--host cursor` on `uninstall` looks only at `~/.agents/skills`, the first directory Cursor
+  reads. When Cursor's only copy is in `~/.claude/skills` (Claude Code and Cursor installed
+  together), its row says `absent` although Cursor still reads that copy; Claude Code is then
+  present, so `--host claude-code` alone keeps the copy for Cursor and
+  `--host claude-code --host cursor` removes it. Once `~/.agents/skills` holds our copy, Cursor
+  reads that one and `--host claude-code` removes `~/.claude/skills`.
+- The keep rule counts only hosts whose presence is `true`. A host installed by name while its
+  presence was `"unknown"` (for example `--host gemini-cli` on a machine without `~/.gemini/tmp`)
+  is not known to be present, so `uninstall --host codex` removes the shared copy it reads.
+- A receipt that cannot be read at another host's earlier location is treated as not ours, so that
+  host's later copy is kept and the row names the host, not the error. The copy stays either way.
 - Gemini CLI's presence rests on `~/.gemini/tmp`, which its documentation names for session data.
   No official Antigravity page names it (Decisions, item 2, lists every page read), but two
   third-party READMEs say Antigravity, the IDE in particular, writes session files there too. That
@@ -702,9 +858,6 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
 - Antigravity's ACP server keeps its conversation artifacts in `~/.gemini/antigravity-acp`
   (changelog, ACP 1.0.0). That directory is not one of the three that make Antigravity present, so
   a home where only the ACP server ran reports Antigravity as `"unknown"`.
-- A host root that cannot be read while checking presence (for example `~/.gemini` with mode 000,
-  checked for `~/.gemini/tmp`) still stops the whole command with one JSON error; only the
-  classification of a location is confined to its row.
 - `uninstall` removes each `agent-huddle` skill directory once nothing else is left in it, but
   leaves the directories above it that `install` created, such as `~/.agents/skills`, `~/.agents`
   and `~/.gemini/config/skills`.
@@ -799,6 +952,18 @@ Text the documentation rewrite should correct:
   That still holds; `hosts install --yes` is a separate, explicit step that writes skill files only.
 - The Claude Code marketplace and the `git+https` install work only once this is on `main` and
   tagged.
+- INSTALL.md, section 4 (`hosts install --yes`): it explains `~/.gemini` only for Antigravity. Add
+  that Gemini CLI likewise counts as present only when `~/.gemini/tmp` exists (otherwise
+  `unknown`, installed only by `--host gemini-cli`), and that a host whose presence cannot be
+  checked (an unreadable root) is reported as `fail: ...` with `"present": "unknown"` while the
+  others are installed, exit 2.
+- INSTALL.md, section 5 (bind): "any other link skips the Claude Code copy" should also say that
+  anything else in its place, or any error reading or writing it, skips it too; the binding still
+  completes with exit 0 and `claude_skill_note` gives the reason.
+- INSTALL.md, Uninstall: "With `--host NAME`, a file that another installed host also reads is
+  kept" should read: a copy that another installed host, not named, reads now (the first copy of
+  ours in that host's read order) is kept and the output names that host; when that cannot be
+  checked the copy is kept, the row says `fail: kept, ...` and the command exits 2.
 
 ## Findings outside this lane's files
 
