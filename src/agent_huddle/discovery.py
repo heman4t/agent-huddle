@@ -137,7 +137,7 @@ def _not_bare(common: Path) -> None:
         if len(data) > _MAX_CONFIG:
             raise ProtocolError(f"repository config exceeds 64 KiB: {path}")
         core = False
-        for line in data.decode("utf-8").split("\n"):
+        for line in data.decode("utf-8-sig").split("\n"):  # git skips a UTF-8 BOM at the start of a config file
             line = line.strip()
             header = _HEADER.fullmatch(line) if line.startswith("[") else None
             # Continued lines, includes and anything else this reader cannot place could hide core.bare.

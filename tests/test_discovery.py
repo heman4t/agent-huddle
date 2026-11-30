@@ -380,13 +380,16 @@ class DiscoveryTests(unittest.TestCase):
         lane, _ = self.worktree()
         config, extra = self.project / '.git' / 'config', self.project / '.git' / 'config.worktree'
         accepted = (b'[core]\n\tbare = false\n\tbarely = 3\n', b'[Core] ; c\n\tBARE=Off # c\n[core "x"]\n\tbare = true\n[core.y]\n\tbare\n',
-                    b'[core]\r\n\tbare = no\r\n[remote "o"]\n\turl = /x\n\tfetch = +refs/*:refs/*\n')
+                    b'[core]\r\n\tbare = no\r\n[remote "o"]\n\turl = /x\n\tfetch = +refs/*:refs/*\n',
+                    b'\xef\xbb\xbf[core]\n\tbare = false\n')  # git skips a UTF-8 BOM at the start, as Notepad writes it
         for text in accepted:
             with self.subTest(text=text):
                 config.write_bytes(text)
                 self.assertEqual(linked_worktree(lane)[1], self.project)
         refused = {
             'bare = true': (b'[core]\n\tbare = true\n', 'bare repository'),
+            'bare = true after a BOM': (b'\xef\xbb\xbf[core]\n\tbare = true\n', 'bare repository'),
+            'a partial BOM': (b'\xef\xbb[core]\n\tbare = false\n', 'utf-8'),
             'bare alone means true': (b'[core]\n\tbare\n', 'bare repository'),
             'a later true': (b'[core]\n\tbare = false\n[core]\n\tbare = yes\n', 'bare repository'),
             'core.bare unset': (b'[core]\n\tfilemode = true\n', 'core.bare'),
@@ -405,9 +408,10 @@ class DiscoveryTests(unittest.TestCase):
                 config.write_bytes(text)
                 linked_worktree(lane)
         config.write_bytes(accepted[0])
-        extra.write_bytes(b'[core]\n\tbare = true\n')  # git reads it when extensions.worktreeConfig is set
-        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*bare repository'):
-            linked_worktree(lane)
+        for text in (b'[core]\n\tbare = true\n', b'\xef\xbb\xbf[core]\n\tbare = true\n'):
+            extra.write_bytes(text)  # git reads it when extensions.worktreeConfig is set
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*bare repository'):
+                linked_worktree(lane)
         extra.write_bytes(b'[core]\n\tsparseCheckout = true\n')
         self.assertEqual(linked_worktree(lane)[1], self.project)
         for case, breaks in (('missing', config.unlink), ('symlinked', lambda: config.symlink_to(extra))):
