@@ -192,7 +192,9 @@ class Mailbox(ChannelStore):
         if parse_seat(agents, args.sender)[1] != parse_seat(agents, args.recipient)[1]:
             raise ProtocolError("sender and recipient must be on the same channel, including replies")
         validate_id(args.id)
-        positive_bound(args.ttl, 86400, "ttl")
+        # The one place the default lives: every client that omits a lifetime gets the maximum.
+        ttl = 86400 if args.ttl is None else args.ttl
+        positive_bound(ttl, 86400, "ttl")
         if not args.body.strip() or len(args.body.encode("utf-8")) > 65536:
             raise ProtocolError("body must contain text and be at most 65536 bytes")
         if args.sender == args.recipient:
@@ -220,7 +222,7 @@ class Mailbox(ChannelStore):
                     raise ProtocolError("reply must reverse original participants")
             now = time.time()
             message = Message(args.project, args.id, args.sender, args.recipient,
-                              args.reply_to, args.body, now, now + args.ttl, "queued", now)
+                              args.reply_to, args.body, now, now + ttl, "queued", now)
             self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             tuple(asdict(message).values()))
             return message
@@ -240,6 +242,20 @@ class Mailbox(ChannelStore):
         return [{"id": m.message_id, "sender": m.sender, "state": m.state,
                  "age_seconds": max(0, math.floor(now - m.created_at)), "expired": now >= m.expires_at}
                 for m in self.inbox(project, agent)]
+
+    def newest_arrival(self, project: str, agent: str) -> int:
+        """Store-assigned rowid of the newest message ever addressed to the seat, 0 without one.
+
+        Rows are never deleted (retirement only empties a body), so within one database this changes
+        only when mail arrives, never when it finishes: "new mail" is judged by the store, never by
+        sender-supplied text or times. A restored or re-created store starts again; callers pair this
+        with the database file's identity.
+        """
+        validate_route(self.routes, project, agent)
+        return self.db.execute(
+            "SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE project = ? AND recipient = ?",
+            (project, agent),
+        ).fetchone()[0]
 
     def notices(self, project: str, agent: str) -> list[Notice]:
         validate_route(self.routes, project, agent)
@@ -419,7 +435,7 @@ def parser() -> argparse.ArgumentParser:
     body.add_argument("--body-file", help="read the body verbatim as UTF-8 from PATH, or '-' for standard input")
     send.add_argument("--session", help="holding session for a channel seat")
     send.add_argument("--reply-to")
-    send.add_argument("--ttl", type=float, default=3600)
+    send.add_argument("--ttl", type=float, help="seconds until the message expires (default and maximum: 86400)")
     for name in ("inbox", "show", "ack", "watch", "notices"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=True)
@@ -434,6 +450,8 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--once", action="store_true")
         if name == "notices":
             sub.add_argument("--text", action="store_true", help="one plain line for a prompt hook; nothing without mail")
+            sub.add_argument("--cooldown", type=float, metavar="SECONDS",
+                             help="with --text: repeat the line only for new mail or after SECONDS (at most 86400)")
     for name in ("join", "leave", "channels", "prompt"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=True)
@@ -528,6 +546,8 @@ def main() -> int:
         from . import __version__
         emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,
               "channel_session_required_for": ["send", "ack"], "transport": "local-sqlite",
+              # Any process of the same OS account can read the store, so a session is a label, not a secret.
+              "seat_ownership": "cooperative",
               "network_service": False,
               "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
                                               "transports": ["stdio", "streamable-http-loopback"]}}, "executes_messages": False, "background_wake_verified": False})
@@ -551,6 +571,12 @@ def main() -> int:
     # An unreadable, oversized or non-UTF-8 body never opens the mailbox; send itself rejects a blank one.
     if args.command == "send" and args.body_file is not None:
         args.body = read_body(args.body_file)
+    if args.command == "notices" and args.cooldown is not None:
+        if not args.text:
+            raise ProtocolError("--cooldown requires --text")
+        positive_bound(args.cooldown, 86400, "cooldown")
+        from .notice_state import state_file
+        args.state = state_file(args.root, args.project, args.agent)
     mailbox = Mailbox(args.root, routes)
     try:
         if args.command == "init":
@@ -572,15 +598,25 @@ def main() -> int:
         elif args.command == "inbox":
             emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])
         elif args.command == "notices":
+            from .notice_state import due, record
+            # Marker first: a message arriving before the listing is counted now and announced again next time.
+            marker = None
+            if args.cooldown is not None:  # The file's identity too: a store restored at the same path is new.
+                store = os.stat(args.root / "mailbox.sqlite3")
+                marker = [store.st_dev, store.st_ino, mailbox.newest_arrival(args.project, args.agent)]
             notices = mailbox.inbox_notices(args.project, args.agent)
+            now = time.time()
             if not args.text:
                 emit({"project": args.project, "agent": args.agent, "count": len(notices), "notices": notices})
-            elif notices:  # Only our own words and validated identifiers: no sender-supplied text.
+            elif notices and (marker is None or due(args.state, marker, args.cooldown, now)):
+                # Only our own words and validated identifiers: no sender-supplied text.
                 counts = Counter(notice["state"] for notice in notices)
                 states = ", ".join(f"{counts[state]} {state}" for state in TRANSITIONS if counts[state])
                 one = len(notices) == 1
                 print(f"agent-huddle: {len(notices)} open message{'' if one else 's'} for {args.agent} ({states});"
                       f" read {'it' if one else 'them'} with the inbox command", flush=True)
+                if marker is not None:  # After printing: if remembering fails, the line was still said.
+                    record(args.state, marker, now)
         elif args.command == "show":
             emit(mailbox.show(args.project, args.agent, args.id).payload())
         elif args.command == "ack":

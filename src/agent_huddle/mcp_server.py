@@ -235,7 +235,7 @@ def build(env):
     if bound.allow_send:
         @tool(write)
         def huddle_send(recipient_role: str, message_id: str, body: str,
-                        reply_to: str | None = None, ttl: float = 3600) -> dict:
+                        reply_to: str | None = None, ttl: float | None = None) -> dict:
             """Send authorized text to another configured role on this channel. Reuse the ID to retry."""
             with _mail(bound, read_only=False) as box:
                 seats = channel_seats(roster(box.routes, bound.project), bound.channel)
