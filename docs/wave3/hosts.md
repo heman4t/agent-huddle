@@ -568,8 +568,13 @@ different file there stops the run before anything is written. A common layout l
 | a file where a directory belongs: `.claude`, `.claude/skills` or `.claude/skills/agent-huddle` | left untouched; `claude_skill` is `null` and `claude_skill_note` says `not written: PATH is not a directory; it was left untouched` |
 | any operating-system error while inspecting or writing it: an unreadable `.claude`, an unreadable project `SKILL.md`, an unwritable `.claude/skills`, a full disk | nothing left behind; `claude_skill` is `null` and `claude_skill_note` says `not written: ERROR; nothing was changed under WORKSPACE/.claude` |
 
-`claude_skill: null` with a `claude_skill_note` is how a skipped copy is reported; the binding
-output has no separate `skipped` value.
+A skipped copy is reported as `"claude_skill": null` (JSON `null`, never the string
+`"skipped"`) together with `"claude_skill_note"`, whose text starts `not written: ` and gives the
+reason. No value `skipped` appears anywhere in the binding output. This is how decided rule 1
+(`"claude_skill": skipped` with the reason) is carried out, and the shape is kept on purpose. A
+copy that is written, or that is already this skill byte for byte, has `"claude_skill"` set to its
+path and no `claude_skill_note` key. A copy served through a symlink to the `.agents/skills` file
+has its path and a note that starts `served through the symlink `.
 
 Each operating-system case, captured with a bundle built from this branch (wheel from
 `uv build --no-cache`, this `bootstrap.py`, a `SHA256SUMS.txt`), a temporary `HOME` and
