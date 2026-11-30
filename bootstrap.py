@@ -414,9 +414,9 @@ def bound_workspace(options, args):
     return Path(json.loads(run(options + ["-c", resolver, *argv])))
 
 
-def claude_skill_link(workspace, skill, claude_skill):
-    """Why the Claude Code copy is not written, or None. A symlink on its path is never written through,
-    and the copy is optional: it never stops the binding."""
+def claude_skill_note(workspace, skill, claude_skill):
+    """Why the Claude Code copy is not written, or None. The copy is optional and never stops the binding: a symlink
+    on its path is never written through, and a file of that name that is not this skill is left untouched."""
     path = workspace
     for part in Path(claude_skill).parts:
         path = path / part
@@ -428,6 +428,8 @@ def claude_skill_link(workspace, skill, claude_skill):
             if served:
                 return f"served through the symlink {path}: it resolves to {workspace / skill}"
             return f"not written: symlink in the path: {path}; bootstrap never writes through a symlink"
+    if path.exists() and (not path.is_file() or path.read_bytes() != BOUND_SKILL):
+        return f"not written: {path} exists and is not this binding's skill; it was left untouched"
     return None
 
 
@@ -435,7 +437,7 @@ def bind_workspace(prefix, options, args, workspace):
     launcher = ".agent-huddle/join.py"
     skill = ".agents/skills/agent-huddle/SKILL.md"
     claude_skill = ".claude/skills/agent-huddle/SKILL.md"  # Claude Code does not read .agents/skills.
-    claude_note = claude_skill_link(workspace, skill, claude_skill)
+    claude_note = claude_skill_note(workspace, skill, claude_skill)
     files = [(launcher, launcher_bytes(options[0]), False), (skill, BOUND_SKILL, False)]
     if claude_note is None:
         files.append((claude_skill, BOUND_SKILL, False))

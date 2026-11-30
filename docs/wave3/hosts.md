@@ -291,18 +291,23 @@ $ cat ROOT/project/CLAUDE.md
 ## 3. The project skill for Claude Code
 
 `.claude/skills/agent-huddle/SKILL.md` gets the same bytes as `.agents/skills/agent-huddle/SKILL.md`
-(`bootstrap.BOUND_SKILL`, unchanged). It goes through the same path as the existing skill:
-collision check before the team descriptor is written, identical file left alone, different file
-stops the run. The binding result has a new key, `claude_skill`.
+(`bootstrap.BOUND_SKILL`, unchanged). The binding result has a new key, `claude_skill`.
 
-A symlink on the way to the Claude Code copy is never written through, and never stops the binding
-(`bootstrap.claude_skill_link`). A common layout links `.claude/skills` to `../.agents/skills`.
+The Claude Code copy is optional: nothing about it ever stops the binding or leaves it half written
+(`bootstrap.claude_skill_note` decides before the team descriptor is written). The
+`.agents/skills` copy keeps the 0.4.0 rule: a different file there stops the run before anything is
+written. A common layout links `.claude/skills` to `../.agents/skills`.
 
-| Symlink on `.claude/skills/agent-huddle/SKILL.md`'s path | Result (exit 0, the rest of the binding written) |
+| On `.claude/skills/agent-huddle/SKILL.md`'s path | Result (exit 0, the rest of the binding written) |
 | --- | --- |
-| none | written; `claude_skill` is its path |
-| resolves to `.agents/skills/agent-huddle/SKILL.md`, the file bootstrap writes | not written again; `claude_skill` is its path and `claude_skill_note` says `served through the symlink LINK: ...` |
-| any other | not written; `claude_skill` is `null` and `claude_skill_note` says `not written: symlink in the path: LINK; ...` |
+| nothing in the way | written; `claude_skill` is its path |
+| this skill already, byte for byte | left as it is; `claude_skill` is its path |
+| a symlink that resolves to `.agents/skills/agent-huddle/SKILL.md`, the file bootstrap writes | not written again; `claude_skill` is its path and `claude_skill_note` says `served through the symlink LINK: ...` |
+| any other symlink | not written; `claude_skill` is `null` and `claude_skill_note` says `not written: symlink in the path: LINK; ...` |
+| a different `SKILL.md`, such as the project's own skill of that name, or a directory in its place | left untouched; `claude_skill` is `null` and `claude_skill_note` says `not written: PATH exists and is not this binding's skill; it was left untouched` |
+
+0.4.0 binds and rebinds a repository that has its own `.claude/skills/agent-huddle/SKILL.md`; so
+does this branch (a test binds such a repository fresh and over a 0.4.0 binding).
 
 A workspace that 0.4.0 bound with `.claude/skills` linked to `.agents/skills` rebinds with exit 0
 (a test builds that state as the upgrade test below does).

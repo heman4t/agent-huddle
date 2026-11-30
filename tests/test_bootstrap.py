@@ -327,15 +327,36 @@ class BootstrapTests(unittest.TestCase):
         self.assertFalse((folder / "team.json").exists())
         self.assertFalse((repo / ".agents").exists())
 
-    def test_workspace_setup_refuses_a_foreign_claude_code_skill_before_binding(self):
-        repo = self.work / "foreign skill"
-        mine = repo / ".claude" / "skills" / "agent-huddle" / "SKILL.md"
-        mine.parent.mkdir(parents=True)
-        mine.write_text("# my own skill of the same name")
-        self.assertIn("collision", self.call("--bind-workspace", str(repo), ok=False)["error"])
-        self.assertEqual(mine.read_text(), "# my own skill of the same name")
-        self.assertFalse((repo / ".agent-huddle").exists())
-        self.assertFalse((repo / ".agents").exists())
+    def test_a_foreign_claude_code_skill_is_left_alone_and_never_fails_the_bind(self):
+        # The Claude Code copy is optional: a project's own skill of that name is kept, and 0.4.0 bound such a repo.
+        bootstrap = self.module()
+        args = ("--default-channel", "review", "--add-agent-guidance")
+        for name in ("fresh", "bound by 0.4.0"):
+            with self.subTest(workspace=name):
+                repo = self.work / name
+                repo.mkdir()
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                launch = repo / ".agent-huddle" / "join.py"
+                if name == "bound by 0.4.0":  # Reduced to what 0.4.0 wrote, as in the upgrade test below.
+                    self.call("--bind-workspace", str(repo), *args)
+                    shutil.rmtree(repo / ".claude")
+                    launch.write_bytes(bootstrap.launcher_bytes(str(self.work / "runtime 0.4.0" / "envs" / ("0.4.0-" + "4" * 64) /
+                                                                    ("Scripts/python.exe" if os.name == "nt" else "bin/python"))))
+                    (repo / "CLAUDE.md").write_bytes(bootstrap.GUIDANCE)
+                mine = repo / ".claude" / "skills" / "agent-huddle" / "SKILL.md"
+                mine.parent.mkdir(parents=True)
+                mine.write_bytes(b"# my own skill of the same name\n")
+                binding = self.call("--bind-workspace", str(repo), *args)["workspace_binding"]  # Exit 0.
+                self.assertEqual(sorted(path.name for path in mine.parent.iterdir()), ["SKILL.md"])
+                self.assertEqual(mine.read_bytes(), b"# my own skill of the same name\n")
+                self.assertIsNone(binding["claude_skill"])
+                self.assertTrue(binding["claude_skill_note"].startswith(f"not written: {mine.resolve()} "), binding)
+                self.assertIn("left untouched", binding["claude_skill_note"])
+                # The rest of the binding is written.
+                self.assertEqual((repo / ".agents" / "skills" / "agent-huddle" / "SKILL.md").read_bytes(), bootstrap.BOUND_SKILL)
+                self.assertTrue(bootstrap.generated_launcher(launch.read_bytes()))
+                self.assertNotIn(b"runtime 0.4.0", launch.read_bytes())
+                self.assertTrue((repo / ".agent-huddle" / "team.json").is_file())
 
     @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
     def test_a_symlinked_claude_code_skill_path_is_never_written_through_and_never_fails_the_bind(self):
