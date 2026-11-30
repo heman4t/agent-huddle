@@ -1,9 +1,12 @@
 """Workspace discovery tests use independent synthetic projects and disposable mail."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+import errno
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -46,6 +49,25 @@ class DiscoveryTests(unittest.TestCase):
             return patch('os.getgid', return_value=os.stat(path).st_gid + 1)
         os.chown(path, -1, other)
         return nullcontext()
+
+    def python314_queries(self):
+        """Path.exists/is_dir/is_file/is_symlink as Python 3.14 implements them: False for any OSError."""
+        return patch.multiple(Path, exists=lambda path: os.path.exists(path), is_dir=lambda path: os.path.isdir(path),
+                              is_file=lambda path: os.path.isfile(path), is_symlink=lambda path: os.path.islink(path))
+
+    @contextmanager
+    def unexaminable(self, broken):
+        """stat and lstat fail at one path with an I/O error, as on a damaged disk or a stale network mount."""
+        def failing(call):
+            def wrapper(path, *args, **kwargs):
+                if str(path) == str(broken):
+                    raise OSError(errno.EIO, 'simulated I/O error', str(path))
+                return call(path, *args, **kwargs)
+            return wrapper
+        # Both: Python 3.10's Path.stat() holds its own reference to os.stat, and os.path reads os.stat/os.lstat.
+        with patch.multiple(os, stat=failing(os.stat), lstat=failing(os.lstat)), \
+                patch.multiple(Path, stat=failing(Path.stat), lstat=failing(Path.lstat)):
+            yield
 
     def test_relocation_aliases_and_bind_are_nonmutating(self):
         db = self.mail / 'mailbox.sqlite3'
@@ -274,6 +296,328 @@ class DiscoveryTests(unittest.TestCase):
         self.marker.write_text('[' * 30000 + ']' * 30000)
         with self.assertRaisesRegex(ValueError, 'nested'):
             self.discover()
+
+    def worktree(self, relative=False, name='lane'):
+        """Hand-build a linked worktree of the project as git writes one, without running git."""
+        entry = self.project / '.git' / 'worktrees' / name
+        entry.mkdir(parents=True)
+        (self.project / '.git' / 'config').write_bytes(b'[core]\n\trepositoryformatversion = 0\n\tbare = false\n')
+        lane = self.base / name
+        (lane / 'src').mkdir(parents=True)
+        pointer, backlink = ((f'../{self.project.name}/.git/worktrees/{name}', f'../../../../{name}/.git') if relative
+                             else (str(entry), str(lane / '.git')))
+        (lane / '.git').write_bytes(f'gitdir: {pointer}\n'.encode())
+        (entry / 'gitdir').write_bytes(f'{backlink}\n'.encode())
+        (entry / 'commondir').write_bytes(b'../..\n')
+        return lane, entry
+
+    def broken_worktrees(self):
+        """Yield (case, worktree root) for each linked worktree that must be refused."""
+        def write(path, text):
+            path.write_bytes(text.encode())
+        def submodule(lane, entry):
+            module = self.project / '.git' / 'modules' / lane.name
+            module.mkdir(parents=True)
+            for name in ('commondir', 'gitdir'):
+                (module / name).write_bytes((entry / name).read_bytes())
+            write(lane / '.git', f'gitdir: {module}\n')
+        def submodule_worktree(lane, entry):
+            nested = self.project / '.git' / 'modules' / 'sub' / 'worktrees' / lane.name
+            nested.mkdir(parents=True)
+            for name in ('commondir', 'gitdir'):
+                (nested / name).write_bytes((entry / name).read_bytes())
+            write(lane / '.git', f'gitdir: {nested}\n')
+        def symlinked_gitfile(lane, entry):
+            target = self.base / f'{lane.name}.gitfile'
+            (lane / '.git').rename(target)
+            (lane / '.git').symlink_to(target)
+        def symlinked_commondir(lane, entry):
+            target = self.base / f'{lane.name}.commondir'
+            (entry / 'commondir').rename(target)
+            (entry / 'commondir').symlink_to(target)
+        def symlinked_main(lane, entry):
+            alias = self.base / f'{lane.name}-alias'
+            alias.symlink_to(self.project, target_is_directory=True)
+            write(lane / '.git', f'gitdir: {alias / ".git" / "worktrees" / lane.name}\n')
+        def relative_through_symlink(lane, entry):
+            # Read lexically, hop/../.. is the lane's parent; git follows hop to a deeper directory instead.
+            deep = self.base / 'd1' / 'd2' / 'd3'
+            deep.mkdir(parents=True, exist_ok=True)
+            (lane / 'hop').symlink_to(deep, target_is_directory=True)
+            write(lane / '.git', f'gitdir: hop/../../{self.project.name}/.git/worktrees/{lane.name}\n')
+        cases = {
+            'backlink names another worktree': lambda lane, entry: write(entry / 'gitdir', f'{self.base / "x" / ".git"}\n'),
+            'commondir names the worktrees directory': lambda lane, entry: write(entry / 'commondir', '..\n'),
+            'missing commondir': lambda lane, entry: (entry / 'commondir').unlink(),
+            'missing backlink': lambda lane, entry: (entry / 'gitdir').unlink(),
+            'missing entry': lambda lane, entry: write(lane / '.git', f'gitdir: {entry}-gone\n'),
+            'no gitdir prefix': lambda lane, entry: write(lane / '.git', f'{entry}\n'),
+            'two lines': lambda lane, entry: write(lane / '.git', f'gitdir: {entry}\ngitdir: {entry}\n'),
+            'over 4 KiB': lambda lane, entry: write(lane / '.git', f'gitdir: {entry}' + '/' * 4096 + '\n'),
+            'submodule': submodule,
+            'worktree of a submodule': submodule_worktree,
+            'symlinked gitfile': symlinked_gitfile,
+            'symlinked commondir': symlinked_commondir,
+            'symlinked main checkout': symlinked_main,
+            'relative pointer through a symlink': relative_through_symlink,
+        }
+        for index, (case, breaks) in enumerate(cases.items()):
+            lane, entry = self.worktree(name=f'lane{index}')
+            breaks(lane, entry)
+            yield case, lane
+
+    def test_linked_worktree_reads_the_pointer_without_a_team_binding(self):
+        from agent_huddle.discovery import linked_worktree
+        for relative in (False, True):
+            with self.subTest(relative=relative):
+                lane, _ = self.worktree(relative, f'lane-{relative}')
+                self.assertEqual(linked_worktree(lane), (lane, self.project, self.project / '.git'))
+        self.assertFalse(self.marker.exists())
+        self.assertIsNone(linked_worktree(self.project))  # .git is a directory
+        self.assertIsNone(linked_worktree(self.sub))  # no .git at all
+
+    def test_linked_worktree_refuses_every_broken_or_redirected_pointer(self):
+        from agent_huddle.discovery import linked_worktree
+        for case, lane in self.broken_worktrees():
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+                linked_worktree(lane)
+
+    @unittest.skipIf(os.name == 'nt' or os.geteuid() == 0, 'POSIX permission bits, which root ignores')
+    def test_linked_worktree_raises_only_its_documented_error(self):
+        from agent_huddle.channels import ProtocolError
+        from agent_huddle.discovery import linked_worktree
+        lane, _ = self.worktree()
+        alias = self.base / 'lane-alias'
+        alias.symlink_to(lane, target_is_directory=True)
+        lane.chmod(0o600)  # lane/.git can no longer be stat'ed
+        self.addCleanup(lane.chmod, 0o755)
+        for root in (lane, alias):
+            with self.subTest(root=root), self.assertRaisesRegex(ProtocolError, 'invalid linked worktree binding'):
+                linked_worktree(root)
+
+    def test_an_entry_that_cannot_be_examined_is_never_taken_for_a_missing_one(self):
+        # Python 3.14's Path.exists/is_dir/is_file/is_symlink answer False for every OSError; 3.10-3.13 raise all but
+        # ENOENT, ENOTDIR, EBADF and ELOOP. Either way the error must surface: no climb to a parent binding, no skip.
+        from agent_huddle.discovery import linked_worktree
+        self.bind()
+        lane, _ = self.worktree()
+        for path in (lane / 'web', self.project / 'web', self.sub.parent / '.agent-huddle', lane / 'loop'):
+            path.mkdir()
+        cases = {
+            'a .git': (self.discover, self.sub / '.git'),
+            'a marker directory': (self.discover, self.sub / '.agent-huddle'),
+            'a team descriptor': (self.discover, self.sub.parent / '.agent-huddle' / 'team.json'),
+            'the mailbox configuration': (self.discover, self.mail / 'config.json'),
+            'the mirrored main checkout directory': (lambda: self.discover(lane / 'web'), self.project / 'web'),
+            'config.worktree': (lambda: linked_worktree(lane), self.project / '.git' / 'config.worktree'),
+            'the marker directory bind would use': (self.bind, self.sub / '.agent-huddle'),
+        }
+        for case, (call, broken) in cases.items():
+            for python314 in (False, True):
+                queries = self.python314_queries() if python314 else nullcontext()
+                with self.subTest(case=case, python314=python314), self.unexaminable(broken), queries:
+                    with self.assertRaisesRegex((OSError, ValueError), 'simulated I/O error'):
+                        call()
+        # A symlink loop in the main checkout is refused there, and must not be skipped from the worktree either.
+        (self.project / 'loop').symlink_to('loop')
+        with self.assertRaises(OSError):
+            self.discover(lane / 'loop')
+
+    def test_a_symlink_loop_gives_the_documented_error_on_every_python(self):
+        # Path.resolve() raised RuntimeError for a loop before Python 3.13 and returns since. A loop that appears after
+        # the symlink check (simulated: the check sees a directory) must still give linked_worktree()'s ProtocolError.
+        import stat
+        from agent_huddle import discovery
+        from agent_huddle.channels import ProtocolError
+        loop = self.base / 'loop'
+        loop.symlink_to('loop')
+        with self.assertRaisesRegex(ValueError, 'symlink is not allowed'):  # checked from the root down, so no ELOOP
+            self.discover(loop / 'below')
+        real = discovery._mode
+        with patch.object(discovery, '_mode', lambda path, follow=False: stat.S_IFDIR if path == loop else real(path, follow)):
+            with self.assertRaisesRegex(ProtocolError, 'invalid linked worktree binding'):
+                discovery.linked_worktree(loop)
+
+    def test_linked_worktree_refuses_a_bare_or_undecidable_repository(self):
+        from agent_huddle.discovery import linked_worktree
+        lane, _ = self.worktree()
+        config, extra = self.project / '.git' / 'config', self.project / '.git' / 'config.worktree'
+        accepted = (b'[core]\n\tbare = false\n\tbarely = 3\n', b'[Core] ; c\n\tBARE=Off # c\n[core "x"]\n\tbare = true\n[core.y]\n\tbare\n',
+                    b'[core]\r\n\tbare = no\r\n[remote "o"]\n\turl = /x\n\tfetch = +refs/*:refs/*\n',
+                    b'\xef\xbb\xbf[core]\n\tbare = false\n')  # git skips a UTF-8 BOM at the start, as Notepad writes it
+        for text in accepted:
+            with self.subTest(text=text):
+                config.write_bytes(text)
+                self.assertEqual(linked_worktree(lane)[1], self.project)
+        refused = {
+            'bare = true': (b'[core]\n\tbare = true\n', 'bare repository'),
+            'bare = true after a BOM': (b'\xef\xbb\xbf[core]\n\tbare = true\n', 'bare repository'),
+            'a partial BOM': (b'\xef\xbb[core]\n\tbare = false\n', 'utf-8'),
+            'bare alone means true': (b'[core]\n\tbare\n', 'bare repository'),
+            'a later true': (b'[core]\n\tbare = false\n[core]\n\tbare = yes\n', 'bare repository'),
+            'core.bare unset': (b'[core]\n\tfilemode = true\n', 'core.bare'),
+            'a number': (b'[core]\n\tbare = 2\n', 'core.bare'),
+            'a quoted value': (b'[core]\n\tbare = "false"\n', 'core.bare'),
+            # git: "bad boolean config value". Its spaces are only space, tab and CR, its letters only ASCII.
+            'a vertical tab': (b'[core]\n\tbare = false\x0b\n', 'core.bare'),
+            'a long s': ('[core]\n\tbare = falſe\n'.encode(), 'core.bare'),
+            'a non-ASCII letter after the key': ('[core]\n\tbareé = 1\n\tbare = false\n'.encode(), 'core.bare'),
+            # git reads core.foo = 'a[remote "o"]' and then core.bare = true.
+            'a continued line': (b'[core]\n\tbare = false\n\tfoo = a\\\n[remote "o"]\n\tbare = true\n', 'core.bare'),
+            'a key on the header line': (b'[core] bare = true\n\tbare = false\n', 'core.bare'),
+            'include': (b'[core]\n\tbare = false\n[include]\n\tpath = more\n', 'core.bare'),
+            'includeIf': (b'[core]\n\tbare = false\n[includeIf "gitdir:/x/"]\n\tpath = more\n', 'core.bare'),
+            'not UTF-8': (b'[core]\n\tbare = false\n# \xff\n', 'utf-8'),
+            'over 64 KiB': (b'[core]\n\tbare = false\n' + b'#' * 65536 + b'\n', '64 KiB'),
+        }
+        for case, (text, reason) in refused.items():
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, f'invalid linked worktree binding.*{reason}'):
+                config.write_bytes(text)
+                linked_worktree(lane)
+        config.write_bytes(accepted[0])
+        for text in (b'[core]\n\tbare = true\n', b'\xef\xbb\xbf[core]\n\tbare = true\n'):
+            extra.write_bytes(text)  # git reads it when extensions.worktreeConfig is set
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*bare repository'):
+                linked_worktree(lane)
+        extra.write_bytes(b'[core]\n\tsparseCheckout = true\n')
+        self.assertEqual(linked_worktree(lane)[1], self.project)
+        good = self.base / 'elsewhere'
+        good.write_bytes(accepted[0])  # core.bare = false: only the regular-file check can refuse a link to it
+        for path in (config, extra):
+            for target in (good, self.base / 'gone'):
+                with self.subTest(path=path.name, target=target.name):
+                    saved = path.read_bytes()
+                    path.unlink()
+                    path.symlink_to(target)
+                    with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*not a regular file'):
+                        linked_worktree(lane)
+                    path.unlink()
+                    path.write_bytes(saved)
+        config.unlink()
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+            linked_worktree(lane)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_linked_worktree_refuses_entries_another_account_could_plant(self):
+        from agent_huddle.discovery import linked_worktree
+        lane, entry = self.worktree()
+        for path, mode, name in ((lane / '.git', 0o644, 'gitfile'), (entry / 'commondir', 0o644, 'commondir'),
+                                 (entry, 0o755, 'worktree entry'), (self.project, 0o755, 'main checkout'),
+                                 (self.project / '.git' / 'config', 0o644, 'repository config')):
+            with self.subTest(name=name):
+                path.chmod(mode | 0o002)
+                with self.assertRaisesRegex(ValueError, f'invalid linked worktree binding.*{name} is writable'):
+                    linked_worktree(lane)
+                path.chmod(mode)
+        real = Path.stat
+        def stat(path, *args, **kwargs):
+            status = real(path, *args, **kwargs)
+            if path != entry:
+                return status
+            fields = list(status)
+            fields[4] = os.getuid() + 1  # st_uid
+            return os.stat_result(fields)
+        with patch.object(Path, 'stat', stat):
+            with self.assertRaisesRegex(ValueError, 'worktree entry is not owned'):
+                linked_worktree(lane)
+        self.assertEqual(linked_worktree(lane)[1], self.project)
+
+    def test_linked_worktree_discovers_the_main_checkouts_team(self):
+        result = self.bind()
+        self.assertEqual(json.loads(self.marker.read_bytes())['root'], '.mail')
+        for relative in (False, True):
+            with self.subTest(relative=relative):
+                lane, _ = self.worktree(relative, f'lane-{relative}')
+                # The relative mailbox root resolves at the main checkout, never at the worktree.
+                self.assertEqual(self.discover(lane / 'src'), {**result, 'via_worktree': str(lane)})
+                self.assertEqual(self.discover(lane)['team_file'], str(self.marker))
+                self.assertFalse((lane / '.agent-huddle').exists())
+
+    def test_worktree_subdirectory_gets_the_same_binding_as_in_the_main_checkout(self):
+        result = self.bind()
+        web = self.project / 'web'
+        (web / '.agent-huddle').mkdir(parents=True)
+        (web / '.agent-huddle' / 'team.json').write_text(json.dumps(
+            {**json.loads(self.marker.read_bytes()), 'root': str(self.mail), 'default_channel': 'web'}))
+        nested = self.discover(web)
+        self.assertEqual(nested['team_file'], str(web / '.agent-huddle' / 'team.json'))
+        (self.project / 'vendored' / '.git').mkdir(parents=True)  # a nested repository with no binding of its own
+        lane, _ = self.worktree()
+        for path in ('web', 'web/deep', 'api', 'src', 'vendored'):
+            (lane / path).mkdir(parents=True, exist_ok=True)
+        for path, expected in (('web', nested), ('web/deep', nested), ('api', result), ('src', result), ('.', result)):
+            with self.subTest(path=path):
+                self.assertEqual(self.discover(lane / path), {**expected, 'via_worktree': str(lane)})
+        # The same walk as in the main checkout: it stops at the nested repository there too.
+        for start in (self.project / 'vendored', lane / 'vendored'):
+            with self.subTest(start=start), self.assertRaisesRegex(ValueError, 'no workspace team binding'):
+                self.discover(start)
+
+    def test_refused_worktree_never_falls_back_to_the_main_team(self):
+        self.bind()
+        for case, lane in self.broken_worktrees():
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+                self.discover(lane / 'src')
+
+    def test_worktree_own_descriptor_wins_and_bind_targets_the_worktree(self):
+        self.bind()
+        lane, _ = self.worktree()
+        own = self.bind(workspace=lane / 'src', default_channel='lane')
+        self.assertEqual(own['team_file'], str(lane / '.agent-huddle' / 'team.json'))
+        self.assertEqual(self.discover(lane / 'src'), own)
+
+    def test_unbound_main_checkout_and_plain_trees_behave_as_before(self):
+        lane, _ = self.worktree()
+        with self.assertRaisesRegex(ValueError, 'no workspace team binding'):
+            self.discover(lane / 'src')
+        result = self.bind()
+        self.assertEqual(self.discover(), result)  # .git is a directory
+        shutil.rmtree(self.project / '.git')
+        self.assertEqual(self.discover(), result)  # not a repository: the walk reaches the bound project
+
+    def test_team_join_from_a_linked_worktree_joins_the_main_team(self):
+        from agent_huddle.team import team_join
+        self.bind()
+        lane, _ = self.worktree()
+        joined = team_join(lane / 'src', 'codex', 'lane-session', None)
+        self.assertEqual((joined['status'], joined['project'], joined['root'], joined['identity'], joined['selection']),
+                         ('joined', 'demo', str(self.mail), 'planner-build', 'default'))
+
+    @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
+    def test_real_git_worktrees_reach_the_main_team(self):
+        # A hook or `git rebase --exec` exports GIT_DIR and GIT_INDEX_FILE; git must still act only on this repository.
+        outer = self.base / 'outer'
+        with patch.dict(os.environ, {name: str(outer / name) for name in ('GIT_DIR', 'GIT_INDEX_FILE')}):
+            self.real_git_worktrees()
+        self.assertFalse(outer.exists())
+
+    def real_git_worktrees(self):
+        result = self.bind()
+        home = self.base / 'git-home'
+        home.mkdir()
+        env = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+        env.update(HOME=str(home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+        def git(*args):
+            return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                                  cwd=self.project, env=env, capture_output=True, text=True)
+        self.assertEqual(git('init', '-q').returncode, 0)
+        self.assertEqual(git('commit', '-q', '--allow-empty', '-m', 'init').returncode, 0)
+        for options in ((), ('--relative-paths',)):
+            with self.subTest(options=options):
+                lane = self.base / f'git-lane{len(options)}'
+                added = git('worktree', 'add', '-q', *options, str(lane))
+                if added.returncode and 'relative-paths' in added.stderr:
+                    self.skipTest('this git predates --relative-paths (2.48)')
+                self.assertEqual(added.returncode, 0, added.stderr)
+                self.assertEqual(self.discover(lane), {**result, 'via_worktree': str(lane)})
+        # A bare clone stored at <dir>/.git, with a worktree and a binding in <dir>: refused, never <dir>'s team.
+        bare, lane = self.base / 'bare', self.base / 'bare-lane'
+        self.assertEqual(git('clone', '-q', '--bare', str(self.project), str(bare / '.git')).returncode, 0)
+        added = git('-C', str(bare / '.git'), 'worktree', 'add', '-q', str(lane))
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.bind(workspace=bare)
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*bare repository'):
+            self.discover(lane)
 
 
 if __name__ == '__main__':

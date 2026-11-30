@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import stat
 import sys
 import tempfile
@@ -17,6 +18,22 @@ _TEAM = Path(".agent-huddle", "team.json")
 _KEYS = {"version", "root", "project", "default_channel", "aliases"}
 _MAX_DESCRIPTOR = 64 * 1024
 _MAX_ANCESTORS = 64
+_MAX_POINTER = 4096
+_MAX_CONFIG = 64 * 1024
+_HEADER = re.compile(r'\[([A-Za-z0-9.-]+)(\s+"(?:[^"\\]|\\.)*")?\][ \t]*(?:[#;].*)?')
+_BARE = re.compile(r"bare(?:[ \t]*=[ \t]*(true|yes|on|1|false|no|off|0))?[ \t]*(?:[#;].*)?", re.I | re.A)
+
+
+def _mode(path: Path, follow: bool = False) -> int:
+    """lstat's (stat's when follow) st_mode, 0 when path is missing; every other OSError is raised.
+
+    Never Path.exists/is_dir/is_file/is_symlink here: since Python 3.14 they answer False for any OSError, so an
+    entry that cannot be examined would pass for a missing one and the walk would climb past it.
+    """
+    try:
+        return (path.stat() if follow else path.lstat()).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
 
 
 def _plain(path: Path) -> Path:
@@ -26,12 +43,14 @@ def _plain(path: Path) -> Path:
     path = path.expanduser().absolute()
     if ".." in path.parts:
         raise ProtocolError("parent traversal is not allowed in workspace or mailbox paths")
-    for part in (path, *path.parents):
-        if part.is_symlink():
+    # From the root down, so a symlink is refused before anything beneath it (a loop's ELOOP) is looked at.
+    for part in (*reversed(path.parents), path):
+        if stat.S_ISLNK(_mode(part)):
             native = {"/tmp": "/private/tmp", "/var": "/private/var"}.get(str(part))
-            if sys.platform != "darwin" or native is None or str(part.resolve()) != native:
+            if sys.platform != "darwin" or native is None or os.path.realpath(part) != native:
                 raise ProtocolError(f"symlink is not allowed in the team path: {part}")
-    return path.resolve()
+    # Path.resolve() from Python 3.13; before it, resolve() raised RuntimeError for a symlink loop.
+    return Path(os.path.realpath(path))
 
 
 # Another local account can plant entries in a directory it owns or may write, such as /tmp.
@@ -78,7 +97,7 @@ def _private(directory: Path) -> bool:
 
 def _scope(start: Path):
     here = _plain(start)
-    if not here.is_dir():
+    if not stat.S_ISDIR(_mode(here)):
         raise ProtocolError("workspace must be an existing directory")
     home = Path.home().resolve()
     for index, directory in enumerate((here, *here.parents)):
@@ -87,17 +106,110 @@ def _scope(start: Path):
         # Never climb into a shared ancestor such as /tmp, where anyone may plant a descriptor.
         if index and not _private(directory):
             break
-        # Never descend recursively or inspect Git metadata, including gitdir pointers.
-        git = directory / ".git"
-        boundary = git.is_symlink() or git.is_file() or git.is_dir()
+        # Never descend recursively. Any .git ends the walk; only discover() reads a gitfile, via linked_worktree().
+        boundary = stat.S_IFMT(_mode(directory / ".git")) in (stat.S_IFLNK, stat.S_IFREG, stat.S_IFDIR)
         yield directory, boundary
         if boundary:
             break
 
 
+def _line(path: Path, name: str, prefix: str = "") -> str:
+    """The path in one of git's small pointer files, in its exact format: prefix, path, one optional newline."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ProtocolError(f"{name} is not a regular file: {path}")
+    _owned(path, name)
+    with path.open("rb") as inp:
+        data = inp.read(_MAX_POINTER + 1)
+    match = re.fullmatch(re.escape(prefix) + "([^\x00\r\n]+)\n?", os.fsdecode(data))
+    if len(data) > _MAX_POINTER or match is None:
+        raise ProtocolError(f"{name} is not one '{prefix}<path>' line of at most 4 KiB: {path}")
+    return match.group(1)
+
+
+def _follow(base: Path, raw: str) -> Path:
+    """A git pointer, absolute or relative to base, that no symlink anywhere along the way redirects."""
+    joined = base / raw
+    target = _plain(Path(os.path.normpath(joined)))
+    if Path(os.path.realpath(joined)) != target:
+        raise ProtocolError(f"a symlink redirects {raw!r} from {base}")
+    return target
+
+
+def _not_bare(common: Path) -> None:
+    """Refuse unless the repository's own config files set core.bare, and only ever to false; git is never run."""
+    values = []
+    for name in ("config", "config.worktree"):  # git reads config.worktree when extensions.worktreeConfig is set
+        path = common / name
+        if name == "config.worktree" and not _mode(path):
+            continue
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ProtocolError(f"repository config is not a regular file: {path}")
+        _owned(path, "repository config")
+        with path.open("rb") as inp:
+            data = inp.read(_MAX_CONFIG + 1)
+        if len(data) > _MAX_CONFIG:
+            raise ProtocolError(f"repository config exceeds 64 KiB: {path}")
+        core = False
+        for line in data.decode("utf-8-sig").split("\n"):  # git skips a UTF-8 BOM at the start of a config file
+            line = line.strip(" \t\r")  # git's spaces; str.strip() would also drop \v, \f and Unicode spaces
+            header = _HEADER.fullmatch(line) if line.startswith("[") else None
+            # Continued lines, includes and anything else this reader cannot place could hide core.bare.
+            if line.endswith("\\") or line.startswith("[") and (
+                    header is None or header.group(1).lower() in ("include", "includeif")):
+                raise ProtocolError(f"cannot read core.bare past {line!r} in {path}")
+            if header is not None:
+                core = header.group(1).lower() == "core" and header.group(2) is None
+            elif core and re.match(r"bare(?![\w-])", line, re.I | re.A):
+                match = _BARE.fullmatch(line)
+                if match is None:
+                    raise ProtocolError(f"core.bare is neither plainly true nor false in {path}: {line!r}")
+                values.append((match.group(1) or "true").lower())
+    if not values:
+        raise ProtocolError(f"core.bare is not set in {common / 'config'}")
+    if any(value in ("true", "yes", "on", "1") for value in values):
+        raise ProtocolError(f"{common} belongs to a bare repository (core.bare)")
+
+
+def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
+    """Read a linked git worktree's pointer to its main checkout without running git.
+
+    Returns (worktree root, main checkout root, main checkout's .git directory) when root/.git is a
+    gitfile, "gitdir: <path>" with the path absolute or relative to root, naming <main>/.git/worktrees/<name>
+    whose commondir resolves to <main>/.git and whose gitdir backlink names root/.git again. Returns None
+    when root/.git is missing or a directory. Raises ProtocolError for everything else: a submodule or any
+    other layout, a bare repository (also one stored at <dir>/.git) or a repository config that does not
+    plainly set core.bare to false, a commondir or backlink mismatch, a symlink anywhere in the chain, a
+    file, the entry or the main checkout failing the ownership rule, or a missing, unreadable or malformed
+    file. It reads only those three small files and the common directory's config (and config.worktree
+    when present), and needs no team descriptor.
+    """
+    try:
+        worktree = _plain(root)
+        git = worktree / ".git"
+        try:  # lstat: an .git that cannot be examined is refused below, never taken for a missing one
+            if stat.S_ISDIR(git.lstat().st_mode):
+                return None
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        entry = _follow(worktree, _line(git, "gitfile", "gitdir: "))
+        common = entry.parent.parent
+        if entry.parent.name != "worktrees" or common.name != ".git":
+            raise ProtocolError(f"{entry} is not <main>/.git/worktrees/<name>, such as a submodule's")
+        main = _owned(common.parent, "main checkout")
+        _owned(entry, "worktree entry")
+        if _follow(entry, _line(entry / "commondir", "commondir")) != common:
+            raise ProtocolError(f"commondir does not name {common}")
+        _not_bare(common)  # a bare repository stored at <dir>/.git has no main checkout at <dir>
+        if _follow(entry, _line(entry / "gitdir", "gitdir backlink")) != git:
+            raise ProtocolError(f"gitdir backlink does not name {git}")
+    except (OSError, ValueError) as error:
+        raise ProtocolError(f"invalid linked worktree binding at {root}: {error}") from error
+    return worktree, main, common
+
+
 def _file(path: Path, name: str) -> Path:
     canonical = _plain(path)
-    if not canonical.is_file():
+    if not stat.S_ISREG(_mode(canonical)):
         raise ProtocolError(f"missing {name}: {path}; confirm the shared mailbox path")
     return canonical
 
@@ -168,18 +280,38 @@ def _resolve(team_file: Path, obj: dict) -> dict:
             "default_channel": raw_channel, "team_file": str(team_file)}
 
 
+def _marker(directory: Path) -> Path:
+    team_file = directory / _TEAM
+    marker = _mode(team_file.parent)
+    if stat.S_ISLNK(marker) or stat.S_ISLNK(_mode(team_file)):
+        raise ProtocolError(f"symlink team descriptor: {team_file}")
+    if marker and not stat.S_ISDIR(marker):
+        raise ProtocolError(f"workspace marker directory is not a directory: {team_file.parent}")
+    if marker:
+        _owned(team_file.parent, "workspace marker directory")
+    return team_file
+
+
 def discover(workspace: Path) -> dict:
     """Stop at the closest descriptor even if broken; never silently pick a parent."""
-    for directory, _ in _scope(workspace):
-        team_file = directory / _TEAM
-        if team_file.parent.is_symlink() or team_file.is_symlink():
-            raise ProtocolError(f"symlink team descriptor: {team_file}")
-        if team_file.parent.exists() and not team_file.parent.is_dir():
-            raise ProtocolError(f"workspace marker directory is not a directory: {team_file.parent}")
-        if team_file.parent.is_dir():
-            _owned(team_file.parent, "workspace marker directory")
-        if team_file.exists():
+    start = None
+    for directory, boundary in _scope(workspace):
+        start = start or directory
+        team_file = _marker(directory)
+        if _mode(team_file):
             return _resolve(team_file, _read(team_file))
+        # A fresh linked worktree lacks the untracked .agent-huddle/; without its own, use its main checkout's.
+        linked = linked_worktree(directory) if boundary else None
+        if linked is not None:
+            # Walk the same subdirectory of the main checkout (its closest existing part) as discover() walks it there.
+            # That walk ends at the main checkout's .git at the latest and follows no gitfile.
+            mirror = linked[1] / start.relative_to(directory)
+            while not stat.S_ISDIR(_mode(mirror, follow=True)):  # a symlink here is refused by _scope, as in main
+                mirror = mirror.parent
+            for candidate, _ in _scope(mirror):
+                team_file = _marker(candidate)
+                if _mode(team_file):
+                    return {**_resolve(team_file, _read(team_file)), "via_worktree": str(linked[0])}
     raise ProtocolError("no workspace team binding; ask the owner to run bind with the existing mailbox root and project")
 
 
@@ -192,9 +324,9 @@ def workspace_root(workspace: Path) -> Path:
     directory = scope[0][0]
     for candidate, git_boundary in scope:
         marker = candidate / _TEAM
-        if marker.parent.is_symlink() or marker.is_symlink():
+        if stat.S_ISLNK(_mode(marker.parent)) or stat.S_ISLNK(_mode(marker)):
             raise ProtocolError(f"symlink team descriptor: {marker}")
-        if marker.exists() or git_boundary:
+        if _mode(marker) or git_boundary:
             directory = candidate
             break
     return directory
@@ -221,7 +353,7 @@ def bind(workspace: Path, root: Path, project: str, default_channel: str | None,
         if _resolve(team_file, _read(team_file)) != resolved:
             raise ProtocolError("a different team binding already exists here; refusing to overwrite it")
         return resolved
-    if team_file.exists() or team_file.is_symlink():
+    if _mode(team_file):
         return existing()
     fd, name = tempfile.mkstemp(prefix=".team-", dir=team_file.parent)
     try:
