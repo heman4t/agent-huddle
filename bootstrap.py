@@ -65,6 +65,7 @@ def atomic_json(path, data):
 
 def verify_bundle(bundle):
     """Manifest is an integrity check of listed content, not a trust signature."""
+    bundle = Path(os.path.realpath(bundle))  # each listed file is resolved below, so the folder they must be in is too
     wheel_name = f"dist/agent_huddle-{VERSION}-py3-none-any.whl"
     digests = {}
     for line in (bundle / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
@@ -125,12 +126,13 @@ def installation_lock(target):
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     marker = target / ".bootstrap-owner.json"
     lock = target / ".bootstrap.lock"
-    if lock.exists() and running(lock_holder(lock)):
+    # _mode, not exists()/is_file(): from Python 3.14 those read an unsearchable directory's entries as absent.
+    if _mode(lock, follow=True) and running(lock_holder(lock)):
         raise SetupError(f"setup lock exists: {lock}; verify the owner is no longer running before removing it")
     if any(p != lock for p in target.iterdir()) and (
-            not marker.is_file() or json.loads(marker.read_text(encoding="utf-8")) != OWNER):
+            not stat.S_ISREG(_mode(marker, follow=True)) or json.loads(marker.read_text(encoding="utf-8")) != OWNER):
         raise SetupError("unowned nonempty install directory; choose a new --install-dir")
-    if lock.exists():
+    if _mode(lock, follow=True):
         discard_stale_lock(lock)
     try:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

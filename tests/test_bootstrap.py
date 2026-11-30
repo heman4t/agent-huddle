@@ -709,12 +709,16 @@ class BootstrapTests(unittest.TestCase):
         (root / "config.json").write_text("{}", encoding="utf-8")
         env = self.work / "install" / "envs" / f"{bootstrap.VERSION}-digest"
         env.mkdir(parents=True)
-        for directory, mode in ((root, 0o400), (env, 0)):
+        owned = self.work / "owned install"  # used before: 3.14 called it "unowned nonempty install directory"
+        (owned / "envs").mkdir(parents=True)
+        (owned / ".bootstrap-owner.json").write_text(json.dumps(bootstrap.OWNER), encoding="utf-8")
+        for directory, mode in ((root, 0o400), (env, 0), (owned, 0o400)):
             os.chmod(directory, mode)
             self.addCleanup(os.chmod, directory, 0o700)
         args = argparse.Namespace(project="demo", agents=["one", "two"])
         steps = {"mailbox": lambda: bootstrap.configure_mailbox(["unused"], ["unused"], root, args),
-                 "runtime": lambda: bootstrap.runtime(self.work / "install", None, "digest")}
+                 "runtime": lambda: bootstrap.runtime(self.work / "install", None, "digest"),
+                 "lock": lambda: bootstrap.installation_lock(owned).__enter__()}
         bundle = self.work / "locked bundle"
         (bundle / "dist").mkdir(parents=True)
         (bundle / "SHA256SUMS.txt").write_text(f"{'0' * 64}  dist/listed.whl\n", encoding="utf-8")
@@ -726,6 +730,21 @@ class BootstrapTests(unittest.TestCase):
                 with self.subTest(pathlib=name, step=step), pathlib or patch.dict({}):
                     with self.assertRaises(PermissionError):
                         call()
+
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
+    def test_a_bundle_reached_through_a_symlinked_folder_is_verified(self):
+        # macOS's own temporary folder (/var -> /private/var) is such a path: each listed file is resolved, so the
+        # bundle folder it must lie in has to be resolved too, or every file reads as misplaced.
+        bootstrap = self.module()
+        real = self.work / "real"
+        wheel = f"dist/agent_huddle-{bootstrap.VERSION}-py3-none-any.whl"
+        (real / "bundle" / "dist").mkdir(parents=True)
+        (real / "bundle" / wheel).write_bytes(b"wheel bytes")
+        (real / "bundle" / "SHA256SUMS.txt").write_text(
+            f"{hashlib.sha256(b'wheel bytes').hexdigest()}  {wheel}\n", encoding="utf-8")
+        os.symlink(real, self.work / "alias", target_is_directory=True)
+        path, digest = bootstrap.verify_bundle(self.work / "alias" / "bundle")
+        self.assertEqual((path.read_bytes(), digest), (b"wheel bytes", hashlib.sha256(b"wheel bytes").hexdigest()))
 
     @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
     def test_a_bundle_file_in_a_symlink_loop_is_the_same_error_on_every_python(self):
