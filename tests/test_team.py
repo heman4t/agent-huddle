@@ -270,10 +270,8 @@ class RouteTests(TeamCase):
         self.join(session="holder-SECRET-4c2e", channel="api")
         for session, name in (("r1", "review-1"), ("r2", "review-2")):
             self.join("reviewer", session, name)
-        with self.assertRaisesRegex(ValueError, "multiple vacant channels") as caught:
-            self.join(session="late", path=self.workspace / "docs")
-        self.assertNotIn("SECRET", str(caught.exception))
         problem, listing = self.candidates("multiple vacant channels", session="late", path=self.workspace / "docs")
+        self.assertNotIn("SECRET", problem + json.dumps(listing))
         self.assertEqual(problem, 'multiple vacant channels: ["review-1", "review-2"]; select --channel explicitly')
         self.assertEqual(listing, [
             {"channel": "website-xyz", "purpose": "The xyz marketing website.", "held": False, "path_match": False},
