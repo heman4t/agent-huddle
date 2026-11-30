@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing, nullcontext
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -68,7 +69,7 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
     ahead of the registered default. Of several, the one whose covering glob has the most literal
     segments wins; a tie for the most stops with the tied channels, never falling through.
     """
-    root = Path(registration["root"]).resolve()
+    root = Path(os.path.realpath(registration["root"]))  # not Path.resolve(): a loop raised RuntimeError before 3.13
     project = registration["project"]
     routes = load_configuration(root)
     agents = roster(routes, project)

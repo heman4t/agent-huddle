@@ -1,6 +1,7 @@
 """Project-bound channel selection through real local registration and SQLite locks."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import errno
 import json
 import os
 import pathlib
@@ -9,10 +10,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from agent_huddle.cli import Mailbox, create_configuration, load_configuration
 from agent_huddle.foundation import NOTICE
-from agent_huddle.team import team_join
+from agent_huddle.team import team_join, team_join_registration
 
 SOURCE = pathlib.Path(__file__).resolve().parents[1]
 BRIEF = {
@@ -422,6 +424,38 @@ class RouteTests(TeamCase):
         self.brief(channels=[])  # nothing to list: the plain error line, as before
         run = self.cli("team-join", "--agent", "builder", "--session", "chat-1")
         self.assertEqual((run.returncode, json.loads(run.stderr)), (2, {"error": failure["error"]}))
+
+
+def resolve_until_312(path, strict=False):
+    """Path.resolve() on 3.10-3.12: a symlink loop raises RuntimeError, strict or not."""
+    try:
+        os.stat(os.path.realpath(path))
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise RuntimeError(f"Symlink loop from {error.filename!r}") from None
+    return type(path)(os.path.realpath(path, strict=strict))
+
+
+def resolve_from_313(path, strict=False):
+    """Path.resolve() from 3.13 is os.path.realpath(): a loop raises nothing unless strict."""
+    return type(path)(os.path.realpath(path, strict=strict))
+
+
+class RegisteredRootTests(unittest.TestCase):
+    def test_a_registered_root_in_a_symlink_loop_is_an_operating_system_error_on_every_python(self):
+        # A held registration (the MCP server keeps one) can outlive its root. Up to Python 3.12 Path.resolve()
+        # raised RuntimeError for a loop, which the CLI and the MCP server do not report as an error result.
+        with tempfile.TemporaryDirectory() as temporary:
+            loop = pathlib.Path(temporary, "loop")
+            try:
+                os.symlink("loop", loop)
+            except OSError:
+                self.skipTest("symlinks are not available to this account")
+            registration = {"root": str(loop), "project": "demo", "aliases": {}}
+            for resolve in (resolve_until_312, resolve_from_313):
+                with self.subTest(resolve=resolve.__name__), mock.patch.object(pathlib.Path, "resolve", resolve):
+                    with self.assertRaises(OSError):
+                        team_join_registration(registration, "builder", "demo-session", None)
 
 
 if __name__ == "__main__":
