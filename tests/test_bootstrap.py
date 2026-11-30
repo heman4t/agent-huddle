@@ -1,4 +1,5 @@
 """Offline handoff contract. Build the 0.5.0 wheel before running these tests."""
+import argparse
 import errno
 from fnmatch import fnmatchcase
 import hashlib
@@ -694,6 +695,64 @@ class BootstrapTests(unittest.TestCase):
                     self.assertEqual(note, f"not written: [Errno 5] simulated I/O error: '{broken}'; "
                                            f"nothing was changed under {repo / '.claude'}")
                     self.assertEqual((repo / claude_skill).read_bytes(), b"# my own skill of the same name\n")
+
+    def test_an_install_or_mailbox_directory_that_cannot_be_searched_is_the_error_on_every_python(self):
+        # From Python 3.14 Path.exists() answers False to a permission error: a mailbox root that can be listed but
+        # not searched read as "nonempty mailbox lacks config", and an unsearchable runtime as "incomplete installation".
+        if os.name != "posix" or os.geteuid() == 0:
+            self.skipTest("an unsearchable directory needs a non-root POSIX account")
+        bootstrap = self.module()
+        python314 = patch.multiple(Path, exists=lambda path: os.path.exists(path), is_dir=lambda path: os.path.isdir(path),
+                                   is_file=lambda path: os.path.isfile(path), is_symlink=lambda path: os.path.islink(path))
+        root = self.work / "mailbox"
+        root.mkdir()
+        (root / "config.json").write_text("{}", encoding="utf-8")
+        env = self.work / "install" / "envs" / f"{bootstrap.VERSION}-digest"
+        env.mkdir(parents=True)
+        for directory, mode in ((root, 0o400), (env, 0)):
+            os.chmod(directory, mode)
+            self.addCleanup(os.chmod, directory, 0o700)
+        args = argparse.Namespace(project="demo", agents=["one", "two"])
+        steps = {"mailbox": lambda: bootstrap.configure_mailbox(["unused"], ["unused"], root, args),
+                 "runtime": lambda: bootstrap.runtime(self.work / "install", None, "digest")}
+        bundle = self.work / "locked bundle"
+        (bundle / "dist").mkdir(parents=True)
+        (bundle / "SHA256SUMS.txt").write_text(f"{'0' * 64}  dist/listed.whl\n", encoding="utf-8")
+        os.chmod(bundle / "dist", 0)
+        self.addCleanup(os.chmod, bundle / "dist", 0o700)
+        steps["bundle"] = lambda: bootstrap.verify_bundle(bundle)
+        for name, pathlib in (("native", None), ("3.14", python314)):
+            for step, call in steps.items():
+                with self.subTest(pathlib=name, step=step), pathlib or patch.dict({}):
+                    with self.assertRaises(PermissionError):
+                        call()
+
+    @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
+    def test_a_bundle_file_in_a_symlink_loop_is_the_same_error_on_every_python(self):
+        # Up to Python 3.12 Path.resolve() raised RuntimeError for a loop, which bootstrap reported as a traceback;
+        # from 3.13 the loop read as a missing file. It is now the operating system's own error on every Python.
+        bootstrap = self.module()
+        bundle = self.work / "looped bundle"
+        bundle.mkdir()
+        os.symlink("bootstrap.py", bundle / "bootstrap.py")
+        (bundle / "SHA256SUMS.txt").write_text(f"{'0' * 64}  bootstrap.py\n", encoding="utf-8")
+
+        def resolve_until_312(path, strict=False):
+            try:
+                os.stat(os.path.realpath(path))
+            except OSError as error:
+                if error.errno == errno.ELOOP:
+                    raise RuntimeError(f"Symlink loop from {error.filename!r}") from None
+            return type(path)(os.path.realpath(path, strict=strict))
+
+        def resolve_from_313(path, strict=False):
+            return type(path)(os.path.realpath(path, strict=strict))
+
+        for resolve in (resolve_until_312, resolve_from_313):
+            with self.subTest(resolve=resolve.__name__), patch.object(Path, "resolve", resolve):
+                with self.assertRaises(OSError) as raised:
+                    bootstrap.verify_bundle(bundle)
+                self.assertEqual(raised.exception.errno, errno.ELOOP)
 
     @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
     def test_a_symlinked_claude_code_skill_path_is_never_written_through_and_never_fails_the_bind(self):

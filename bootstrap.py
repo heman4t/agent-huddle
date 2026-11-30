@@ -74,8 +74,8 @@ def verify_bundle(bundle):
                 or "\\" in name or ":" in name or relative.is_absolute() or ".." in relative.parts
                 or str(relative) != name or name in digests):
             raise SetupError("invalid checksum manifest")
-        path = (bundle / name).resolve()
-        if not path.is_relative_to(bundle) or not path.is_file():
+        path = Path(os.path.realpath(bundle / name))  # not Path.resolve(): a loop raised RuntimeError before 3.13
+        if not path.is_relative_to(bundle) or not stat.S_ISREG(_mode(path, follow=True)):
             raise SetupError(f"missing or misplaced checksum input: {name}")
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise SetupError(f"checksum mismatch: {name}")
@@ -160,7 +160,7 @@ def runtime(target, wheel, digest):
     """Build a new environment beside its final name and rename it into place only once it is
     installed, self-tested and receipted, so a failed or interrupted run cannot block a rerun."""
     env = target / "envs" / f"{VERSION}-{digest}"
-    if (env / ".complete.json").exists():
+    if _mode(env / ".complete.json", follow=True):
         options = verified_environment(env, wheel, digest, True)
         smoke(options + ["-m", "agent_huddle"])
         return options, True
@@ -233,7 +233,7 @@ def smoke(prefix):
 
 def configure_mailbox(prefix, options, root, args):
     config = root / "config.json"
-    if config.exists():
+    if _mode(config, follow=True):
         validator = inline("import sys,json; from pathlib import Path; from agent_huddle.cli import load_configuration; "
                            "r=load_configuration(Path(sys.argv[1])); print(json.dumps({k:sorted(v) for k,v in r.items()}))")
         roster = json.loads(run(options + ["-c", validator, str(root)]))
@@ -242,7 +242,7 @@ def configure_mailbox(prefix, options, root, args):
         if not (root / "mailbox.sqlite3").is_file():
             raise SetupError("existing config has no database; inspect the root before explicit init")
     else:
-        if root.exists() and any(root.iterdir()):
+        if _mode(root, follow=True) and any(root.iterdir()):
             raise SetupError("existing nonempty mailbox lacks config; refusing implicit migration")
         run(prefix + ["init", "--project", args.project, "--agents", *args.agents])
     try:
@@ -458,13 +458,14 @@ def bound_workspace(options, args):
     return Path(json.loads(run(options + ["-c", resolver, *argv])))
 
 
-def _mode(path):
-    """The entry's own st_mode (a symlink is not followed), or 0 when nothing is there; any other failure raises.
+def _mode(path, follow=False):
+    """The entry's own st_mode (a symlink is followed only with follow), or 0 when nothing is there; any other failure
+    raises.
 
     Not Path.exists() or is_*(): from Python 3.14 they answer False to every OSError, so an entry that cannot be
     examined would pass for an absent one and the note would name some later cause, or none."""
     try:
-        return os.lstat(path).st_mode
+        return (os.stat if follow else os.lstat)(path).st_mode
     except (FileNotFoundError, NotADirectoryError):
         return 0
 
