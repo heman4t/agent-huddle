@@ -4,6 +4,8 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -382,6 +384,65 @@ class DiscoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'worktree entry is not owned'):
                 linked_worktree(lane)
         self.assertEqual(linked_worktree(lane)[1], self.project)
+
+    def test_linked_worktree_discovers_the_main_checkouts_team(self):
+        result = self.bind()
+        self.assertEqual(json.loads(self.marker.read_bytes())['root'], '.mail')
+        for relative in (False, True):
+            with self.subTest(relative=relative):
+                lane, _ = self.worktree(relative, f'lane-{relative}')
+                # The relative mailbox root resolves at the main checkout, never at the worktree.
+                self.assertEqual(self.discover(lane / 'src'), {**result, 'via_worktree': str(lane)})
+                self.assertEqual(self.discover(lane)['team_file'], str(self.marker))
+                self.assertFalse((lane / '.agent-huddle').exists())
+
+    def test_refused_worktree_never_falls_back_to_the_main_team(self):
+        self.bind()
+        for case, lane in self.broken_worktrees():
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+                self.discover(lane / 'src')
+
+    def test_worktree_own_descriptor_wins_and_bind_targets_the_worktree(self):
+        self.bind()
+        lane, _ = self.worktree()
+        own = self.bind(workspace=lane / 'src', default_channel='lane')
+        self.assertEqual(own['team_file'], str(lane / '.agent-huddle' / 'team.json'))
+        self.assertEqual(self.discover(lane / 'src'), own)
+
+    def test_unbound_main_checkout_and_plain_trees_behave_as_before(self):
+        lane, _ = self.worktree()
+        with self.assertRaisesRegex(ValueError, 'no workspace team binding'):
+            self.discover(lane / 'src')
+        result = self.bind()
+        self.assertEqual(self.discover(), result)  # .git is a directory
+        shutil.rmtree(self.project / '.git')
+        self.assertEqual(self.discover(), result)  # not a repository: the walk reaches the bound project
+
+    def test_team_join_from_a_linked_worktree_joins_the_main_team(self):
+        from agent_huddle.team import team_join
+        self.bind()
+        lane, _ = self.worktree()
+        joined = team_join(lane / 'src', 'codex', 'lane-session', None)
+        self.assertEqual((joined['status'], joined['project'], joined['root'], joined['identity'], joined['selection']),
+                         ('joined', 'demo', str(self.mail), 'planner-build', 'default'))
+
+    @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
+    def test_real_git_worktrees_reach_the_main_team(self):
+        result = self.bind()
+        env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+        def git(*args):
+            return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                                  cwd=self.project, env=env, capture_output=True, text=True)
+        self.assertEqual(git('init', '-q').returncode, 0)
+        self.assertEqual(git('commit', '-q', '--allow-empty', '-m', 'init').returncode, 0)
+        for options in ((), ('--relative-paths',)):
+            with self.subTest(options=options):
+                lane = self.base / f'git-lane{len(options)}'
+                added = git('worktree', 'add', '-q', *options, str(lane))
+                if added.returncode and 'relative-paths' in added.stderr:
+                    self.skipTest('this git predates --relative-paths (2.48)')
+                self.assertEqual(added.returncode, 0, added.stderr)
+                self.assertEqual(self.discover(lane), {**result, 'via_worktree': str(lane)})
 
 
 if __name__ == '__main__':

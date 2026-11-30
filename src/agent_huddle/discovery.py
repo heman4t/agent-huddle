@@ -89,7 +89,7 @@ def _scope(start: Path):
         # Never climb into a shared ancestor such as /tmp, where anyone may plant a descriptor.
         if index and not _private(directory):
             break
-        # Never descend recursively or inspect Git metadata, including gitdir pointers.
+        # Never descend recursively. Any .git ends the walk; only discover() reads a gitfile, via linked_worktree().
         git = directory / ".git"
         boundary = git.is_symlink() or git.is_file() or git.is_dir()
         yield directory, boundary
@@ -223,18 +223,29 @@ def _resolve(team_file: Path, obj: dict) -> dict:
             "default_channel": raw_channel, "team_file": str(team_file)}
 
 
+def _marker(directory: Path) -> Path:
+    team_file = directory / _TEAM
+    if team_file.parent.is_symlink() or team_file.is_symlink():
+        raise ProtocolError(f"symlink team descriptor: {team_file}")
+    if team_file.parent.exists() and not team_file.parent.is_dir():
+        raise ProtocolError(f"workspace marker directory is not a directory: {team_file.parent}")
+    if team_file.parent.is_dir():
+        _owned(team_file.parent, "workspace marker directory")
+    return team_file
+
+
 def discover(workspace: Path) -> dict:
     """Stop at the closest descriptor even if broken; never silently pick a parent."""
-    for directory, _ in _scope(workspace):
-        team_file = directory / _TEAM
-        if team_file.parent.is_symlink() or team_file.is_symlink():
-            raise ProtocolError(f"symlink team descriptor: {team_file}")
-        if team_file.parent.exists() and not team_file.parent.is_dir():
-            raise ProtocolError(f"workspace marker directory is not a directory: {team_file.parent}")
-        if team_file.parent.is_dir():
-            _owned(team_file.parent, "workspace marker directory")
+    for directory, boundary in _scope(workspace):
+        team_file = _marker(directory)
         if team_file.exists():
             return _resolve(team_file, _read(team_file))
+        # A fresh linked worktree lacks the untracked .agent-huddle/; without its own, use its main checkout's.
+        linked = linked_worktree(directory) if boundary else None
+        if linked is not None:
+            team_file = _marker(linked[1])
+            if team_file.exists():
+                return {**_resolve(team_file, _read(team_file)), "via_worktree": str(linked[0])}
     raise ProtocolError("no workspace team binding; ask the owner to run bind with the existing mailbox root and project")
 
 
