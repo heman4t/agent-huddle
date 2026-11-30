@@ -540,6 +540,18 @@ class HuddleTests(unittest.TestCase):
         self.assertEqual((code, out), (2, ""), err)
         self.assertEqual(set(json.loads(err)), {"error"})
 
+    @unittest.skipIf(os.name == "nt", "POSIX owners and modes: Windows skips them, as for team files")
+    def test_an_unsafe_cooldown_state_directory_is_reported_even_with_an_empty_inbox(self):
+        notices = self.state_home / "agent-huddle" / "notices"
+        notices.mkdir(parents=True)
+        for directory in (notices.parent, notices):
+            directory.chmod(0o700)
+        notices.chmod(0o777)
+        code, out, err = self.notices_text("claude", "--cooldown", "300")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("writable by another account", json.loads(err)["error"])
+        self.assertFalse((self.root / "mailbox.sqlite3").exists())  # refused before the store opens
+
     def test_notices_cooldown_is_bounded_and_needs_text(self):
         for value in ("0", "-1", "nan", "inf", "86401"):
             with self.subTest(value=value):

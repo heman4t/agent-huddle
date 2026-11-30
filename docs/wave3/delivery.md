@@ -172,7 +172,11 @@ already said is that user's business.
   the same function (`discovery._owned`): owned by the caller, never writable by others, and writable by the group
   only when that group is the caller's own private group. Windows skips the check, as it does for team files.
   `mkdir(mode=0o700, exist_ok=True)` never tightens a directory that already exists, which is why this is checked.
-  Captured (the path is shortened here):
+- These refusals (symlink, ownership, a directory at the file's place) are checked on every `--cooldown` run, before
+  the store opens, not only when mail is waiting. So an owner who tries the hook by hand with an empty inbox sees
+  the error at once instead of a silent exit 0 that turns into a refusal (hidden by the recipes, which discard
+  stderr) once mail arrives. They are checked again before the state is read and before it is written.
+  Captured with an empty inbox (the path is shortened here):
 
   ```text
   $ chmod 777 $XDG_STATE_HOME/agent-huddle/notices
@@ -246,6 +250,9 @@ runs natively and with those four methods given the 3.14 behaviour through `unit
 `test_an_entry_record_could_not_replace_or_write_into_is_refused` (a directory at the file's place, a file at
 `notices/`'s) and a directory case in `tests/test_huddle.py::test_unusable_cooldown_state_speaks_and_is_rewritten_but_a_symlink_is_refused`
 (exit 2, nothing on stdout, the directory left in place, then the line once it is removed).
+`tests/test_huddle.py::test_an_unsafe_cooldown_state_directory_is_reported_even_with_an_empty_inbox` (exit 2 with no
+mail, and the store not yet created), and `state_file` added to the calls each refusal test in
+`tests/test_notice_state.py` expects to fail.
 
 **Finding outside this lane.** `notices` is not strictly read-only on the store today, and was not in 0.4.0 either:
 it opens the store through `Mailbox()`, which creates a missing store and runs the 24-hour retention pass

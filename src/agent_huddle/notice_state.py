@@ -47,7 +47,9 @@ def state_file(root: Path, project: str, agent: str) -> Path:
     if _inside(directory.resolve(), root):
         raise ProtocolError("the notices --cooldown state directory must be outside the mailbox root")
     key = json.dumps([str(root), project, agent]).encode("utf-8")
-    return directory / (hashlib.sha256(key).hexdigest() + ".json")
+    path = directory / (hashlib.sha256(key).hexdigest() + ".json")
+    _refuse_unsafe(path)  # on every run, before the store opens: an unsafe location is reported even with no mail
+    return path
 
 
 def _status(path: Path, follow: bool = True) -> os.stat_result | None:

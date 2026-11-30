@@ -180,15 +180,16 @@ class NoticeStateTests(unittest.TestCase):
     def test_an_entry_record_could_not_replace_or_write_into_is_refused(self):
         path = self.path()
         path.mkdir(parents=True)  # os.replace cannot put a file over a directory
-        for call in (lambda: due(path, 1, 300, 1.0), lambda: record(path, 1, 1.0)):
+        for call in (self.path, lambda: due(path, 1, 300, 1.0), lambda: record(path, 1, 1.0)):
             with self.assertRaisesRegex(ProtocolError, "refusing a directory"):
                 call()
         self.assertTrue(path.is_dir())
         path.rmdir()
         path.parent.rmdir()
         path.parent.write_text("")  # a file where the notices/ directory belongs
-        with self.assertRaisesRegex(ProtocolError, "refusing a non-directory"):
-            due(path, 1, 300, 1.0)
+        for call in (self.path, lambda: due(path, 1, 300, 1.0)):
+            with self.assertRaisesRegex(ProtocolError, "refusing a non-directory"):
+                call()
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_record_is_private_and_atomic(self):
@@ -216,7 +217,7 @@ class NoticeStateTests(unittest.TestCase):
                                          (0o700, os.getuid() + 1, "not owned by the current user")):
                     directory.chmod(mode)
                     with mock.patch("os.getuid", return_value=uid):
-                        for call in (lambda: due(path, 1, 300, 1.0), lambda: record(path, 2, 2.0)):
+                        for call in (self.path, lambda: due(path, 1, 300, 1.0), lambda: record(path, 2, 2.0)):
                             with self.assertRaisesRegex(ProtocolError, error):
                                 call()
                 self.assertEqual(json.loads(path.read_text())["marker"], 1)  # nothing was written
@@ -233,7 +234,7 @@ class NoticeStateTests(unittest.TestCase):
                 target = elsewhere / name
                 linked.rename(target)
                 linked.symlink_to(target)
-                for call in (lambda: due(path, 1, 300, 1.0), lambda: record(path, 2, 2.0)):
+                for call in (self.path, lambda: due(path, 1, 300, 1.0), lambda: record(path, 2, 2.0)):
                     with self.assertRaisesRegex(ProtocolError, "symlink"):
                         call()
                 files = [target] if name == "file" else [p for p in target.rglob("*") if p.is_file()]
