@@ -31,10 +31,23 @@ def state_file(root: Path, project: str, agent: str) -> Path:
         raise ProtocolError("the notices --cooldown state directory must be absolute (XDG_STATE_HOME or LOCALAPPDATA)")
     directory = Path(base, "agent-huddle", "notices")
     root = root.resolve()
-    if directory.resolve().is_relative_to(root):
+    if _inside(directory.resolve(), root):
         raise ProtocolError("the notices --cooldown state directory must be outside the mailbox root")
     key = json.dumps([str(root), project, agent]).encode("utf-8")
     return directory / (hashlib.sha256(key).hexdigest() + ".json")
+
+
+def _inside(directory: Path, root: Path) -> bool:
+    """Compared by file identity, so a case variant or another alias of the root is the root.
+
+    The spelling check covers a root that does not exist yet, which no existing directory can be.
+    """
+    if directory.is_relative_to(root):
+        return True
+    if not root.exists():
+        return False
+    mark = root.stat()
+    return any(part.exists() and os.path.samestat(part.stat(), mark) for part in (directory, *directory.parents))
 
 
 def _refuse_symlinks(path: Path) -> None:

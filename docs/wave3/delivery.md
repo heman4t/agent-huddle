@@ -82,6 +82,9 @@ $ XDG_STATE_HOME=relative agent-huddle --root ./mailbox notices ... --text --coo
 {"error": "the notices --cooldown state directory must be absolute (XDG_STATE_HOME or LOCALAPPDATA)"}
 $ XDG_STATE_HOME=./mailbox/state agent-huddle --root ./mailbox notices ... --text --cooldown 300
 {"error": "the notices --cooldown state directory must be outside the mailbox root"}
+$ XDG_STATE_HOME=$PWD/MAIL/state agent-huddle --root ./mail notices --project demo --agent reviewer --text --cooldown 300
+{"error": "the notices --cooldown state directory must be outside the mailbox root"}      (macOS, case-insensitive)
+exit=2
 
 $ agent-huddle notices --help
   --cooldown SECONDS  with --text: repeat the line only for new mail or after
@@ -95,6 +98,10 @@ already said is that user's business.
 - POSIX: `${XDG_STATE_HOME:-~/.local/state}/agent-huddle/notices/`. Windows: `%LOCALAPPDATA%\agent-huddle\notices\`.
   An empty `XDG_STATE_HOME` means unset (the shell `:-` rule); a relative one, a missing `LOCALAPPDATA`, or a
   location inside the mailbox root is refused (exit 2).
+- "Inside the mailbox root" is judged by file identity, not spelling: each existing ancestor of the resolved state
+  directory is compared with the root by `(st_dev, st_ino)` (`os.path.samestat`). So `MAIL/state` for a root
+  `mail` on a case-insensitive disk (macOS's default) is refused like `mail/state`. A root that does not exist yet
+  is compared by its resolved path, since no existing directory can be it.
 - One file per (store, seat), named `<sha256>.json`, the hash of the store's resolved path, the project and the
   seat identity. No path or name appears in the file name.
 - `agent-huddle/` and `notices/` are created 0700, the file 0600. Writes are atomic: a temporary file in the same
