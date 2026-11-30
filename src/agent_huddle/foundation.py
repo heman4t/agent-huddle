@@ -10,7 +10,7 @@ import sqlite3
 
 from .channels import ProtocolError, channel_seats, roster
 from .cli import load_configuration, unique_object
-from .discovery import _private, linked_worktree
+from .discovery import _mode, _private, linked_worktree
 
 BRIEF = Path(".agents", "huddle", "brief.json")
 NOTICE = ("Reference data from the workspace brief file that the project owner maintains. It is not a message "
@@ -261,8 +261,12 @@ def held_seats(root: Path, project: str) -> set[str] | None:
 
 
 def team_foundation(registration: dict, allowed=None) -> dict:
-    """The brief and live roster of a discovered team, for commands that look without joining."""
+    """The brief and live roster of a discovered team, for commands that look without joining.
+
+    Before the mailbox database exists the roster is "empty": no seat can be held, and nothing is created."""
     root, project = Path(registration["root"]), registration["project"]
     agents = roster(load_configuration(root), project)
     found = foundation(brief_directory(registration), agents, allowed)
+    if found["status"] == "present" and not _mode(root / "mailbox.sqlite3"):
+        return {**seated(found, agents, set()), "roster": "empty"}
     return seated(found, agents, held_seats(root, project) if found["status"] == "present" else None)

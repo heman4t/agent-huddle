@@ -495,7 +495,7 @@ def main() -> int:
         if args.command == "team-info":
             from .discovery import discover
             from .foundation import team_foundation
-            registration = discover(args.workspace)
+            registration = discover(args.workspace, store=False)  # it only looks: a store not made yet is no error
             emit({**registration, "foundation": team_foundation(registration)})
             return 0
         from .foundation import NOTICE

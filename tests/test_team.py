@@ -177,6 +177,27 @@ class FoundationTests(TeamCase):
         self.assertIn("unknown key", info["foundation"]["error"])
         self.assertEqual(self.mailbox_files(), before)
 
+    def test_team_info_works_before_the_mailbox_database_exists(self):
+        registration = self.bind()
+        brief = self.brief()
+        (self.root / "mailbox.sqlite3").unlink()
+        before = self.mailbox_files()
+        run = self.cli("team-info")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        info = json.loads(run.stdout)
+        self.assertEqual({key: info[key] for key in registration}, registration)
+        found = info["foundation"]
+        self.assertEqual((found["status"], found["purpose"], found["roster"]), ("present", "Ship the demo shop.", "empty"))
+        self.assertEqual({seat["held"] for channel in found["channels"] for seat in channel["seats"]}, {False})
+        brief.unlink()
+        run = self.cli("team-info")
+        self.assertEqual((run.returncode, json.loads(run.stdout)["foundation"]), (0, ABSENT), run.stderr)
+        self.assertEqual(self.mailbox_files(), before)  # nothing created
+        run = self.cli("team-join", "--agent", "builder", "--session", "s", "--channel", "api")  # a join still needs it
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("missing mailbox database", json.loads(run.stderr)["error"])
+        self.assertEqual(self.mailbox_files(), before)
+
     def test_team_join_returns_the_foundation_with_the_roster_after_the_join(self):
         self.bind()
         self.brief()

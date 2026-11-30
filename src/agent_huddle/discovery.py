@@ -207,9 +207,10 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
     return worktree, main, common
 
 
-def _file(path: Path, name: str) -> Path:
+def _file(path: Path, name: str, missing_ok: bool = False) -> Path:
     canonical = _plain(path)
-    if not stat.S_ISREG(_mode(canonical)):
+    mode = _mode(canonical)
+    if not stat.S_ISREG(mode) and not (missing_ok and not mode):
         raise ProtocolError(f"missing {name}: {path}; confirm the shared mailbox path")
     return canonical
 
@@ -237,7 +238,7 @@ def _portable(raw: str) -> bool:
     return not (raw.startswith("~") or "\\" in raw or windows.drive or windows.root or ".." in Path(raw).parts)
 
 
-def _resolve(team_file: Path, obj: dict) -> dict:
+def _resolve(team_file: Path, obj: dict, store: bool = True) -> dict:
     workspace = team_file.parent.parent
     raw = obj["root"]
     if not isinstance(raw, str) or not raw or "\x00" in raw:
@@ -252,7 +253,7 @@ def _resolve(team_file: Path, obj: dict) -> dict:
     else:
         root = _plain(path)
     _file(root / "config.json", "mailbox configuration")
-    _file(root / "mailbox.sqlite3", "mailbox database")
+    _file(root / "mailbox.sqlite3", "mailbox database", missing_ok=not store)
     _owned(root, "mailbox root")
     project = obj["project"]
     if not isinstance(project, str) or not SESSION.fullmatch(project):
@@ -292,14 +293,16 @@ def _marker(directory: Path) -> Path:
     return team_file
 
 
-def discover(workspace: Path) -> dict:
-    """Stop at the closest descriptor even if broken; never silently pick a parent."""
+def discover(workspace: Path, *, store: bool = True) -> dict:
+    """Stop at the closest descriptor even if broken; never silently pick a parent.
+
+    store=False accepts a binding whose mailbox database does not exist yet, for a caller that only looks."""
     start = None
     for directory, boundary in _scope(workspace):
         start = start or directory
         team_file = _marker(directory)
         if _mode(team_file):
-            return _resolve(team_file, _read(team_file))
+            return _resolve(team_file, _read(team_file), store)
         # A fresh linked worktree lacks the untracked .agent-huddle/; without its own, use its main checkout's.
         linked = linked_worktree(directory) if boundary else None
         if linked is not None:
@@ -311,7 +314,7 @@ def discover(workspace: Path) -> dict:
             for candidate, _ in _scope(mirror):
                 team_file = _marker(candidate)
                 if _mode(team_file):
-                    return {**_resolve(team_file, _read(team_file)), "via_worktree": str(linked[0])}
+                    return {**_resolve(team_file, _read(team_file), store), "via_worktree": str(linked[0])}
     raise ProtocolError("no workspace team binding; ask the owner to run bind with the existing mailbox root and project")
 
 
