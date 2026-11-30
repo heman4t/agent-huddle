@@ -16,7 +16,7 @@ import time
 import unittest
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "huddle.py"
-NOTES = SCRIPT.parent / "docs" / "wave3" / "delivery.md"  # in the source tree only
+NOTES = SCRIPT.parent / "docs" / "hosts.md"  # the published hook recipes
 
 
 def close_standard_input():
@@ -501,9 +501,9 @@ class HuddleTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "the recipe is POSIX sh")
     @unittest.skipUnless(NOTES.exists() or (SCRIPT.parent / ".git").exists(),
-                         "the lane notes are not shipped in the sdist or the release bundle")
+                         "the host guide is not in this copy")
     def test_claude_post_tool_use_recipe_leaves_subagent_calls_and_the_cooldown_alone(self):
-        # The recipe as the notes publish it, between fixed markers, so the test and the published text cannot drift.
+        # The recipe as docs/hosts.md publishes it, between fixed markers, so the test and the published text cannot drift.
         block = NOTES.read_text(encoding="utf-8").split("<!-- recipe: claude-code start -->")[1]
         published = json.loads(block.split("<!-- recipe: claude-code end -->")[0].strip()
                                .removeprefix("```json").removesuffix("```"))
