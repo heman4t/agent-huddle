@@ -630,6 +630,29 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
    is read by both. With `~/.gemini` but no `~/.gemini/tmp` (a Gemini CLI that never ran a
    session, or none at all), Gemini CLI is `"present": "unknown"`, skipped by the default install
    and installed by `--host gemini-cli`.
+
+   **Checked again in round 3, because a third party says Antigravity writes `~/.gemini/tmp` too.**
+   The tokentop plugin README
+   (<https://raw.githubusercontent.com/tokentopapp/agent-antigravity/main/README.md>) says
+   "Gemini CLI and Antigravity write identical session files to `~/.gemini/tmp/`", and its
+   successor (<https://raw.githubusercontent.com/tokentopapp/agent-gemini/main/README.md>) lists
+   "Antigravity IDE" among the tools that write `ConversationRecord` JSON to `~/.gemini/tmp/`.
+   Neither cites a page, a sample file or a test. The official pages read on 2026-11-30 to settle
+   it, each searched for `.gemini/tmp` and for where Antigravity keeps conversations:
+
+   | Official page | What it says |
+   | --- | --- |
+   | <https://antigravity.google/docs/cli/gcli-migration> | no `.gemini/tmp`; for conversations it links "Managing conversations" |
+   | <https://antigravity.google/docs/cli/conversations> | no storage path at all: "Antigravity CLI scopes conversation histories directly to your current working directory." |
+   | <https://antigravity.google/docs/cli/commands/resume> | the session cache: "`~/.gemini/antigravity-cli/cache/last_conversations.json`" |
+   | <https://antigravity.google/docs/settings?tab=cli> | CLI settings `~/.gemini/antigravity-cli/settings.json`, the IDE's "local app data directory `~/.gemini/antigravity-ide/`"; no `.gemini/tmp` |
+   | <https://antigravity.google/changelog.md>, all 677,010 characters, read in seven parts | "Changed local conversation storage to keep all saved conversations in `~/.gemini/antigravity-cli/conversations` by default" (CLI 1.5.15); metadata in `~/.gemini/antigravity-cli/cache` (CLI 1.0.5); the ACP server stores "conversation artifacts under `<GEMINI_HOME>/antigravity-acp`" (ACP 1.0.0). No `.gemini/tmp`, no Gemini CLI sessions |
+   | <https://codelabs.developers.google.com/antigravity-cli-hands-on> | only `~/.gemini/antigravity-cli/settings.json` |
+   | <https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/> | no path under `~/.gemini` |
+   | <https://geminicli.com/docs/cli/session-management/> | "Sessions are stored in `~/.gemini/tmp/<project_hash>/chats/`"; Antigravity appears only as Gemini CLI's replacement ("Gemini CLI was replaced by Antigravity CLI on June 18th, 2026", for the unpaid tier and Google One users), never as a writer of `~/.gemini/tmp` |
+
+   No official page shows Antigravity writing `~/.gemini/tmp`, so the rule stays. What remains is
+   under Limits.
 3. **The receipt lives beside the skill**, as `.agent-huddle-receipt.json`. The only other
    user-level directory this project knows is `~/.agent-huddle`, the default mailbox root, which
    this command must never touch. The receipt is what lets a later release replace this one's text.
@@ -670,8 +693,15 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
   `"unknown"` (for example `--host gemini-cli` on a machine without `~/.gemini/tmp`) is not served
   by the plan, so `uninstall --host codex` removes the shared copy it reads.
 - Gemini CLI's presence rests on `~/.gemini/tmp`, which its documentation names for session data.
-  No Antigravity page read for this lane names it; if a future Antigravity wrote there, Gemini CLI
-  would count as present on an Antigravity-only machine.
+  No official Antigravity page names it (Decisions, item 2, lists every page read), but two
+  third-party READMEs say Antigravity, the IDE in particular, writes session files there too. That
+  was not checked on a real Antigravity install. If it holds, a home with Antigravity alone counts
+  Gemini CLI as present once Antigravity has run: `install` writes `~/.agents/skills` for a Gemini
+  CLI that may not be installed, and `uninstall --host codex` keeps that copy for it. Removing it
+  then takes `uninstall --host gemini-cli` as well.
+- Antigravity's ACP server keeps its conversation artifacts in `~/.gemini/antigravity-acp`
+  (changelog, ACP 1.0.0). That directory is not one of the three that make Antigravity present, so
+  a home where only the ACP server ran reports Antigravity as `"unknown"`.
 - A host root that cannot be read while checking presence (for example `~/.gemini` with mode 000,
   checked for `~/.gemini/tmp`) still stops the whole command with one JSON error; only the
   classification of a location is confined to its row.
@@ -707,6 +737,8 @@ before quoting it in public documentation.
 | Gemini CLI's own data: "Your session history is recorded automatically as you interact with the model."; "Sessions are stored in `~/.gemini/tmp/<project_hash>/chats/`" | <https://geminicli.com/docs/cli/session-management/>, <https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/session-management.md> |
 | Gemini CLI's own data: shell history at `~/.gemini/tmp/<project_hash>/shell_history` | <https://geminicli.com/docs/reference/configuration/> |
 | Antigravity CLI migration: `~/.gemini/settings.json` is the "Legacy Gemini config"; `~/.gemini/skills/` is an Antigravity CLI skills path; `~/.gemini/GEMINI.md` is read; no `~/.gemini/tmp` on this page or on the skills, settings, mcp, rules and plugins pages | <https://antigravity.google/docs/cli/gcli-migration> |
+| Where Antigravity keeps conversations (`~/.gemini/antigravity-cli/conversations`, `.../cache`, `<GEMINI_HOME>/antigravity-acp`); no `~/.gemini/tmp` on any of these pages | <https://antigravity.google/docs/cli/conversations>, <https://antigravity.google/docs/cli/commands/resume>, <https://antigravity.google/changelog.md>, <https://codelabs.developers.google.com/antigravity-cli-hands-on>, <https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/> |
+| Third-party, not official, contrary: Antigravity writes `~/.gemini/tmp` too | <https://raw.githubusercontent.com/tokentopapp/agent-antigravity/main/README.md>, <https://raw.githubusercontent.com/tokentopapp/agent-gemini/main/README.md> |
 | Cursor loads `~/.agents/skills/`, `~/.cursor/skills/` and, "For compatibility", the Claude and Codex directories | <https://cursor.com/docs/context/skills> |
 | Cursor: an Agent Plugins plugin "loads in Cursor"; `.cursor-plugin/marketplace.json` shape; local plugins in `~/.cursor/plugins/local/` | <https://cursor.com/docs/reference/plugins>, <https://cursor.com/docs/plugins> |
 | Cursor MCP config: `~/.cursor/mcp.json`; no add command documented | <https://cursor.com/docs/context/mcp> |
