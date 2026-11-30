@@ -76,6 +76,10 @@ HOSTS = {
     "copilot-cli": (".copilot", (".agents/skills",)),
     "antigravity": (".gemini", (".gemini/config/skills",)),
 }
+# A root another host shares proves nothing: ~/.gemini is also Gemini CLI's. Antigravity counts as present when a
+# directory its documentation names for its own data exists (docs/wave3/hosts.md, Sources). The documentation does
+# not say when these are created, so without one it is "unknown", installed only when named with --host.
+OWN_DATA = {"antigravity": (".gemini/antigravity", ".gemini/antigravity-ide", ".gemini/antigravity-cli")}
 
 
 def _registration(command, flag, server='-- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server'):
@@ -113,9 +117,23 @@ def _readers(skills):
     return sorted(host for host, (_, directories) in HOSTS.items() if skills in directories)
 
 
-def _served(home, names):
-    """Each present host with the one skills directory that serves it."""
-    present = [host for host in names if (home / HOSTS[host][0]).is_dir()]
+def _presence(home, host):
+    """True, False, or "unknown" when only a root that another host shares exists."""
+    if not (home / HOSTS[host][0]).is_dir():
+        return False
+    data = OWN_DATA.get(host)
+    return True if data is None or any((home / directory).is_dir() for directory in data) else "unknown"
+
+
+def _unknown(host):
+    data = ", ".join(f"~/{directory}" for directory in OWN_DATA[host])
+    return (f"skip: unknown whether {host} is installed: ~/{HOSTS[host][0]} is shared with another host and none of"
+            f" {data} exists; name it with --host {host} to install")
+
+
+def _served(home, names, named=()):
+    """Each present host, or unknown host the owner named, with the one skills directory that serves it."""
+    present = [host for host in names if _presence(home, host) is True or host in named and _presence(home, host)]
     chosen = {}
     for host in sorted(present, key=lambda host: len(HOSTS[host][1])):  # Hosts with one directory decide first.
         reads = HOSTS[host][1]
@@ -200,14 +218,15 @@ def _write(home, file, data):
 def plan(home: Path, names=None, command: str = "plan") -> dict:
     """What install would do for each host; writes nothing."""
     selected = _selected(names)
-    chosen = _served(home, selected)
+    chosen = _served(home, selected, names or ())
     rows = []
     for host in selected:
         root, reads = HOSTS[host]
-        skills = chosen.get(host, reads[0])
+        skills, presence = chosen.get(host, reads[0]), _presence(home, host)
         rows.append({
-            "host": host, "root": str(home / root), "present": host in chosen,
-            "action": _install_action(home, skills) if host in chosen else "skip: host not present",
+            "host": host, "root": str(home / root), "present": presence,
+            "action": _install_action(home, skills) if host in chosen else
+                      _unknown(host) if presence == "unknown" else "skip: host not present",
             "skill_file": str(home / skills / NAME / "SKILL.md"),
             "location_serves": _readers(skills), "mcp_registration": MCP[host]})
     return {"command": command, "applied": False, "hosts": rows, "mcp_note": MCP_NOTE}
@@ -236,7 +255,7 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
     for host in selected:
         skills = HOSTS[host][1][0]
         action = _uninstall_action(home, skills)
-        others = [other for other in _readers(skills) if other not in selected and (home / HOSTS[other][0]).is_dir()]
+        others = [other for other in _readers(skills) if other not in selected and _presence(home, other)]
         if action == "remove" and others:
             action = f"keep: it also serves {', '.join(others)}; name each with --host to remove it"
         rows.append({"host": host, "action": action, "skill_file": str(home / skills / NAME / "SKILL.md"),

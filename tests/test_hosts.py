@@ -49,7 +49,7 @@ class HostsTests(unittest.TestCase):
         return run
 
     def test_plan_names_every_host_and_writes_nothing(self):
-        self.roots(".claude", ".gemini")
+        self.roots(".claude", ".gemini/antigravity")  # Gemini CLI's root, and Antigravity's own data directory in it.
         before = self.snapshot()
         result = hosts.plan(self.home)
         self.assertEqual(before, self.snapshot())
@@ -92,6 +92,33 @@ class HostsTests(unittest.TestCase):
         # A host named explicitly is still never created.
         self.assertEqual(self.actions(hosts.install(self.home, ["codex"])), {"codex": "skip: host not present"})
         self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".claude"])
+
+    def test_antigravity_is_unknown_on_a_gemini_cli_machine_and_installed_only_when_named(self):
+        # ~/.gemini is Gemini CLI's own directory too; only Antigravity's documented data directories show it is there.
+        self.roots(".gemini")
+        rows = {row["host"]: row for row in hosts.plan(self.home)["hosts"]}
+        self.assertEqual((rows["gemini-cli"]["present"], rows["gemini-cli"]["action"]), (True, "install"))
+        self.assertEqual(rows["antigravity"]["present"], "unknown")
+        self.assertTrue(rows["antigravity"]["action"].startswith("skip: unknown"), rows["antigravity"]["action"])
+        self.assertIn("--host antigravity", rows["antigravity"]["action"])
+        self.assertEqual(hosts.install(self.home)["written"], [str(self.home / SHARED / "SKILL.md")])
+        self.assertEqual(sorted(path.name for path in (self.home / ".gemini").iterdir()), [])  # No ~/.gemini/config.
+        # Named by the owner, it is installed.
+        (row,) = hosts.install(self.home, ["antigravity"])["hosts"]
+        self.assertEqual((row["present"], row["action"]), ("unknown", "install"))
+        self.assertEqual((self.home / ANTIGRAVITY / "SKILL.md").read_bytes(), hosts.SKILL)
+        # Without ~/.gemini it is not present, named or not, and nothing is created.
+        bare = self.home / "bare"
+        bare.mkdir()
+        (row,) = hosts.install(bare, ["antigravity"])["hosts"]
+        self.assertEqual((row["present"], row["action"], list(bare.iterdir())), (False, "skip: host not present", []))
+        # Any directory Antigravity's documentation names for its own data makes it present.
+        for data in ("antigravity", "antigravity-ide", "antigravity-cli"):
+            with self.subTest(data=data):
+                home = self.home / data
+                (home / ".gemini" / data).mkdir(parents=True)
+                (row,) = [row for row in hosts.plan(home)["hosts"] if row["host"] == "antigravity"]
+                self.assertEqual((row["present"], row["action"]), (True, "install"))
 
     def test_a_host_that_reads_two_directories_gets_one_copy(self):
         # Cursor reads ~/.agents/skills and, for compatibility, ~/.claude/skills.
@@ -138,7 +165,7 @@ class HostsTests(unittest.TestCase):
                 directory.rmdir()
 
     def test_settings_and_mcp_files_are_never_created_or_modified(self):
-        self.roots(".claude", ".codex", ".gemini/config", ".cursor", ".copilot")
+        self.roots(".claude", ".codex", ".gemini/config", ".gemini/antigravity", ".cursor", ".copilot")
         for name in SETTINGS:
             (self.home / name).write_bytes(b"operator-owned: " + name.encode())
         before = self.snapshot()
@@ -184,7 +211,7 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(first, self.snapshot())
 
     def test_uninstall_removes_only_files_that_still_match_what_was_installed(self):
-        self.roots(".claude", ".codex", ".gemini")
+        self.roots(".claude", ".codex", ".gemini/antigravity")
         hosts.install(self.home)
         shared = self.home / SHARED / "SKILL.md"
         shared.write_bytes(hosts.SKILL + b"Edited after install.\n")

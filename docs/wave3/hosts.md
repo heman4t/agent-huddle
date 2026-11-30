@@ -36,7 +36,7 @@ agent-huddle hosts [plan|install|uninstall] [--host NAME]... [--yes]
 | --- | --- | --- |
 | `~/.claude/skills/agent-huddle/SKILL.md` | Claude Code; Cursor also reads it | `~/.claude` |
 | `~/.agents/skills/agent-huddle/SKILL.md` | Codex, Gemini CLI, Cursor, Copilot CLI | `~/.codex`, `~/.gemini`, `~/.cursor`, `~/.copilot` |
-| `~/.gemini/config/skills/agent-huddle/SKILL.md` | Antigravity | `~/.gemini` |
+| `~/.gemini/config/skills/agent-huddle/SKILL.md` | Antigravity | `~/.gemini/antigravity`, `~/.gemini/antigravity-ide` or `~/.gemini/antigravity-cli`. With only `~/.gemini`, which is also Gemini CLI's, Antigravity is `"present": "unknown"` and is installed only when named with `--host antigravity` |
 
 Rules, each pinned by a test in `tests/test_hosts.py`:
 
@@ -60,7 +60,11 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
 
 ### Captured output
 
-`~/.claude`, `~/.codex` and `~/.gemini` exist; Cursor and Copilot CLI are not installed.
+`~/.claude`, `~/.codex`, `~/.gemini` and `~/.gemini/antigravity` exist; Cursor and Copilot CLI are
+not installed. Without `~/.gemini/antigravity` the Antigravity row would read `"present": "unknown"`
+and `"action": "skip: unknown whether antigravity is installed: ~/.gemini is shared with another host
+and none of ~/.gemini/antigravity, ~/.gemini/antigravity-ide, ~/.gemini/antigravity-cli exists; name
+it with --host antigravity to install"`.
 
 ```console
 $ agent-huddle hosts plan
@@ -416,9 +420,15 @@ and `plugins/`. Release 0.4.0 does not; the file describes the release that ship
    skill goes to `~/.agents/skills`. Requiring `~/.agents` to exist first would skip most Codex
    users. `~/.agents` is not a host's root, so creating it does not break "never create a host's
    root".
-2. **Antigravity's root is `~/.gemini`.** Its global skills live in `~/.gemini/config/skills`, but
-   whether `config/` exists on a fresh install is not documented. `~/.gemini` is shared with Gemini
-   CLI, so either product makes both rows `present`; the plan shows both and `--host` narrows it.
+2. **Antigravity is present only when one of its own data directories exists.** Its global skills
+   live in `~/.gemini/config/skills`, and its root `~/.gemini` is also Gemini CLI's, so `~/.gemini`
+   alone proves nothing. Antigravity's documentation names three directories for its own data,
+   none of which Gemini CLI uses: `~/.gemini/antigravity` (App and IDE: MCP schema cache, OAuth
+   tokens), `~/.gemini/antigravity-ide` (the IDE's local app data) and `~/.gemini/antigravity-cli`
+   (CLI settings and keybindings). Any one of them makes Antigravity present. The documentation does
+   not say when they are created, so their absence is not proof either: with only `~/.gemini` the
+   plan reports `"present": "unknown"` with the reason, the default install skips it, and
+   `--host antigravity` installs it. `~/.gemini/config` is never created otherwise.
 3. **The receipt lives beside the skill**, as `.agent-huddle-receipt.json`. The only other
    user-level directory this project knows is `~/.agent-huddle`, the default mailbox root, which
    this command must never touch. The receipt is what lets a later release replace this one's text.
@@ -485,6 +495,8 @@ before quoting it in public documentation.
 | Antigravity global skills: `~/.gemini/config/skills/<skill-folder>/`; `~/.agents/skills` not listed | <https://antigravity.google/docs/skills> |
 | Antigravity: `.antigravity-plugin/plugin.json` "takes precedence over root `plugin.json`"; `agy plugin install`, `agy plugin validate --strict` | <https://antigravity.google/docs/build-plugins/>, <https://antigravity.google/docs/plugins> |
 | Antigravity MCP config: `~/.gemini/config/mcp_config.json`; no add command documented | <https://antigravity.google/docs/mcp> |
+| Antigravity's own data: `~/.gemini/antigravity/mcp/<serverName>/` "in the Antigravity App and Antigravity IDE", `~/.gemini/antigravity-cli/mcp/<serverName>/` in the CLI, tokens in `~/.gemini/antigravity/mcp_oauth_tokens.json` | <https://antigravity.google/docs/mcp> |
+| Antigravity's own data: CLI settings in `~/.gemini/antigravity-cli/settings.json`; the IDE's "local app data directory `~/.gemini/antigravity-ide/`"; nothing says when either is created | <https://antigravity.google/docs/settings> |
 | Agent Skills: `name` and `description` required, name matches the directory, description at most 1024 characters | <https://agentskills.io/specification> |
 
 ## For the integrator

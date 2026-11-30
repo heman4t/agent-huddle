@@ -104,7 +104,10 @@ the action. Only after the owner agrees:
 
 It writes `SKILL.md` and a small receipt, and only for hosts whose directory already exists:
 `~/.claude/skills/agent-huddle/` (Claude Code), `~/.agents/skills/agent-huddle/` (Codex, Gemini CLI,
-Cursor, Copilot CLI) and `~/.gemini/config/skills/agent-huddle/` (Antigravity). Add `--host NAME`,
+Cursor, Copilot CLI) and `~/.gemini/config/skills/agent-huddle/` (Antigravity). `~/.gemini` is also
+Gemini CLI's, so Antigravity counts as present only when `~/.gemini/antigravity`,
+`~/.gemini/antigravity-ide` or `~/.gemini/antigravity-cli` exists; otherwise the plan says
+`unknown` and only `--host antigravity` installs it. Add `--host NAME`,
 repeated, to limit it. A skill of the same name that it did not install, or a symlink in the path,
 is refused and left alone; the command then exits 2 after installing the rest. Without `--yes` it
 prints the plan and exits 2.
