@@ -63,9 +63,13 @@ Rules, each pinned by a test in `tests/test_hosts.py`:
   and names exactly those hosts. Where the plan would install that host does not matter: a host
   whose copy comes earlier in its read order, or whose presence is `"unknown"`, keeps nothing.
   Only the hosts that read the copy are checked, and only when it is about to be removed. When
-  such a check cannot be made (an operating-system error), the copy is kept, the row says
-  `fail: kept, since it cannot be checked whether HOST reads it: ERROR` and the command exits 2.
-  Without `--host`, `uninstall` removes everything it installed.
+  such a check cannot be made (an operating-system error) and it decides the outcome, the copy is
+  kept, the row says `fail: kept, since it cannot be checked whether HOST reads it: ERROR` and
+  the command exits 2. It does not decide, and the error is not reported, when another present
+  host that is not named keeps the copy anyway (`keep: it also serves ...`), or when the host's
+  other check already shows it does not read this copy: the location holds no `SKILL.md` of ours
+  (only a killed run's staged file, which is then removed), or the host reads an earlier copy of
+  ours (`remove`). Without `--host`, `uninstall` removes everything it installed.
 - A host that reads two of these directories (Cursor) is served from one when that is possible:
   from `~/.claude/skills` when only Claude Code needs a copy, or when our copy is already there.
 - When a location is refused, or writing it fails with an operating-system error (its row says

@@ -202,17 +202,28 @@ def _reads_ours_at(home, host):
 
 
 def _kept(home, skills, names):
-    """A copy to be removed stays while a present host left out of `names` reads it: no earlier copy of ours is in its way."""
+    """A copy to be removed stays while a present host left out of `names` reads it: no earlier copy of ours is in its way.
+
+    A check that cannot be made counts only where it decides: no other host keeps the copy, and the host's other check
+    does not already show that it does not read it.
+    """
     others, unsure = [], []
     for other in _readers(skills):
-        try:
-            if other not in names and _presence(home, other) is True and _reads_ours_at(home, other) == skills:
-                others.append(other)
-        except OSError as error:  # Fail safe: a copy that a present host may read is kept, and the reason named.
-            unsure.append(f"whether {other} reads it: {error}")
-    if unsure:
-        return f"fail: kept, since it cannot be checked {'; '.join(unsure)}"
-    return f"keep: it also serves {', '.join(others)}; name each with --host to remove it" if others else "remove"
+        if other in names:
+            continue
+        checks = []  # Whether the host is present, and whether this is the copy it reads: True, False or the error.
+        for check, expected in ((_presence, True), (_reads_ours_at, skills)):
+            try:
+                checks.append(check(home, other) == expected)
+            except OSError as error:
+                checks.append(error)
+        if checks == [True, True]:
+            others.append(other)
+        elif False not in checks:  # Fail safe: a copy that a present host may read is kept, and the reason named.
+            unsure.append(f"whether {other} reads it: {next(check for check in checks if check is not True)}")
+    if others:
+        return f"keep: it also serves {', '.join(others)}; name each with --host to remove it"
+    return f"fail: kept, since it cannot be checked {'; '.join(unsure)}" if unsure else "remove"
 
 
 def _leftovers(directory):

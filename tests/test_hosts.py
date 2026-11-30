@@ -569,6 +569,37 @@ class HostsTests(unittest.TestCase):
             self.assertEqual(error, "failed for codex; see each host's action")
         self.assertEqual((self.home / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
 
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits and symlinks; root reads anywhere")
+    def test_a_check_that_cannot_be_made_keeps_a_copy_only_where_it_decides_the_outcome(self):
+        layouts = {"another host keeps it": (".codex", ".copilot", ".gemini/tmp"), "only a leftover": (".codex", ".gemini/tmp"),
+                   "it reads an earlier copy": (".claude", ".codex")}
+        homes = {name: self.home / name for name in layouts}
+        for name, roots in layouts.items():
+            for root in roots:
+                (homes[name] / root).mkdir(parents=True)
+        for name in ("another host keeps it", "it reads an earlier copy"):
+            hosts.install(homes[name])
+        (homes["only a leftover"] / SHARED).mkdir(parents=True)  # What a killed install leaves: no SKILL.md to read.
+        (homes["only a leftover"] / SHARED / (hosts.STAGING + "abc123")).write_bytes(hosts.SKILL[:10])
+        for name in ("another host keeps it", "only a leftover"):  # Whether Gemini CLI is installed cannot be checked.
+            locked = homes[name] / ".gemini"
+            locked.chmod(0o000)
+            self.addCleanup(locked.chmod, 0o700)
+        (homes["it reads an earlier copy"] / ".cursor").symlink_to(".cursor")  # Nor whether Cursor is: its root is a loop.
+        # Copilot CLI, present and not named, keeps the shared copy whatever Gemini CLI's presence is.
+        result, error = hosts.run(homes["another host keeps it"], "uninstall", ["codex"], True)
+        self.assertEqual((self.actions(result), error),
+                         ({"codex": "keep: it also serves copilot-cli; name each with --host to remove it"}, None))
+        self.assertEqual((homes["another host keeps it"] / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
+        # No copy of ours is there for Gemini CLI to read, so the leftover goes.
+        result, error = hosts.run(homes["only a leftover"], "uninstall", ["codex"], True)
+        self.assertEqual((self.actions(result), error), ({"codex": "remove"}, None))
+        self.assertFalse((homes["only a leftover"] / SHARED).exists())
+        # Cursor reads ~/.agents/skills before ~/.claude/skills, so Claude Code's copy is not the one it reads.
+        result, error = hosts.run(homes["it reads an earlier copy"], "uninstall", ["claude-code"], True)
+        self.assertEqual((self.actions(result), error), ({"claude-code": "remove"}, None))
+        self.assertFalse((homes["it reads an earlier copy"] / CLAUDE).exists())
+
     def test_skill_text_follows_the_agent_skills_format(self):
         text = hosts.SKILL.decode("utf-8")
         opening, frontmatter, body = text.split("---\n", 2)
