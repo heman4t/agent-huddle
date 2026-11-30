@@ -144,4 +144,6 @@ A machine-specific bridge without config.json is not an automatic migration targ
 - [SQLite online backup](https://www.sqlite.org/backup.html): snapshot using the database API rather than copying just the main file from an active store.
 - [Agent Skills specification](https://agentskills.io/specification) and [client discovery guidance](https://agentskills.io/client-implementation/adding-skills-support): one task-specific skill, with explicit file-based instructions for hosts without discovery.
 
-See NOTICE.md for distribution terms. Choosing a public license remains the owner's decision.
+## Licence
+
+MIT; see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

@@ -1,7 +1,9 @@
 # Release and licensing notice
 
-This is a distribution candidate derived from the owner's existing local agent
-bridge. No third-party runtime dependencies are bundled. No open-source license
-has been selected or granted by this package. The owner must choose distribution
-terms before a public release; preparing this archive does not publish it or
-establish a public package-registry name reservation.
+Agent Huddle is released under the MIT License; see `LICENSE`. The licence
+applies from the commit that added that file. Earlier release archives (0.2.0
+to 0.4.0) were prepared before a licence was chosen and say so in their own
+copy of this notice.
+
+No third-party runtime dependencies are bundled. The optional MCP adapter uses
+the separately installed `mcp` package under its own licence.

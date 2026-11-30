@@ -10,7 +10,7 @@ import zipfile
 
 VERSION = "0.4.0"
 ROOT = Path(__file__).resolve().parent
-SOURCE = """AGENTS.md CLAUDE.md GEMINI.md START_HERE.md README.md DEVELOPING.md NOTICE.md PROVIDERS.md examples/provider-mcp.json pyproject.toml bootstrap.py huddle.py bundle.py examples/config.json .agents/skills/agent-huddle/SKILL.md
+SOURCE = """LICENSE AGENTS.md CLAUDE.md GEMINI.md START_HERE.md README.md DEVELOPING.md NOTICE.md PROVIDERS.md examples/provider-mcp.json pyproject.toml bootstrap.py huddle.py bundle.py examples/config.json .agents/skills/agent-huddle/SKILL.md
 src/agent_huddle/__init__.py src/agent_huddle/__main__.py src/agent_huddle/cli.py src/agent_huddle/mcp_server.py src/agent_huddle/channels.py src/agent_huddle/discovery.py src/agent_huddle/team.py src/agent_huddle/diagnostics.py src/agent_huddle/snapshot.py
 tests/test_bootstrap.py tests/test_huddle.py tests/test_configuration.py tests/test_channels.py tests/test_discovery.py tests/test_mcp_server.py tests/test_team.py tests/test_doctor.py tests/test_snapshot.py""".split()
 
@@ -24,9 +24,11 @@ def build(output: Path) -> None:
     packaged = {n[4:]: b for n, b in data.items() if n.startswith("src/")}
     with zipfile.ZipFile(ROOT / wheel) as z:
         members = [m.filename for m in z.infolist() if not m.is_dir()]
-        expected = set(packaged) | {info + f for f in ("METADATA", "RECORD", "WHEEL", "entry_points.txt")}
+        expected = set(packaged) | {info + f for f in ("METADATA", "RECORD", "WHEEL", "entry_points.txt", "licenses/LICENSE")}
         if len(members) != len(expected) or set(members) != expected:
             raise ValueError(f"unreviewed wheel file list: {sorted(set(members) ^ expected)}")
+        if z.read(info + "licenses/LICENSE") != data["LICENSE"]:
+            raise ValueError("wheel licence differs from LICENSE; rebuild")
         if any(z.read(n) != b for n, b in packaged.items()):
             raise ValueError("wheel source mismatch; rebuild")
     with tarfile.open(ROOT / sdist) as t:
