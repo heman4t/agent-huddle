@@ -476,7 +476,8 @@ def main() -> int:
             registration = discover(args.workspace)
             emit({**registration, "foundation": team_foundation(registration)})
             return 0
-        from .team import team_join
+        from .foundation import NOTICE
+        from .team import ChannelChoice, team_join
         host_thread = os.environ.get("CODEX_THREAD_ID")
         agent = args.agent or os.environ.get("HUDDLE_AGENT") or ("codex" if host_thread else None)
         if not agent:
@@ -485,7 +486,11 @@ def main() -> int:
                    or (host_thread if agent == "codex" else None))
         if not session:
             raise ProtocolError("pass a stable chat ID with --session, or use --new-session on this chat's first join")
-        result = team_join(args.workspace, agent, session, args.channel, path=args.path)
+        try:
+            result = team_join(args.workspace, agent, session, args.channel, path=args.path)
+        except ChannelChoice as stop:  # entrypoint's one error line, with the listing as rows instead of escaped text
+            print(json.dumps({"error": stop.problem, "notice": NOTICE, "candidates": stop.candidates}), file=sys.stderr)
+            return 2
         # Provide usable argv even for the installation-free source launcher.
         launcher = Path(sys.argv[0]).resolve()
         prefix = ([sys.executable, "-I", str(launcher)] if launcher.name == "huddle.py" else

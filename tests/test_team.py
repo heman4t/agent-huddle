@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from agent_huddle.cli import Mailbox, create_configuration, load_configuration
+from agent_huddle.foundation import NOTICE
 from agent_huddle.team import team_join
 
 SOURCE = pathlib.Path(__file__).resolve().parents[1]
@@ -333,12 +334,17 @@ class RouteTests(TeamCase):
         run = self.cli("team-join", "--agent", "builder", "--session", "chat-1")
         self.assertEqual((run.returncode, run.stdout, len(run.stderr.splitlines())), (2, "", 1))
         failure = json.loads(run.stderr)
-        self.assertEqual(set(failure), {"error"})
-        listing = json.loads(failure["error"].partition(LISTING)[2])
-        self.assertEqual([(row["channel"], row["purpose"]) for row in listing],
-                         [("api", hostile), ("website-xyz", "The xyz website.")])
+        # The listing is its own key, so an agent reads plain rows instead of JSON escaped inside a sentence.
+        self.assertEqual(failure, {
+            "error": "no vacant channel found for this role; occupied channels: []; obtain an assigned --channel",
+            "notice": NOTICE,
+            "candidates": [{"channel": "api", "purpose": hostile, "held": False, "path_match": False},
+                           {"channel": "website-xyz", "purpose": "The xyz website.", "held": False, "path_match": False}]})
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM seats").fetchone(), (0,))
+        self.brief(channels=[])  # nothing to list: the plain error line, as before
+        run = self.cli("team-join", "--agent", "builder", "--session", "chat-1")
+        self.assertEqual((run.returncode, json.loads(run.stderr)), (2, {"error": failure["error"]}))
 
 
 if __name__ == "__main__":
