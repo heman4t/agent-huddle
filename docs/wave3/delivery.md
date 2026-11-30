@@ -263,6 +263,26 @@ Source: https://code.claude.com/docs/en/hooks
   - Timeouts: Claude Code "cancels a `command` ... hook that reaches its `timeout`, discarding the hook's output".
     The default timeout is lowered to 30 s on `UserPromptSubmit`.
 - **Shell.** Without `args`, "The `command` string is passed to a shell: `sh -c` on macOS and Linux".
+- **Subagents (why the `PostToolUse` command reads its input).** "When a subagent calls a tool, tool events such as
+  `PreToolUse` and `PostToolUse` fire the same configured hooks as in the main conversation, and the input carries
+  the `agent_id` and `agent_type` common input fields that identify the subagent." `additionalContext` from
+  `PostToolUse` is placed "next to the tool result", which for such a call is the subagent's. `agent_id` is the
+  "Unique identifier for the subagent or in-process teammate the hook fires in", and "For command hooks, input
+  arrives on stdin". Without a guard, a subagent's tool call would take the announcement into the subagent's context
+  and, through the shared state file, keep the main chat's prompt and tool hooks quiet for the whole cooldown.
+  - The recipe therefore reads its whole input (`input=$(cat ...)`) and exits 0 with nothing on stdout when it
+    contains the key `"agent_id"`. `cat` returns when the host closes the input after writing it, and the 10 s
+    timeout bounds it otherwise; the command still always exits 0. Inside a JSON string a quote is always escaped (`\"agent_id\"`), so a tool
+    input or result that merely *mentions* `"agent_id"` does not match. A tool whose own input or result is an
+    object with a key named `agent_id` would match: that one main-chat call stays silent, nothing is recorded, and
+    the next call speaks.
+  - The page does not say in so many words that the main conversation's input has no `agent_id`. Its
+    `PostToolUse` and `UserPromptSubmit` examples carry none, and the field is described only for subagents and
+    in-process teammates. If a main-chat call ever carried it, the tool hook would stay silent and the
+    `UserPromptSubmit` hook would still speak.
+  - `UserPromptSubmit` needs no guard: it is not a tool event, and the page lists what else fires it (a scheduled
+    task, a background subagent "reporting back to the session that started it", a message "to your main
+    conversation"), all in the main conversation.
 
 ```json
 {
@@ -283,7 +303,7 @@ Source: https://code.claude.com/docs/en/hooks
         "hooks": [
           {
             "type": "command",
-            "command": "line=$(/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent claude-release --text --cooldown 900 2>/dev/null); if [ -n \"$line\" ]; then printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"%s\"}}\\n' \"$line\"; else :; fi; exit 0",
+            "command": "input=$(cat 2>/dev/null); case $input in *'\"agent_id\"'*) exit 0;; esac; line=$(/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent claude-release --text --cooldown 900 2>/dev/null); if [ -n \"$line\" ]; then printf '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"%s\"}}\\n' \"$line\"; else :; fi; exit 0",
             "timeout": 10
           }
         ]
@@ -293,7 +313,23 @@ Source: https://code.claude.com/docs/en/hooks
 }
 ```
 
-`UserPromptSubmit` fires only when the owner types, so it never reaches an idle chat. `PostToolUse` covers long
+Both commands run through `sh -c` against a scratch store (one message waiting for `claude-release`, a temporary
+`XDG_STATE_HOME`), each fed a JSON input shaped like the page's examples, in this order:
+
+```text
+subagent call (agent_id a1)    PostToolUse       rc=0 stderr='' state_files=0 stdout=''
+main chat call                 PostToolUse       rc=0 stderr='' state_files=1 stdout='{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"agent-huddle: 1 open message for claude-release (1 queued); read it with the inbox command"}}'
+main chat, inside cooldown     PostToolUse       rc=0 stderr='' state_files=1 stdout=''
+prompt, inside cooldown        UserPromptSubmit  rc=0 stderr='' state_files=1 stdout=''
+```
+
+The guarded command is pinned verbatim by
+`tests/test_huddle.py::test_claude_post_tool_use_recipe_leaves_subagent_calls_and_the_cooldown_alone`
+(`HuddleTests.CLAUDE_POST_TOOL_USE`; keep the two identical). The `claude-post` rows in the common driver table
+above were captured before the guard was added; the guard changes only what happens when the input names a subagent.
+
+`UserPromptSubmit` fires only when a prompt arrives (typed, or one of the cases quoted above), so it never wakes an
+idle chat by itself. `PostToolUse` covers long
 autonomous stretches. Neither wakes an idle session. Do not use a blocking `Stop` hook for this: it forces the
 agent to keep working on whatever arrives (the README already says so).
 
@@ -326,6 +362,12 @@ Source: https://learn.chatgpt.com/docs/hooks (`developers.openai.com/codex/*` re
   - "If `timeout` is omitted, Codex uses `600` seconds for most hooks."
 - **Shell and directory.** "Commands run with the session cwd as their working directory." The page does not say
   whether a shell is used, but its own examples use `$(...)`.
+- **Subagents: not settled.** The page documents `SubagentStart`/`SubagentStop` (with `agent_id`, "Identifier for
+  the subagent") and says "Subagent hooks use the parent session id", but it does not say whether `PostToolUse`
+  fires for a tool call made inside a subagent, or whether that input carries `agent_id` (checked 2026-11-30). The
+  Codex recipe therefore has no subagent guard. Integrator: check in the N0 session whether a subagent's tool call
+  runs this hook; if it does, the same `agent_id` guard as the Claude Code recipe applies only once the page
+  documents the field on `PostToolUse`.
 
 ```json
 {

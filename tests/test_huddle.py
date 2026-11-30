@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 from contextlib import closing
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -459,6 +460,39 @@ class HuddleTests(unittest.TestCase):
         code, out, err = self.notices_text("claude", "--cooldown", "300")
         self.assertEqual((code, out), (2, ""))
         self.assertIn("symlink", json.loads(err)["error"])
+
+    # The Claude Code PostToolUse recipe in docs/wave3/delivery.md, character for character: keep them identical.
+    CLAUDE_POST_TOOL_USE = (
+        "input=$(cat 2>/dev/null); case $input in *'\"agent_id\"'*) exit 0;; esac;"
+        " line=$(/absolute/path/to/agent-huddle --root /absolute/path/to/mailbox notices --project demo --agent"
+        " claude-release --text --cooldown 900 2>/dev/null); if [ -n \"$line\" ]; then printf '{\"hookSpecificOutput\":"
+        "{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"%s\"}}\\n' \"$line\"; else :; fi; exit 0")
+
+    @unittest.skipIf(os.name == "nt", "the recipe is POSIX sh")
+    def test_claude_post_tool_use_recipe_leaves_subagent_calls_and_the_cooldown_alone(self):
+        launcher = pathlib.Path(self.tmp.name) / "agent-huddle"
+        launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B {shlex.quote(str(SCRIPT))} "$@"\n')
+        launcher.chmod(0o700)
+        command = (self.CLAUDE_POST_TOOL_USE.replace("/absolute/path/to/agent-huddle", shlex.quote(str(launcher)))
+                   .replace("/absolute/path/to/mailbox", shlex.quote(str(self.root))).replace("claude-release", "claude"))
+        # Shaped like the hooks page's PostToolUse example; a subagent's call also carries agent_id and agent_type.
+        main = {"session_id": "abc123", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                "tool_input": {"command": "grep '\"agent_id\"' notes.md"}, "tool_response": {"stdout": ""},
+                "tool_use_id": "toolu_01"}
+        subagent = {**main, "agent_id": "a1", "agent_type": "Explore"}
+
+        def hook(payload):
+            result = subprocess.run(["sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True,
+                                    timeout=10, env=self.env)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            return result.stdout
+        self.send("one")
+        self.assertEqual(hook(subagent), "")  # the notice would land beside the subagent's tool result
+        self.assertFalse(self.state_home.exists())  # and the main chat's cooldown is not consumed
+        said = json.loads(hook(main))["hookSpecificOutput"]
+        self.assertEqual(said, {"hookEventName": "PostToolUse", "additionalContext":
+                                "agent-huddle: 1 open message for claude (1 queued); read it with the inbox command"})
+        self.assertEqual(hook(main), "")  # inside the cooldown
 
     def test_notices_cooldown_is_bounded_and_needs_text(self):
         for value in ("0", "-1", "nan", "inf", "86401"):
