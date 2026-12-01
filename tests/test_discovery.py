@@ -301,6 +301,29 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(select(winner),winner)
         self.assertEqual(self.marker.read_bytes(),before)
 
+    def test_the_descriptor_is_staged_under_the_name_bootstrap_lists_and_only_that_name_is_removed(self):
+        # A team-bind killed between its link and its cleanup leaves the staged file, a second name for team.json. It is
+        # .team.json.agent-huddle-XXXXXXXX.tmp, as bootstrap stages its own files, so the next bootstrap bind lists it.
+        publish = 'rename' if os.name == 'nt' else 'link'
+        real, staged = getattr(os, publish), []
+        theirs = self.marker.with_name('.team.json.agent-huddle-another1.tmp')  # Another bind's, mid-write.
+        theirs.parent.mkdir(mode=0o700)
+        theirs.write_bytes(b'part of another bind')
+
+        def recorded(source, destination, *args, **kwargs):
+            staged.append((Path(source), os.stat(source).st_mode & 0o777))
+            return real(source, destination, *args, **kwargs)
+
+        with patch(f'agent_huddle.discovery.os.{publish}', recorded):
+            self.bind()
+        [(name, mode)] = staged
+        self.assertEqual(name.parent, self.marker.parent)
+        self.assertRegex(name.name, r'\A\.team\.json\.agent-huddle-[a-z0-9_]{8}\.tmp\Z')
+        if os.name != 'nt':  # mkstemp's 0600; Windows has no such mode bits
+            self.assertEqual(mode, 0o600)
+        self.assertEqual(sorted(path.name for path in self.marker.parent.iterdir()), [theirs.name, 'team.json'])
+        self.assertEqual(theirs.read_bytes(), b'part of another bind')
+
     @unittest.skipIf(os.name == 'nt', 'Windows publishes by rename, which needs no hard link')
     def test_without_hard_links_a_first_bind_creates_the_descriptor_in_place_never_over_a_file(self):
         # Some network shares, FAT and exFAT refuse os.link. team-bind then creates team.json exclusively, whole and
@@ -374,6 +397,46 @@ class DiscoveryTests(unittest.TestCase):
                     self.assertTrue(str(raised.exception).startswith(
                         f'invalid workspace team descriptor {self.marker}: '), raised.exception)
                     self.assertEqual(self.marker.read_bytes(), left)
+
+    @unittest.skipIf(os.name == 'nt', 'Windows publishes by rename, which needs no hard link')
+    def test_a_descriptor_whose_write_fails_in_place_is_named_and_left_for_the_owner(self):
+        # Without hard links, a write that fails while team-bind is alive (ENOSPC on a full FAT stick) keeps the part
+        # written. Nothing removes it, as an editor may replace or write it after any check: one JSON error names it and
+        # the errno, and once the owner deletes it a bind completes.
+        from agent_huddle.cli import entrypoint
+        self.bind()
+        complete = self.marker.read_bytes()
+        self.marker.unlink()
+        fdopen, full = os.fdopen, OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        class Full(io.BufferedWriter):
+            def write(self, data):
+                super().write(data[:len(data) // 2])
+                self.flush()
+                raise full
+
+        def opened(fd, mode):  # The staged copy is written whole; only the descriptor created in place fails.
+            in_place = os.path.lexists(self.marker) and os.path.samestat(os.fstat(fd), os.stat(self.marker))
+            return Full(io.FileIO(fd, 'w')) if in_place else fdopen(fd, mode)
+
+        argv = ['agent-huddle', '--root', str(self.mail), 'team-bind', '--workspace', str(self.sub),
+                '--project', 'demo', '--default-channel', 'build', '--alias', 'codex=planner']
+        refused = OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+        no_links = patch('agent_huddle.discovery.os.link', side_effect=refused)
+        with no_links, patch('agent_huddle.discovery.os.fdopen', opened), patch('sys.argv', argv), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            status = entrypoint()
+        self.assertEqual((status, json.loads(err.getvalue())), (2, {'error': (
+            f'{self.marker} was created but not completely written ({full}); inspect it, delete it if it is only the '
+            'partial generated file, then bind again')}))
+        self.assertEqual(sorted(path.name for path in self.marker.parent.iterdir()), ['team.json'])
+        self.assertEqual(self.marker.read_bytes(), complete[:len(complete) // 2])
+        self.marker.unlink()  # The documented recovery: delete it, then bind again.
+        with no_links, patch('sys.argv', argv), redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(entrypoint(), 0, err.getvalue())
+        self.assertEqual(self.marker.read_bytes(), complete)
+        self.assertEqual(json.loads(out.getvalue()), self.discover())
 
     def test_unknown_worktree_and_duplicate_key_descriptor_are_rejected(self):
         with self.assertRaisesRegex(ValueError,'bind'):

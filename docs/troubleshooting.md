@@ -152,14 +152,21 @@ Huddle never wakes a chat: the other chat sees mail when it reads its inbox or w
 
 ## Setup and the mailbox
 
+**`unowned nonempty install directory: inspect ...`.** The listed files have names bootstrap uses for temporary
+receipts. An interrupted first install can leave such a file before it records ownership of the folder. Other
+programs can use the same names. Bootstrap leaves the files in place. Inspect each file. If you recognize them
+all as leftovers from the interrupted install, remove them and run bootstrap again. Otherwise, keep them and
+choose a new `--install-dir`.
+
 **`setup lock exists: PATH; verify the owner is no longer running before removing it`** or **`another
 bootstrap holds the installation lock`.** Another `bootstrap.py` is running for the same install directory, or
 one was killed. Wait for it; if no bootstrap is running, delete the lock file the message names.
 
 **`workspace binding collision: PATH has unrelated or conflicting content; ...`.** The project already has a
 file where bootstrap writes one: an edited launcher or project skill (an edited 0.4.0 skill counts), an
-instructions file whose marked join block was changed, or a file another program saved there while bootstrap
-ran. Compare it with what you want to keep, move your changes elsewhere, remove the file, and run bootstrap again.
+instructions file whose marked join block, or the newline after it, was changed, or a file another program saved
+there while bootstrap ran. Compare it with what you want to keep, move your changes elsewhere, remove the file,
+and run bootstrap again.
 
 **`workspace binding collision: PATH is not a directory`.** Something other than a folder, such as a file, has the
 name of a folder bootstrap writes into: `.agent-huddle`, `.agents`, `.agents/skills` or
@@ -171,13 +178,20 @@ refuses a launcher whose interpreter lies in the project. Nothing was written. R
 `--install-dir` outside the project; an installation that already sits in the project stays as it was
 ([upgrading.md](upgrading.md#an-install-directory-inside-the-project)).
 
-**A run that was killed, or a file system without hard links.** Bootstrap writes each new file whole under a
-hidden temporary name beside it, `.NAME.agent-huddle-<random>.tmp`, then links it to its name (on Windows, renames
-it), which never replaces a file and never leaves part of one. A run killed at that moment can leave the temporary
-file behind, after the link a second name for the same file that `git add -A` would pick up. Bootstrap removes only
-the temporary file its own run made, since another bind may be writing one beside the same file. Instead, the next
-bind lists each one it finds in `leftover_files`, with a `leftover_note`: such a file may belong to an active or an
-interrupted bind, so delete them once no bind is running.
+**`runtime program does not start: PROGRAM --help: ...`.** Bootstrap runs the environment's `agent-huddle`
+program, the one notice hooks run, and it could not start the interpreter it names. A new environment is not
+kept; report the message as a bug. For an environment an earlier run built, the message goes on `delete ENV once
+no chat or hook is using it and run bootstrap again`: do that, and the rerun rebuilds the environment at the same
+path, where bound launchers and hooks already look for it.
+
+**A run that was killed, or a file system without hard links.** Bootstrap, and the `team-bind` it runs for
+`.agent-huddle/team.json`, writes each new file whole under a hidden temporary name beside it,
+`.NAME.agent-huddle-<random>.tmp`, then links it to its name (on Windows, renames it), which never replaces a file
+and never leaves part of one. A run killed at that moment can leave the temporary file behind, after the link a
+second name for the same file that `git add -A` would pick up. Each run removes only the temporary file it made,
+since another bind may be writing one beside the same file. Instead, the next bootstrap bind lists each one it
+finds in `leftover_files`, with a `leftover_note`: such a file may belong to an active or an interrupted bind, so
+delete them once no bind is running.
 A folder on a file system without hard links (some network shares, FAT and exFAT drives) cannot publish that way.
 On a first bind there, `team-bind` creates `.agent-huddle/team.json` in place instead, and bootstrap every other
 new file but one; creating a file in place never replaces a file either. The one is the optional Claude Code copy:
@@ -185,15 +199,31 @@ it is not written, `claude_skill_note` says why, and the binding completes with 
 `.agents/skills/agent-huddle/SKILL.md` into `.claude/skills/agent-huddle/` yourself if you want it. A rebind there
 leaves `team.json` and each file already bound as it is, replaces a launcher that an earlier version or install
 directory wrote whole and by rename (which needs no hard link), creates any missing file in place as a first bind
-does, and skips a missing Claude Code copy again with its note. A run killed while it creates a file in place
-leaves part of it, and the next run stops on it: with `invalid workspace team descriptor PATH: ...` for
-`team.json` (as `team-info` and every join do) and with `workspace binding collision` for any other file. Inspect
-and preserve any user content before removing a confirmed partial generated file, then run bootstrap again.
+does, and skips a missing Claude Code copy again with its note. A run killed while it creates a file in place, or
+a write there that fails (a full drive, an I/O error), leaves part of it or none; after a failed write, flush or
+fsync the file may even look complete. The next run stops on a partial `team.json` with `invalid workspace team
+descriptor PATH: ...` (as `team-info` and every join do), and on a partial launcher or project skill with
+`workspace binding collision`. An instructions file is the exception: the next run takes an `AGENTS.md`,
+`CLAUDE.md` or `GEMINI.md` that lacks the complete opening marker `<!-- agent-huddle:workspace-join:start -->` as
+your own text and appends the guidance after it. A `CLAUDE.md` left empty, or cut short before its `@AGENTS.md`
+line (such as `@AGEN`), then ends without that import, and Claude Code stops loading `AGENTS.md`. One that holds
+the opening marker but not the whole marked block and the newline after it, as when an editor trimmed that newline,
+is refused as a collision. So before you bind again, inspect each file a killed or failed bind created and preserve
+any user content: delete the file if it holds only part of what bootstrap writes, then run bootstrap again. If a
+rerun already appended the guidance to such a `CLAUDE.md`, put the line `@AGENTS.md` in place of the fragment.
+
+**`PATH was created but not completely written ([Errno N] ...); inspect it, ...`.** On a file system without hard
+links a bind created PATH in place, and writing it then failed, for example `[Errno 28] No space left on device`
+on a full drive. The part written, or nothing, is at PATH, and it may even look complete, as when only the fsync
+failed. The bind removes nothing, since another program may have written there after any check it could make. Free
+the space or fix the drive. Before you bind again, inspect PATH and preserve any user content, and delete it if it
+holds only part of what bootstrap writes: a rerun can take a partial `AGENTS.md`, `CLAUDE.md` or `GEMINI.md` as
+your own text (see above).
 
 **`invalid workspace team descriptor PATH: ...`.** The binding at PATH, `.agent-huddle/team.json`, is not a
-complete descriptor: empty or cut short by a bind killed while it created the file in place (see above), or
-edited by hand. Nothing joins or binds through it, and nothing rewrites it. Inspect and preserve any user content
-before removing a confirmed partial generated file, then bind again.
+complete descriptor: empty or cut short by a bind killed while it created the file in place, or whose write there
+failed (see above), or edited by hand. Nothing joins or binds through it, and nothing rewrites it. Inspect and
+preserve any user content before removing a confirmed partial generated file, then bind again.
 
 **`a different team binding already exists here; refusing to overwrite it`.** The project is bound to another
 mailbox or project. To move it, delete `.agent-huddle/team.json` after every chat has left, then bind again.

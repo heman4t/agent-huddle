@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import ast
 from contextlib import contextmanager, suppress
+import csv
 import errno
 import hashlib
 import json
@@ -59,9 +60,22 @@ def atomic_json(path, data):
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             json.dump(data, out, indent=2)
             out.write("\n")
+            out.flush()
+            # As in publish_new(): the contents are durable before the name points at them, for a file system without
+            # ext4's rename-over heuristic (XFS), where an empty receipt makes every later run refuse the install
+            # directory. The directory entry itself is not claimed.
+            os.fsync(out.fileno())
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+WRITING = re.compile(r"\.writing-[a-z0-9_]{8}\Z")  # atomic_json's staged name: mkstemp's eight random characters
+
+
+def possible_staged_receipt(path):
+    """A plain file with the name format used by atomic_json(). The name cannot establish ownership."""
+    return WRITING.fullmatch(path.name) is not None and stat.S_ISREG(_mode(path))
 
 
 RECEIPT_BYTES = 4096  # far above what this installer writes: OWNER and {"wheel_sha256": ...}
@@ -144,8 +158,14 @@ def installation_lock(target):
     # _mode, not exists()/is_file(): from Python 3.14 those read an unsearchable directory's entries as absent.
     if _mode(lock, follow=True) and running(lock_holder(lock)):
         raise SetupError(f"setup lock exists: {lock}; verify the owner is no longer running before removing it")
-    if any(p != lock for p in target.iterdir()) and (
+    entries = [path for path in target.iterdir() if path != lock]
+    if entries and (
             not stat.S_ISREG(_mode(marker, follow=True)) or receipt(marker) != OWNER):
+        if all(possible_staged_receipt(path) for path in entries):
+            names = ", ".join(str(path) for path in sorted(entries))
+            raise SetupError(f"unowned nonempty install directory: inspect {names}. An interrupted first "
+                             "install may have left temporary files here. Remove only confirmed leftovers and "
+                             "run bootstrap again, or choose a new --install-dir")
         raise SetupError("unowned nonempty install directory; choose a new --install-dir")
     if _mode(lock, follow=True):
         discard_stale_lock(lock)
@@ -163,14 +183,51 @@ def installation_lock(target):
         lock.unlink()
 
 
-def relocate_scripts(built, final):
-    """venv and pip write the build path into activation and console scripts; give them the final one."""
-    old, new = str(built).encode(), str(final).encode()
+def relocate_scripts(built, spellings, final):
+    """venv and pip write the build path into activation and console scripts; give them the final one in place of
+    each spelling of built: venv's as typed, pip's as the staged interpreter reports it (on a case-insensitive disk,
+    the disk's case, which realpath does not give)."""
+    olds, new = [str(spelling).encode() for spelling in spellings], str(final).encode()
     for script in (built / ("Scripts" if os.name == "nt" else "bin")).iterdir():
         if script.is_file() and not script.is_symlink():
-            data = script.read_bytes()
-            if old in data:
-                script.write_bytes(data.replace(old, new))
+            data = relocated = script.read_bytes()
+            for old in olds:
+                relocated = relocated.replace(old, new)
+            if relocated != data:
+                script.write_bytes(relocated)
+
+
+def sync_installed(env, packages):
+    """fsync each file the runtime receipt vouches for: those the installed RECORD lists, which pip writes without
+    fsync, and the scripts relocate_scripts rewrote in place. A receipt made durable beside a package file that a power
+    loss emptied makes every rerun refuse the runtime. As in atomic_json(), no directory entry is claimed."""
+    with open(packages / f"agent_huddle-{VERSION}.dist-info" / "RECORD", encoding="utf-8", newline="") as record:
+        files = [packages / row[0] for row in csv.reader(record) if row]
+    scripts = env / ("Scripts" if os.name == "nt" else "bin")
+    files += [script for script in scripts.iterdir() if stat.S_ISREG(_mode(script))]  # relocate_scripts' candidates
+    for file in files:
+        # Nothing is written. POSIX fsync takes a read-only descriptor; Windows' is FlushFileBuffers, which needs write
+        # access, so there the file is opened for writing.
+        fd = os.open(file, os.O_RDWR if os.name == "nt" else os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def check_program(env, reused):
+    """Run the agent-huddle program as a notice hook does: it starts the interpreter whose path pip wrote into it, so a
+    path that relocation missed stops this run, not a later hook. On Windows the path is in the launcher .exe, which
+    exits non-zero when it cannot start that interpreter."""
+    program = env / ("Scripts/agent-huddle.exe" if os.name == "nt" else "bin/agent-huddle")
+    try:
+        run([str(program), "--help"])
+    except (OSError, SetupError) as error:  # OSError: the program, or the interpreter it names, cannot be executed
+        # A reused environment is refused, not repaired: the staging folder its program names is recorded nowhere
+        # else, and deleting the environment lets the rerun rebuild it where launchers and hooks look for it.
+        advice = (f"; delete {env} once no chat or hook is using it and run bootstrap again, which rebuilds it at "
+                  "the same path") if reused else ""
+        raise SetupError(f"runtime program does not start: {program} --help: {error}{advice}") from error
 
 
 def runtime(target, wheel, digest):
@@ -180,6 +237,7 @@ def runtime(target, wheel, digest):
     if _mode(env / ".complete.json", follow=True):
         options = verified_environment(env, wheel, digest, True)
         smoke(options + ["-m", "agent_huddle"])
+        check_program(env, True)
         return options, True
     if _mode(env, follow=True):
         raise SetupError(f"incomplete installation at {env}; inspect it or choose a fresh --install-dir")
@@ -189,12 +247,18 @@ def runtime(target, wheel, digest):
     created.mkdir(mode=0o700)
     try:
         venv.EnvBuilder(with_pip=True).create(created)
-        smoke(verified_environment(created, wheel, digest, False) + ["-m", "agent_huddle"])
-        relocate_scripts(created, env)
+        options = verified_environment(created, wheel, digest, False)
+        smoke(options + ["-m", "agent_huddle"])
+        prefix, packages = json.loads(run(options + ["-c", "import sys,sysconfig,json; "
+                                                     "print(json.dumps([sys.prefix,sysconfig.get_path('purelib')]))"]))
+        relocate_scripts(created, [created, prefix], env)
+        sync_installed(created, Path(packages))
         atomic_json(created / ".complete.json", {"wheel_sha256": digest})
         os.rename(created, env)
-        created = env  # This run's environment now lives at its final name.
-        return verified_environment(env, wheel, digest, True), False
+        created = env  # This run's environment now lives at its final name: a failure below removes it.
+        options = verified_environment(env, wheel, digest, True)
+        check_program(env, False)
+        return options, False
     except BaseException:
         shutil.rmtree(created, ignore_errors=True)
         raise
@@ -206,8 +270,10 @@ def verified_environment(env, wheel, digest, reused):
     installed = env / ".complete.json"
     options = [str(python), "-I", "-B"]
     info = json.loads(run(options + ["-c", "import sys,sysconfig,json; print(json.dumps([sys.prefix,sysconfig.get_path('purelib')]))"]))
-    packages = Path(info[1]).resolve()
-    if Path(info[0]).resolve() != env.resolve() or not packages.is_relative_to(env.resolve()):
+    packages = Path(os.path.realpath(info[1]))
+    # By identity, as inside() compares: the interpreter reports these folders as the disk spells them, which on a
+    # case-insensitive one need not be the --install-dir's case. The prefix, never the python binary: venvs share one.
+    if not os.path.samefile(info[0], env) or not inside(packages, env):
         raise SetupError("interpreter/package directory does not belong to this installation")
     if not reused:
         run(options + ["-m", "pip", "--isolated", "--disable-pip-version-check", "install",
@@ -466,6 +532,7 @@ def _holds(path, data):
 
 # A staged file is named .NAME.agent-huddle-XXXXXXXX.tmp (XXXXXXXX: mkstemp's eight random characters), hidden and
 # recognisable. A run removes only the one it created: another bind may be writing its own beside the same file.
+# team-bind stages team.json alike, by an identical copy, _STAGED in discovery.py: keep the two the same.
 STAGED = ".agent-huddle-"
 
 
@@ -494,8 +561,13 @@ def publish_new(path, data, required=True):
     The complete bytes are written, fsynced and closed in a staged file beside path (mkstemp: 0600, O_BINARY on Windows)
     that os.link, or on Windows os.rename, then names path. Neither ever replaces a file, so a run killed at any moment
     leaves no file at path. Never os.replace: it would discard a file the owner saved there in that instant. Without
-    hard links a required file is created exclusively, never over a file either, but a run killed while it writes
-    leaves a partial one that the next bind reports as a collision."""
+    hard links a required file is created exclusively, never over a file either, but a run killed while it writes, or
+    a write that fails (a full disk, EIO), leaves at path part of it or none, and after a failed write, flush or fsync
+    perhaps all of it, so that it looks complete. The next bind refuses a partial launcher or skill as a collision.
+    Not so a partial AGENTS.md, CLAUDE.md or GEMINI.md without the complete opening marker: preflight() takes it as the
+    owner's text and the guidance is appended after it, so a CLAUDE.md cut short before its @AGENTS.md line ends
+    without that import, and Claude Code stops loading AGENTS.md. One holding the opening marker but not the whole
+    block is refused as a collision."""
     fd, staged = stage(path)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -521,10 +593,16 @@ def publish_new(path, data, required=True):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     except FileExistsError:
         return _holds(path, data)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())  # Durable contents before closing, as above; the same claim and no more.
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())  # Durable contents before closing, as above; the same claim and no more.
+    except OSError as error:
+        # Closed and left at path, never removed: an editor may replace the name, or write into the file, after any
+        # check this run could make. So it is named, for the owner to judge. discovery.bind() words team.json's alike.
+        raise SetupError(f"{path} was created but not completely written ({error}); inspect it, delete it if it is "
+                         "only the partial generated file, then bind again") from error
     return True
 
 
@@ -547,6 +625,10 @@ def publish_workspace_file(workspace, relative, value, *, guidance=False):
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(value)
+                stream.flush()
+                # As in publish_new(): the contents are durable before the public name points at them, for a file
+                # system without ext4's rename-over heuristic (XFS). The directory entry itself is not claimed.
+                os.fsync(stream.fileno())
             if path.read_bytes() != current:
                 raise SetupError(f"workspace binding file changed; rerun: {path}")
             os.replace(staged, path)
@@ -674,7 +756,7 @@ def bind_workspace(prefix, options, args, workspace):
     served = claude_note is None or claude_note.startswith("served ")
     # The Claude Code copy only when it is there with no symlink on its path; a served one is the skill's own folder.
     published = [workspace / name for name, _, _ in files] + ([workspace / claude_skill] if claude_note is None else [])
-    left = leftovers(published)
+    left = leftovers([expected, *published])  # team.json's: a team-bind killed after its link leaves one too
     binding = {"workspace": str(workspace), "team_file": str(expected), "launcher": str(workspace / launcher),
                "skill": str(workspace / skill), "claude_skill": str(workspace / claude_skill) if served else None,
                "guidance_files": [str(workspace / path) for path in guidance]}
