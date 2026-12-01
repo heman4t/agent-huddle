@@ -1048,12 +1048,14 @@ class BootstrapTests(unittest.TestCase):
         repo = self.work / "left behind"
         repo.mkdir()
         self.git("init", "-q", str(repo))
-        left = [".agent-huddle/.join.py.agent-huddle-k1l2m3n4.tmp",
+        left = [".agent-huddle/.team.json.agent-huddle-abcdefgh.tmp",
+                ".agent-huddle/.join.py.agent-huddle-k1l2m3n4.tmp",
                 ".agents/skills/agent-huddle/.SKILL.md.agent-huddle-a_b_c_d_.tmp",
                 ".AGENTS.md.agent-huddle-0123abcd.tmp",
                 ".claude/skills/agent-huddle/.SKILL.md.agent-huddle-zzzzzzzz.tmp"]
         lookalikes = [".AGENTS.md.agent-huddle-0123abcd.tmp.orig", ".AGENTS.md.agent-huddle-0123abc.tmp",
-                      "AGENTS.md.0123abcd.tmp", ".README.md.agent-huddle-0123abcd.tmp", ".AGENTS.md.agent-huddle-.tmp"]
+                      "AGENTS.md.0123abcd.tmp", ".README.md.agent-huddle-0123abcd.tmp", ".AGENTS.md.agent-huddle-.tmp",
+                      ".agent-huddle/.team-abcdefgh"]  # the name 0.4.0 and earlier staged team.json under
         for relative in left + lookalikes:
             (repo / relative).parent.mkdir(parents=True, exist_ok=True)
             (repo / relative).write_bytes(b"staged\n")
@@ -1072,6 +1074,9 @@ class BootstrapTests(unittest.TestCase):
         binding = self.call(*args)["workspace_binding"]
         self.assertNotIn("leftover_files", binding)
         self.assertNotIn("leftover_note", binding)
+        # team.json's is team-bind's own: discovery stages it as bootstrap does, by a copy of STAGED.
+        from agent_huddle.discovery import _STAGED
+        self.assertEqual(_STAGED, self.module().STAGED)
 
     def test_a_file_saved_just_before_publication_is_never_replaced_and_only_its_exact_bytes_count(self):
         # Another program saves the file between this run's check and its publication: it is kept byte for byte.

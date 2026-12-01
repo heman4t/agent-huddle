@@ -27,6 +27,9 @@ _BARE = re.compile(r"bare(?:[ \t]*=[ \t]*(true|yes|on|1|false|no|off|0))?[ \t]*(
 # explains each errno; keep the two copies identical (bootstrap cannot import this package).
 _NO_HARD_LINKS = frozenset(getattr(errno, name) for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EMLINK", "ENOSYS")
                            if hasattr(errno, name))
+# team.json is staged as .team.json.agent-huddle-XXXXXXXX.tmp, the name bootstrap's leftovers() lists after a killed
+# run. The same string as STAGED in bootstrap.py; keep the two copies identical.
+_STAGED = ".agent-huddle-"
 
 
 def _mode(path: Path, follow: bool = False) -> int:
@@ -427,7 +430,8 @@ def bind(workspace: Path, root: Path, project: str, default_channel: str | None,
         return resolved
     if _mode(team_file):
         return existing()
-    fd, name = tempfile.mkstemp(prefix=".team-", dir=team_file.parent)
+    # mkstemp: 0600, O_BINARY on Windows. Only this run's own staged name is removed below.
+    fd, name = tempfile.mkstemp(dir=team_file.parent, prefix=f".{team_file.name}{_STAGED}", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as out:
             out.write(payload)

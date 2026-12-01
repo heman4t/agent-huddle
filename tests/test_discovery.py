@@ -301,6 +301,29 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(select(winner),winner)
         self.assertEqual(self.marker.read_bytes(),before)
 
+    def test_the_descriptor_is_staged_under_the_name_bootstrap_lists_and_only_that_name_is_removed(self):
+        # A team-bind killed between its link and its cleanup leaves the staged file, a second name for team.json. It is
+        # .team.json.agent-huddle-XXXXXXXX.tmp, as bootstrap stages its own files, so the next bootstrap bind lists it.
+        publish = 'rename' if os.name == 'nt' else 'link'
+        real, staged = getattr(os, publish), []
+        theirs = self.marker.with_name('.team.json.agent-huddle-another1.tmp')  # Another bind's, mid-write.
+        theirs.parent.mkdir(mode=0o700)
+        theirs.write_bytes(b'part of another bind')
+
+        def recorded(source, destination, *args, **kwargs):
+            staged.append((Path(source), os.stat(source).st_mode & 0o777))
+            return real(source, destination, *args, **kwargs)
+
+        with patch(f'agent_huddle.discovery.os.{publish}', recorded):
+            self.bind()
+        [(name, mode)] = staged
+        self.assertEqual(name.parent, self.marker.parent)
+        self.assertRegex(name.name, r'\A\.team\.json\.agent-huddle-[a-z0-9_]{8}\.tmp\Z')
+        if os.name != 'nt':  # mkstemp's 0600; Windows has no such mode bits
+            self.assertEqual(mode, 0o600)
+        self.assertEqual(sorted(path.name for path in self.marker.parent.iterdir()), [theirs.name, 'team.json'])
+        self.assertEqual(theirs.read_bytes(), b'part of another bind')
+
     @unittest.skipIf(os.name == 'nt', 'Windows publishes by rename, which needs no hard link')
     def test_without_hard_links_a_first_bind_creates_the_descriptor_in_place_never_over_a_file(self):
         # Some network shares, FAT and exFAT refuse os.link. team-bind then creates team.json exclusively, whole and

@@ -466,6 +466,7 @@ def _holds(path, data):
 
 # A staged file is named .NAME.agent-huddle-XXXXXXXX.tmp (XXXXXXXX: mkstemp's eight random characters), hidden and
 # recognisable. A run removes only the one it created: another bind may be writing its own beside the same file.
+# team-bind stages team.json alike, by an identical copy, _STAGED in discovery.py: keep the two the same.
 STAGED = ".agent-huddle-"
 
 
@@ -684,7 +685,7 @@ def bind_workspace(prefix, options, args, workspace):
     served = claude_note is None or claude_note.startswith("served ")
     # The Claude Code copy only when it is there with no symlink on its path; a served one is the skill's own folder.
     published = [workspace / name for name, _, _ in files] + ([workspace / claude_skill] if claude_note is None else [])
-    left = leftovers(published)
+    left = leftovers([expected, *published])  # team.json's: a team-bind killed after its link leaves one too
     binding = {"workspace": str(workspace), "team_file": str(expected), "launcher": str(workspace / launcher),
                "skill": str(workspace / skill), "claude_skill": str(workspace / claude_skill) if served else None,
                "guidance_files": [str(workspace / path) for path in guidance]}
