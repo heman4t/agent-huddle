@@ -179,6 +179,22 @@ class FoundationTests(TeamCase):
         self.assertIn("unknown key", info["foundation"]["error"])
         self.assertEqual(self.mailbox_files(), before)
 
+    def test_team_info_on_a_wal_mailbox_adds_only_the_sqlite_sidecars(self):
+        self.bind()
+        self.brief()
+        self.join("reviewer", "holder", "api")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:  # an operator's switch; no command does it
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        before = dict(self.mailbox_files())
+        run = self.cli("team-info")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        found = json.loads(run.stdout)["foundation"]
+        self.assertEqual((found["roster"], found["channels"][1]["seats"][1]["held"]), ("live", True))
+        after = dict(self.mailbox_files())
+        # SQLite itself makes them for a read-only open of a WAL store, and cannot remove them (docs/security.md).
+        self.assertEqual(sorted(after.keys() - before.keys()), ["mailbox.sqlite3-shm", "mailbox.sqlite3-wal"])
+        self.assertTrue({name: after[name] for name in before} == before, "team-info changed a mailbox file")
+
     def test_a_brief_that_is_not_an_object_is_invalid_not_absent(self):
         self.bind()
         path = self.brief()

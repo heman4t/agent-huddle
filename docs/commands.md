@@ -212,7 +212,8 @@ Finds the binding from DIR (default: the current directory) upward and prints it
 `foundation` block (the brief and live roster; see [concepts.md](concepts.md#the-brief-and-routes)).
 From a linked git worktree without its own binding it prints the main checkout's, with `via_worktree`. It
 creates nothing, opens the mailbox read-only, and works before the mailbox database exists (the roster then
-says `empty`). Use it to check a brief after editing it.
+says `empty`). As for `doctor`, on a WAL-mode database SQLite itself may create the `-wal` and `-shm` files,
+which a read-only connection cannot remove. Use it to check a brief after editing it.
 
 ### `agent-huddle team-join`
 

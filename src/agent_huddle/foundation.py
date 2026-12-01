@@ -303,7 +303,10 @@ def seated(found: dict, agents, held) -> dict:
 
 
 def held_seats(root: Path, project: str) -> set[str] | None:
-    """Seat identities held now, over a read-only connection; None when the mailbox cannot be read."""
+    """Seat identities held now, over a read-only connection; None when the mailbox cannot be read.
+
+    As for doctor, on a WAL-mode store SQLite itself creates any missing -wal/-shm sidecar files, which a read-only
+    connection cannot remove (docs/security.md)."""
     try:
         uri = (root / "mailbox.sqlite3").as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:

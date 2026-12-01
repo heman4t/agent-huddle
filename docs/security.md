@@ -73,7 +73,7 @@ outside the paths below. It starts no background process and opens no network co
 | Command | Writes |
 | --- | --- |
 | `bootstrap.py` | The install directory, the mailbox root, and in the bound workspace `.agent-huddle/` and the project skill in `.agents/skills/agent-huddle/` and `.claude/skills/agent-huddle/`. With `--add-agent-guidance` it also appends a marked block to `AGENTS.md`, `GEMINI.md` and an existing `CLAUDE.md` (one that does not already import `@AGENTS.md`); a project without `CLAUDE.md` gets one holding only `@AGENTS.md`. It never rewrites what is already there. |
-| Mailbox commands | The mailbox root only (and `$XDG_STATE_HOME/agent-huddle/notices/` for `notices --cooldown`). `doctor`, `team-info`, `capabilities` and `prompt` without `--out` write nothing; `doctor` may cause SQLite to create its `-wal`/`-shm` files. |
+| Mailbox commands | The mailbox root only (and `$XDG_STATE_HOME/agent-huddle/notices/` for `notices --cooldown`). `doctor`, `team-info`, `capabilities` and `prompt` without `--out` write nothing; on a WAL-mode mailbox `doctor` and `team-info` may cause SQLite to create its `-wal`/`-shm` files. |
 | `team-bind` | `.agent-huddle/team.json` in the workspace it binds, once; it never overwrites a binding. |
 | `prompt --out`, `backup --out` | The file or new snapshot folder you name. |
 | `hosts install` / `uninstall` | Only the `agent-huddle` skill folder in the user-level skill folders it lists, and only when you run it. `hosts plan` writes nothing. |
