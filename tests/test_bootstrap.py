@@ -803,6 +803,42 @@ class BootstrapTests(unittest.TestCase):
         self.assertTrue(self.call()["self_test_passed"])
         self.assertFalse(lock.exists())
 
+    def test_a_receipt_a_killed_first_run_staged_does_not_make_its_install_directory_foreign(self):
+        # A first run killed between atomic_json's mkstemp and os.replace leaves .writing-XXXXXXXX beside its lock and
+        # no owner marker. atomic_json writes in the install directory only under the lock, so to a run holding the lock
+        # such a file is a killed run's: removed, never counted. On Windows a recorded holder always counts as running,
+        # so there the owner deletes the lock first, as its error says.
+        finished = subprocess.Popen([sys.executable, "-I", "-c", ""])
+        finished.wait()
+        for holder in [None] + ([] if os.name == "nt" else [finished.pid]):
+            with self.subTest(lock=holder):
+                self.target = self.work / f"killed {holder}"
+                self.target.mkdir()
+                if holder is not None:
+                    (self.target / ".bootstrap.lock").write_text(str(holder), encoding="ascii")
+                (self.target / ".writing-ab_d0f9h").write_text('{\n  "package": "agent-', encoding="utf-8")
+                self.assertTrue(self.call()["self_test_passed"])
+                self.assertEqual(sorted(p.name for p in self.target.iterdir()),
+                                 [".bootstrap-owner.json", "contexts", "envs"])
+        lookalikes = [(".writing-x", "file"), (".writing-abcdefghi", "file"), (".writing-ABCDEFGH", "file"),
+                      (".writing-abcdefgh", "folder")] + ([] if os.name == "nt" else [(".writing-01234567", "symlink")])
+        for number, (name, kind) in enumerate(lookalikes):
+            with self.subTest(lookalike=name, kind=kind):
+                self.target = self.work / f"lookalike {number}"
+                self.target.mkdir()
+                if os.name != "nt":
+                    (self.target / ".bootstrap.lock").write_text(str(finished.pid), encoding="ascii")
+                if kind == "folder":
+                    (self.target / name).mkdir()
+                elif kind == "symlink":  # to a regular file: the entry itself is examined, not what it names
+                    (self.target / name).symlink_to(self.wheel)
+                else:
+                    (self.target / name).write_text("{", encoding="utf-8")
+                before = entries(self.target)
+                self.assertEqual(self.call(ok=False)["error"],
+                                 "unowned nonempty install directory; choose a new --install-dir")
+                self.assertEqual(entries(self.target), before)
+
     def test_guidance_follows_crlf_and_survives_line_ending_normalisation(self):
         bootstrap = self.module()
         agents = self.work / "AGENTS.md"
