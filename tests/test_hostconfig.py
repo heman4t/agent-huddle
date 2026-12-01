@@ -1,25 +1,23 @@
 """Reversible user-level host setup, exercised only in disposable directories."""
-import json
-import subprocess
-import venv
-from unittest.mock import patch
 import hashlib
-import stat
-import threading
-from types import SimpleNamespace
-from agent_huddle import hostconfig
+import json
 import os
 from pathlib import Path
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
+import venv
+
+from agent_huddle import hostconfig
 
 
 class NativeRegistrationTests(unittest.TestCase):
     def test_native_registration_runs_only_in_a_scratch_home_and_checks_the_result(self):
-        from agent_huddle import hostconfig
-
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             config = base / "owner" / ".claude.json"
@@ -51,8 +49,6 @@ class NativeRegistrationTests(unittest.TestCase):
                     self.assertFalse(config.exists())
 
     def test_toml_parser_reads_quoted_tables_and_rejects_redefinitions(self):
-        from agent_huddle import hostconfig
-
         self.assertEqual(hostconfig._parse_toml('["mcp_servers"."agent-huddle"]\nn=1'),
                          {"mcp_servers": {"agent-huddle": {"n": 1}}})
         with self.assertRaises(ValueError):
@@ -297,7 +293,7 @@ class HostFormatTests(unittest.TestCase):
         self.codex = self.home / 'other-codex-home'
         self.python = self.home / 'Python "space" ü' / 'python' if os.name != 'nt' else self.home / 'Python ü' / 'python.exe'
         self.native = self.home / 'bin'
-        self.which = patch('shutil.which', side_effect=lambda name: str(self.native / name))
+        self.which = mock.patch('shutil.which', side_effect=lambda name: str(self.native / name))
         self.which.start()
         self.addCleanup(self.which.stop)
 
@@ -405,7 +401,7 @@ class HostFormatTests(unittest.TestCase):
             edits, notes = self.plan(['antigravity'])
             self.assertFalse(edits)
             self.assertIn('mcp_config.json',' '.join(notes))
-        with patch('shutil.which',return_value=None):
+        with mock.patch('shutil.which',return_value=None):
             edits,notes = self.plan(['claude-code','gemini-cli'])
             self.assertFalse(edits)
             for name in ('claude','gemini'):
@@ -435,7 +431,7 @@ class HostFormatTests(unittest.TestCase):
         self.config('.claude.json', b'{}')
         self.config('other-codex-home/config.toml', b'')
         (self.home/'.gemini').mkdir()
-        with patch('shutil.which',side_effect=lambda name: str(self.native/name) if name=='cursor-agent' else None):
+        with mock.patch('shutil.which',side_effect=lambda name: str(self.native/name) if name=='cursor-agent' else None):
             self.assertEqual(set(hostconfig.detected_hosts(self.home,self.codex)),{'claude-code','codex','cursor'})
             self.config('.gemini/antigravity/mcp_config.json',b'{}')
             self.config('.gemini/settings.json',b'{}')
@@ -476,7 +472,7 @@ class HostFormatTests(unittest.TestCase):
                 (resume,),_ = self.plan(['gemini-cli'],{path:row},allow=True)
                 self.assertEqual(resume,edit)
                 self.config('.gemini/settings.json',edit.after)
-                with patch('shutil.which',return_value=None):
+                with mock.patch('shutil.which',return_value=None):
                     (finished,),_ = self.plan(['gemini-cli'],{path:row},allow=True)
                 self.assertEqual((finished.before,finished.after,finished.command),(edit.after,edit.after,()))
                 with self.assertRaises(ValueError):
@@ -636,3 +632,108 @@ for line in sys.stdin:
         self.assertFalse(result["ok"])
         self.assertEqual((result["hosts"][0]["status"], result["hosts"][0]["verification_level"]),
                          ("adapter_error", "none"))
+
+
+class SetupCommandTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve() / "home"
+        self.home.mkdir()
+        self.workspace = self.home.parent / "project"
+        self.workspace.mkdir()
+        self.env = mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home),
+                                  "PATH": os.environ.get("PATH", ""), "LOCALAPPDATA": str(self.home / "AppData"),
+                                  "XDG_CONFIG_HOME": str(self.home / "config"), "XDG_STATE_HOME": str(self.home / "state")},
+                                   clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def setup_command(self, names=("cursor",), **kwargs):
+        return hostconfig.setup(self.home, self.workspace, names, **kwargs)
+
+    def test_preview_apply_repeat_and_undo_only_touch_the_named_config_and_private_key(self):
+        (self.home / ".cursor").mkdir()
+        path = self.home / ".cursor" / "mcp.json"
+        original = b'{ "theme": "existing", "ownerAPIKey": "private-value" }\n'
+        path.write_bytes(original)
+        before = sorted(self.home.rglob("*"))
+        plan = self.setup_command()
+        self.assertEqual(sorted(self.home.rglob("*")), before)
+        self.assertNotIn("private-value", json.dumps(plan))
+        self.assertFalse(plan["applied"])
+        self.assertTrue(plan["edits"])
+        done = self.setup_command(yes=True)
+        self.assertTrue(done["applied"])
+        key = Path(done["machine_key"]["path"])
+        secret = key.read_bytes()
+        self.assertEqual(len(secret), 32)
+        self.assertNotIn(secret.hex(), json.dumps(done))
+        self.assertEqual(json.loads(path.read_text())["ownerAPIKey"], "private-value")
+        again = self.setup_command(yes=True)
+        self.assertEqual(again["result"]["applied"], [])
+        self.assertEqual(key.read_bytes(), secret)
+        preview = self.setup_command(None, undo=True)
+        self.assertTrue(preview["result"]["dry_run"])
+        self.assertTrue(key.is_file())
+        undone = self.setup_command(None, yes=True, undo=True)
+        self.assertTrue(undone["ok"])
+        self.assertFalse(key.exists())
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_existing_private_key_is_preserved_and_foreign_keys_are_never_replaced(self):
+        (self.home / ".cursor").mkdir()
+        key = Path(self.setup_command()["machine_key"]["path"])
+        key.parent.mkdir(parents=True)
+        key.write_bytes(b"short legacy information")
+        key.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "machine key"):
+            self.setup_command(yes=True)
+        self.assertEqual(key.read_bytes(), b"short legacy information")
+        self.assertFalse((self.home / ".cursor" / "mcp.json").exists())
+        key.write_bytes(bytes(range(32)))
+        self.setup_command(yes=True)
+        self.setup_command(None, yes=True, undo=True)
+        self.assertEqual(key.read_bytes(), bytes(range(32)))
+
+    def test_check_and_scoped_undo_never_apply_a_plan(self):
+        with mock.patch.object(hostconfig, "check_setup", return_value={"ok": True, "hosts": [], "shadows": []}) as check:
+            self.setup_command(check=True)
+            self.assertEqual(check.call_count, 1)
+        for flags in ({"check": True, "yes": True}, {"check": True, "undo": True}, {"undo": True}):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                self.setup_command(**flags)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_unavailable_requested_host_is_reported_as_unconfigured(self):
+        with mock.patch("shutil.which", return_value=None):
+            report = self.setup_command(("gemini-cli",), yes=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["unconfigured"], ["gemini-cli"])
+        self.assertFalse((self.home / ".gemini/settings.json").exists())
+        self.assertIn("No managed registration", report["policy"]["gemini-cli"])
+
+    @unittest.skipIf(os.name == "nt", "this executable stub uses a POSIX shebang")
+    def test_native_host_cli_receives_the_previewed_argv_before_publication(self):
+        bindir = self.home.parent / "bin"
+        bindir.mkdir()
+        stub = bindir / "claude"
+        stub.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+assert sys.argv[1:7] == ["mcp", "add", "-s", "user", "agent-huddle", "--"]
+assert os.getcwd() == os.path.realpath(os.environ["HOME"])
+entry = {"command": sys.argv[7], "args": sys.argv[8:], "type": "stdio", "env": {}}
+Path.home().joinpath(".claude.json").write_text(json.dumps({"mcpServers": {"agent-huddle": entry}}))
+Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
+""", encoding="utf-8")
+        stub.chmod(0o700)
+        with mock.patch.dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"]):
+            plan = self.setup_command(("claude-code",))
+            invocation = bindir / "invocation.json"
+            self.assertFalse(invocation.exists())
+            applied = self.setup_command(("claude-code",), yes=True)
+            self.assertTrue(applied["ok"])
+            self.assertEqual(json.loads(invocation.read_text()), plan["edits"][0]["command"])
+            self.assertEqual(json.loads((self.home / ".claude.json").read_text())["mcpServers"]["agent-huddle"],
+                             plan["edits"][0]["entry"])

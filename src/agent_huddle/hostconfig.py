@@ -1,23 +1,25 @@
 """Preview, verify and reverse the owner's user-scope MCP registrations."""
 from __future__ import annotations
+
 import asyncio
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
 import shlex
 import shutil
-from contextlib import contextmanager, nullcontext
-import hashlib
-import re
 import stat
+import subprocess
+import sys
+import tempfile
+
 from .discovery import _owned, _plain
 from .hosts import _place
 from .notice_state import _try_lock
 from .snapshot import _sync_dir
-
-from dataclasses import dataclass
-import json
-import os
-from pathlib import Path
-import subprocess
-import tempfile
 
 
 @dataclass(frozen=True)
@@ -735,3 +737,98 @@ def check_setup(home: Path, workspace: Path, python: Path, names: tuple, codex_h
     return {"ok": bool(rows) and all(row["status"] == "verified" for row in rows) and not (found or uncertain),
             "hosts": rows, "shadows": list(map(str, found)), "unexamined": list(map(str, uncertain)),
             "advisory": "Project registrations may override user registrations. Direct checks use only user registrations."}
+
+
+def _machine_key(path, row, yes):
+    """Keep an existing private identity. Generate a secret only when the owner applies the plan."""
+    _setup_path(path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if row and ("previous" not in row or row["previous"] is not None):
+            raise ValueError(f"recorded machine key is missing: {path}")
+        return "create", Edit(path, None, os.urandom(32), "machine") if yes else None
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 32
+            or os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+        raise ValueError(f"inspect the machine key at {path}: expected 32 bytes in a private regular file")
+    if row:
+        data, _ = _config_bytes(path, private=True)
+        if _file_hash(data) != row["after"]:
+            raise ValueError(f"recorded machine key changed: {path}")
+        if "previous" in row:
+            return "keep", Edit(path, data, data, "machine")
+    return "keep", None
+
+
+def _registration_preview(edit):
+    """Show only the entry being added, including any server-local consent. Other config values stay private."""
+    if edit.host == "codex":
+        entry = _parse_toml(edit.after.decode("utf-8"))["mcp_servers"]["agent-huddle"]
+    else:
+        entry = _formats_json(edit.after)["mcpServers"]["agent-huddle"]
+    return {"host": edit.host, "path": str(edit.path), "entry": entry, "command": list(edit.command),
+            "before_sha256": _file_hash(edit.before), "after_sha256": _file_hash(edit.after)}
+
+
+def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, allow=True,
+          python=None, codex_home=None, state=None):
+    """One setup invocation. The caller prints this report and maps a false `ok` or a refused plan to exit 2."""
+    if check and (yes or undo):
+        raise ValueError("setup --check is a separate read-only operation")
+    if undo and names:
+        raise ValueError("setup --undo restores the recorded setup; omit host selection")
+    home, workspace = Path(home), Path(workspace)
+    python = Path(python or sys.executable)  # Preserve the venv path even when its interpreter is a symlink.
+    codex_home = Path(codex_home or os.environ.get("CODEX_HOME") or home / ".codex")
+    if not all(p.is_absolute() for p in (home, workspace, python, codex_home)):
+        raise ValueError("setup requires absolute home, workspace, interpreter and Codex home paths")
+    local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+    config = local if os.name == "nt" else Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    state_base = local if os.name == "nt" else Path(os.environ.get("XDG_STATE_HOME") or home / ".local" / "state")
+    state = Path(state) if state is not None else state_base / "agent-huddle" / "setup"
+    key = config / "agent-huddle" / "machine.key"
+    _setup_path(state)
+    _setup_path(key)
+    paths = {key, codex_home / "config.toml", home / ".claude.json", home / ".gemini/settings.json",
+             home / ".cursor/mcp.json", home / ".gemini/antigravity/mcp_config.json",
+             home / ".gemini/config/mcp_config.json"}
+    if undo:
+        result = undo_edits(state, yes=yes, home=home, allowed_paths=paths)
+        return {"operation": "undo", "applied": yes, "ok": not result["kept"], "result": result}
+
+    names = tuple(dict.fromkeys(names)) if names is not None else detected_hosts(home, codex_home)
+    for name in names:
+        if name not in _HOST_CLIENTS:
+            raise ValueError(f"unknown setup host: {name}")
+    # The native clients allow alternate user directories. Never write a default file those clients ignore.
+    if "claude-code" in names and os.environ.get("CLAUDE_CONFIG_DIR"):
+        raise ValueError("setup does not manage a redirected CLAUDE_CONFIG_DIR")
+    if "gemini-cli" in names and Path(os.environ.get("GEMINI_CLI_HOME") or home) != home:
+        raise ValueError("setup does not manage a redirected GEMINI_CLI_HOME")
+    if check:
+        report = check_setup(home, workspace, python, names, codex_home)
+        for row in report["hosts"]:
+            row["approval_policy"] = (approval_policy(row["host"], row.get("automatic_approval", False))
+                                      if row["status"] == "verified" else "Registration and approval unverified.")
+        return {"operation": "check", "applied": False, **report}
+
+    owned = {Path(name): row for name, row in read_receipt(state)["files"].items()}
+    shadows, uncertain = _shadow_files(workspace, names)
+    edits, notes = make_plan(home, python, names, codex_home, owned, allow=allow) if names else ([], [])
+    key_action, key_edit = _machine_key(key, owned.get(key), yes)
+    managed = {edit.host for edit in edits} | {row["host"] for row in owned.values()}
+    missing = [name for name in names if name not in managed]
+    policy = {name: approval_policy(name, allow) if name in managed else "No managed registration; no approval written."
+              for name in names}
+    report = {"operation": "apply" if yes else "plan", "applied": yes, "ok": not missing, "unconfigured": missing,
+              "edits": [_registration_preview(edit) for edit in edits], "notes": notes, "policy": policy,
+              "shadows": list(map(str, shadows)), "unexamined": list(map(str, uncertain)),
+              "machine_key": {"path": str(key), "action": key_action}, "receipt": str(state / "receipt.json")}
+    if yes:
+        for edit in edits:
+            if edit.command:
+                _verify_native(edit)
+        if key_edit:
+            edits.append(key_edit)
+        report["result"] = apply_edits(state, edits, home=home, allowed_paths=paths, policy=policy)
+    return report
