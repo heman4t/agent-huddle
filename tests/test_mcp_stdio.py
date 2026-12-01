@@ -21,7 +21,7 @@ try:
 except ImportError:
     HAS_SDK = False
 
-# A server process for the subprocess and SDK tests: the caller's tool table, then a line on stderr once serve returns.
+# A server process for the subprocess and SDK tests. Given the argument "report", it says on stderr that serve returned.
 DRIVER = """
 import sys, threading
 from agent_huddle.mcp_stdio import Tool, ToolError, serve
@@ -40,8 +40,9 @@ serve([Tool("echo", "Return the arguments.", {"type": "object"}, echo, {"readOnl
        Tool("fail", "Always fails.", {"type": "object"}, fail),
        Tool("hang", "Wait thirty seconds.", {"type": "object"}, hang)],
       instructions="Test server.")
-sys.stderr.write("served\\n")
-sys.stderr.flush()
+if sys.argv[1:] == ["report"]:
+    sys.stderr.write("served\\n")
+    sys.stderr.flush()
 """
 
 
@@ -366,7 +367,7 @@ class ShutdownTests(unittest.TestCase):
     process within a second even while a tool call runs, so an orphaned adapter never keeps holding a seat."""
 
     def start(self):
-        proc = subprocess.Popen([sys.executable, "-B", "-c", DRIVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        proc = subprocess.Popen([sys.executable, "-B", "-c", DRIVER, "report"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env={**os.environ, "PYTHONPATH": str(SRC)})
         self.addCleanup(self.stop, proc)
         calls = (initialize("2025-11-25"), request(2, "tools/call", {"name": "hang"}), request(3, "ping"))
