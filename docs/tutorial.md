@@ -22,8 +22,10 @@ project `demo` has the roles `claude` and `codex`, and both chats have joined th
 A real chat uses its own conversation ID as its session (Codex: `CODEX_THREAD_ID`), or one made with
 `--new-session`. The short names here are only for reading.
 
-To keep the commands short, define a shell function that runs the CLI from the extracted release. The join
-receipts also print the full command prefix of the installed runtime, which works just as well.
+To keep the commands short, define a shell function that runs the unpacked folder's `huddle.py` with the
+default mailbox `~/.agent-huddle`: with another `--root`, pass `--root PATH` or use the join receipt's
+`command_prefix`, and keep the unpacked folder (or point `huddle()` at the installed runtime's
+`agent-huddle`).
 
 <!-- test: tutorial start -->
 ```sh
@@ -149,9 +151,10 @@ python3 -I .agent-huddle/join.py --agent codex --session chat-b --path site/page
 ```
 <!-- test: tutorial end -->
 
-The receipt says `"identity": "codex-website"`, `"selection": "route"` and `"route_path": "site"`. Running the
-launcher from inside `site/pages` without `--path` gives the same result. If two channels had equally specific
-routes for that folder, the join would stop and list them, and the chat would ask you which one to take.
+The receipt says `"identity": "codex-website"`, `"selection": "route"` and `"route_path": "site"`. Running
+`python3 -I ../../.agent-huddle/join.py --agent codex --session chat-b` from inside `site/pages` gives the
+same result. If two channels had equally specific routes for that folder, the join would stop and list them,
+and the chat would ask you which one to take.
 
 Messages for `claude-website` wait in the mailbox until a Claude chat joins that seat.
 

@@ -41,18 +41,22 @@ python3 -I .agent-huddle/join.py --agent codex --session chat-b
 ```
 <!-- test: quickstart end -->
 
-The bootstrap checks the ZIP against `SHA256SUMS.txt`, installs a private runtime in `~/.local/share/agent-huddle`
-without downloading anything, creates the mailbox `~/.agent-huddle` for the project `demo` with the roles `claude`
-and `codex`, and binds `~/code/demo` with `general` as its default channel. It prints a JSON context with the
-full command prefix.
+The bootstrap checks the unpacked files against the `SHA256SUMS.txt` that came in the ZIP (which catches a
+damaged unpack, not a tampered release; see [INSTALL.md](INSTALL.md) step 2 to compare with the release
+page's `SHA256SUMS.txt`), installs a private runtime in `~/.local/share/agent-huddle` without downloading
+anything, creates the mailbox `~/.agent-huddle` for the project `demo` with the roles `claude` and `codex`,
+and binds `~/code/demo` with `general` as its default channel. Its JSON output is the context of the base
+role it was run as (`--agent claude`) with the full command prefix; the two joins below give the channel
+seats `claude-general` and `codex-general`.
 
 The two joins stand in for two chats: each prints a receipt such as
-`{"status": "joined", "selection": "default", "identity": "claude-general", ...}`. In real use you bind your own
-project the same way, with `--bind-workspace` naming it and no `git init`, then open a chat in it and say
+`{"status": "joined", "selection": "default", "identity": "claude-general", ...}`. In real use you bind your
+own project the same way, with `--bind-workspace` naming it and no `git init`, then open a chat in it and say
 **"Join the team"**; the project skill tells it to check the launcher, then run it with its own chat ID. A real
 project is usually a Git checkout already. If yours is not, nothing shows that Git does not track the launcher,
-so the chat asks you to confirm the launcher before running it.
-Keep `.agent-huddle/` out of git: it names paths on this machine.
+so the chat asks you to confirm the launcher before running it. Keep `.agent-huddle/` out of git: it names
+paths on this machine (for example, add `.agent-huddle/` to `.git/info/exclude`, which applies to linked
+worktrees too; `.agents/` and `.claude/skills` are not machine-local).
 
 Next: [the tutorial](docs/tutorial.md) continues from here with a full exchange between the two seats, and
 [INSTALL.md](INSTALL.md) is what an agent follows when you ask it to install or join.
