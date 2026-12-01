@@ -467,8 +467,8 @@ def publish_new(path, data, required=True):
     """Publish data at path, absent at preflight, never over a file and never in part: True once path holds exactly
     data, False when another file is there now (left untouched), None for an optional file without hard links.
 
-    The complete bytes are written and closed in a staged file beside path (mkstemp: 0600, O_BINARY on Windows) that
-    os.link, or on Windows os.rename, then names path. Neither ever replaces a file, so a run killed at any moment
+    The complete bytes are written, fsynced and closed in a staged file beside path (mkstemp: 0600, O_BINARY on Windows)
+    that os.link, or on Windows os.rename, then names path. Neither ever replaces a file, so a run killed at any moment
     leaves no file at path. Never os.replace: it would discard a file the owner saved there in that instant. Without
     hard links a required file is created exclusively, never over a file either, but a run killed while it writes
     leaves a partial one that the next bind reports as a collision."""
@@ -476,6 +476,10 @@ def publish_new(path, data, required=True):
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
+            stream.flush()
+            # The contents are durable before the public name points at them. The durability of the directory entry
+            # itself is a separate claim, not made here.
+            os.fsync(stream.fileno())
         try:
             (os.rename if os.name == "nt" else os.link)(staged, path)
             return True
@@ -495,6 +499,8 @@ def publish_new(path, data, required=True):
         return _holds(path, data)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())  # Durable contents before closing, as above; the same claim and no more.
     return True
 
 

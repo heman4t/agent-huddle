@@ -828,6 +828,44 @@ class BootstrapTests(unittest.TestCase):
                     self.assertEqual(target.read_bytes(), data)
                     self.assertEqual([path.name for path in target.parent.iterdir() if path.is_file()], [target.name])
 
+    def test_a_new_file_is_flushed_and_fsynced_before_its_name_points_at_it(self):
+        # A power loss can commit the new name before the data, leaving it on an empty or partial file that every later
+        # bind refuses. So the staged descriptor, holding all the bytes, is fsynced before the link (on Windows, the
+        # rename); without hard links the file created in place is fsynced, whole, before it is closed.
+        bootstrap = self.module()
+        publish = "rename" if os.name == "nt" else "link"
+        real_fsync, real_publish = os.fsync, getattr(os, publish)
+        for links in (True, False) if os.name != "nt" else (True,):  # Windows renames and needs no hard links.
+            for name, relative, data, publish_file in self.publications(bootstrap):
+                if not links and name == "Claude Code copy":  # Skipped there; it publishes nothing.
+                    continue
+                with self.subTest(file=name, links=links):
+                    repo = self.work / f"durable {name} {links}"
+                    repo.mkdir()
+                    target, calls = repo / relative, []
+
+                    def fsync(fd, calls=calls):
+                        info = os.fstat(fd)  # Its size shows the bytes were flushed from the buffer first.
+                        calls.append(("fsync", (info.st_dev, info.st_ino), info.st_size))
+                        real_fsync(fd)
+
+                    def named(source, destination, *args, calls=calls, links=links, **kwargs):
+                        info = os.stat(source)
+                        calls.append((publish, (info.st_dev, info.st_ino), Path(destination)))
+                        if not links:
+                            raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+                        return real_publish(source, destination, *args, **kwargs)
+
+                    with patch.object(bootstrap.os, "fsync", fsync), patch.object(bootstrap.os, publish, named):
+                        self.assertIsNone(publish_file(repo))
+                    self.assertEqual(target.read_bytes(), data)
+                    published = (target.stat().st_dev, target.stat().st_ino)
+                    if links:  # The descriptor fsynced is the staged file the link then names.
+                        self.assertEqual(calls, [("fsync", published, len(data)), (publish, published, target)])
+                    else:  # The refused link, then the file created in place, fsynced while still open.
+                        self.assertEqual(calls[-1], ("fsync", published, len(data)))
+                        self.assertEqual((calls[-2][0], calls[-2][2]), (publish, target))
+
     def test_a_file_saved_just_before_publication_is_never_replaced_and_only_its_exact_bytes_count(self):
         # Another program saves the file between this run's check and its publication: it is kept byte for byte.
         # Exactly the bytes this run would write count as written; anything else is a collision, or for the optional
