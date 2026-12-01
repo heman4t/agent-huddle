@@ -21,6 +21,10 @@ SERVER_INFO = {"name": "agent-huddle", "version": __version__}
 CAPABILITIES = {"tools": {"listChanged": False}}
 
 
+class ToolError(Exception):
+    """Raised by a handler for a failure the model should read: its message becomes an `isError` result."""
+
+
 @dataclass(frozen=True)
 class Tool:
     """One entry of the caller's tool table. `handler(arguments, meta)` gets the call's arguments and the request's
@@ -79,8 +83,16 @@ class _Server:
 
     @staticmethod
     def outcome(tool: Tool, arguments: dict, meta: dict) -> dict:
-        value = tool.handler(dict(arguments), dict(meta))
-        result = {"content": [{"type": "text", "text": json.dumps(value)}], "isError": False}
+        """The tools/call result. A failure is an `isError` result (a tool execution error in the spec's terms), so the
+        model can read it and the loop goes on."""
+        try:
+            value = tool.handler(dict(arguments), dict(meta))
+            text = json.dumps(value)
+        except ToolError as error:
+            return {"content": [{"type": "text", "text": str(error)}], "isError": True}
+        except Exception as error:  # A handler bug: name its type only, since its message may hold private values.
+            return {"content": [{"type": "text", "text": f"{tool.name} failed ({type(error).__name__})"}], "isError": True}
+        result = {"content": [{"type": "text", "text": text}], "isError": False}
         if isinstance(value, dict):
             result["structuredContent"] = value
         return result

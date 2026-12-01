@@ -8,7 +8,7 @@ import sys
 import unittest
 
 from agent_huddle import __version__
-from agent_huddle.mcp_stdio import Tool, serve
+from agent_huddle.mcp_stdio import Tool, ToolError, serve
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 try:
@@ -20,12 +20,16 @@ except ImportError:
 # A server process for the subprocess and SDK tests: the caller's tool table, then a line on stderr once serve returns.
 DRIVER = """
 import sys
-from agent_huddle.mcp_stdio import Tool, serve
+from agent_huddle.mcp_stdio import Tool, ToolError, serve
 
 def echo(arguments, meta):
     return {"arguments": arguments}
 
-serve([Tool("echo", "Return the arguments.", {"type": "object"}, echo, {"readOnlyHint": True})],
+def fail(arguments, meta):
+    raise ToolError("message unavailable")
+
+serve([Tool("echo", "Return the arguments.", {"type": "object"}, echo, {"readOnlyHint": True}),
+       Tool("fail", "Always fails.", {"type": "object"}, fail)],
       instructions="Test server.")
 sys.stderr.write("served\\n")
 sys.stderr.flush()
@@ -36,8 +40,19 @@ def echo(arguments, meta):
     return {"arguments": arguments, "meta": meta}
 
 
+def refuse(arguments, meta):
+    raise ToolError("seat held by another chat")
+
+
+def crash(arguments, meta):
+    raise RuntimeError("secret-key-material")
+
+
 TOOLS = [Tool("echo", "Return the arguments and the request _meta.", {"type": "object"}, echo, {"readOnlyHint": True}),
-         Tool("listing", "Return a list.", {"type": "object", "additionalProperties": False}, lambda arguments, meta: [1, 2])]
+         Tool("listing", "Return a list.", {"type": "object", "additionalProperties": False}, lambda arguments, meta: [1, 2]),
+         Tool("refuse", "Fail as a tool does.", {"type": "object"}, refuse),
+         Tool("crash", "Fail as a bug does.", {"type": "object"}, crash),
+         Tool("opaque", "Return a value JSON cannot hold.", {"type": "object"}, lambda arguments, meta: {"x": object()})]
 
 
 def initialize(version, mid=1):
@@ -98,7 +113,7 @@ class LegacyHandshakeTests(unittest.TestCase):
         self.assertEqual(replies[1]["result"], {})
 
     def test_tools_list_returns_the_caller_table_in_order(self):
-        replies = by_id(exchange(initialize("2025-06-18"), request(2, "tools/list")))
+        replies = by_id(exchange(initialize("2025-06-18"), request(2, "tools/list"), tools=TOOLS[:2]))
         self.assertEqual(replies[2]["result"], {"tools": [
             {"name": "echo", "description": "Return the arguments and the request _meta.", "inputSchema": {"type": "object"},
              "annotations": {"readOnlyHint": True}},
@@ -121,6 +136,31 @@ class LegacyHandshakeTests(unittest.TestCase):
         self.assertEqual(result, {"content": [{"type": "text", "text": "[1, 2]"}], "isError": False})
 
 
+class ToolFailureTests(unittest.TestCase):
+    """A failing tool is a result the model can read, never a protocol error and never the end of the loop."""
+
+    def call(self, name):
+        replies = by_id(exchange(initialize("2025-11-25"), request(2, "tools/call", {"name": name}), request(3, "ping")))
+        self.assertEqual(replies[3]["result"], {})  # the loop carried on
+        self.assertNotIn("error", replies[2])
+        return replies[2]["result"]
+
+    def test_a_tool_error_comes_back_as_an_is_error_result_with_its_message(self):
+        self.assertEqual(self.call("refuse"), {"content": [{"type": "text", "text": "seat held by another chat"}],
+                                               "isError": True})
+
+    def test_an_unexpected_exception_is_an_is_error_result_that_hides_its_message(self):
+        result = self.call("crash")
+        self.assertIs(result["isError"], True)
+        self.assertEqual(result["content"], [{"type": "text", "text": "crash failed (RuntimeError)"}])
+        self.assertNotIn("secret-key-material", json.dumps(result))
+
+    def test_a_value_json_cannot_hold_is_an_is_error_result(self):
+        result = self.call("opaque")
+        self.assertIs(result["isError"], True)
+        self.assertEqual(result["content"], [{"type": "text", "text": "opaque failed (TypeError)"}])
+
+
 @unittest.skipUnless(HAS_SDK, "install the optional [mcp] SDK extra for the conformance tests")
 class SdkConformanceTests(unittest.TestCase):
     """The official SDK client against this stdlib server, as hosts run it: a child process on stdio."""
@@ -135,10 +175,13 @@ class SdkConformanceTests(unittest.TestCase):
             async with self.connect("legacy") as client:
                 self.assertEqual(client.protocol_version, "2025-11-25")
                 self.assertEqual(client.server_info.name, "agent-huddle")
-                self.assertEqual([t.name for t in (await client.list_tools()).tools], ["echo"])
+                self.assertEqual([t.name for t in (await client.list_tools()).tools], ["echo", "fail"])
                 called = await client.call_tool("echo", {"channel": "work"})
                 self.assertFalse(called.is_error)
                 self.assertEqual(called.structured_content, {"arguments": {"channel": "work"}})
+                failed = await client.call_tool("fail", {})
+                self.assertTrue(failed.is_error)
+                self.assertEqual(failed.content[0].text, "message unavailable")
         asyncio.run(check())
 
 
