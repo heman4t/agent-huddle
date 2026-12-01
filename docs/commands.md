@@ -77,7 +77,7 @@ agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id I
   If the original is already completed or failed, or has expired (running work included), the command is
   refused and nothing is sent. Expired running work can still be marked completed with `ack`, as a step of its
   own. A retry of the same reply with `--complete` returns the stored reply and completes the original if it
-  is still open.
+  is still open; if it cannot, the error says the reply was already stored.
 - `--ttl SECONDS` is the lifetime, more than 0 and at most 86,400, the default.
 
 Sender and recipient must differ and be on the same channel. Prints the stored message and `recipient_seat`:

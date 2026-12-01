@@ -839,6 +839,25 @@ class HuddleTests(unittest.TestCase):
         self.assertEqual(self.history("asked"), [])
         self.assertEqual(self.run_cli("inbox", "--project", "demo", "--agent", "codex"), [])
 
+    def test_a_reply_retry_with_complete_says_its_reply_was_already_stored(self):
+        # A plain reply landed earlier; a retry adding --complete cannot close the original. Nothing new is sent, and
+        # the error says the reply exists, so the sender does not send it again under a new ID.
+        for ident in ("rejected", "slow"):
+            self.send(ident)
+            self.reply("re-" + ident, ident)
+        self.finish("rejected", "failed")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET expires_at = ? WHERE message_id = 'slow'", (time.time() - 1,))
+        for to, problem in (("rejected", "it is already failed"), ("slow", "it has expired")):
+            with self.subTest(original=to):
+                before = self.history(to)
+                result = self.reply("re-" + to, to, "--complete", ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], f"cannot complete the reply-to message: {problem}; "
+                                 "the reply under this id was already stored and is unchanged")
+                self.assertEqual(self.history(to), before)
+                self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "re-" + to)
+                                 ["reply_to"], to)
+
     def test_retention_removes_old_finished_content_but_keeps_the_ack_history(self):
         for ident, state in (("done", "completed"), ("error", "failed")):
             self.send(ident, body="temporary private message")

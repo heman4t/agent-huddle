@@ -332,10 +332,15 @@ class Mailbox(ChannelStore):
         completed it is harmless.
         """
         original = self.get(reply.project, reply.reply_to)
+        problem = None
         if original.state == "failed" or (new and original.state == "completed"):
-            raise ProtocolError(f"cannot complete the reply-to message: it is already {original.state}")
-        if original.state != "completed" and now >= original.expires_at:
-            raise ProtocolError("cannot complete the reply-to message: it has expired")
+            problem = f"it is already {original.state}"
+        elif original.state != "completed" and now >= original.expires_at:
+            problem = "it has expired"
+        if problem is not None:
+            # A retry's reply was stored by an earlier send: say so, or its sender may send it again under a new ID.
+            stored = "" if new else "; the reply under this id was already stored and is unchanged"
+            raise ProtocolError(f"cannot complete the reply-to message: {problem}{stored}")
         steps = ("queued", "received", "running", "completed")
         for state in steps[steps.index(original.state) + 1:]:
             original = self._acknowledge(original, reply.sender, state, now)

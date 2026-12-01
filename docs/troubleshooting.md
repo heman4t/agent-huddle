@@ -129,6 +129,15 @@ lifetime. Its body is gone, so the bodies cannot be compared. If this send repea
 and ended as the error says: do not send it again under a new ID, unless it expired unclaimed and the work is
 still wanted. If this is new content, send it under a new ID.
 
+**`complete requires a reply-to message`.** `--complete` (MCP `complete: true`) closes the message you answer,
+so it needs `--reply-to ID` (MCP `reply_to`).
+
+**`cannot complete the reply-to message: it is already completed`** (or `already failed`, or `it has expired`).
+The message you answer is closed already, or outlived its lifetime, so nothing was sent. Send the reply without
+`--complete`. For expired work you were running, record how it ended with `ack --state completed` (or
+`failed`). When the error ends `the reply under this id was already stored and is unchanged`, your reply landed
+with an earlier send: do not send it again.
+
 **`body must contain text and be at most 65536 bytes`.** Send long text in parts, or point to a file in the
 project instead of pasting it.
 
