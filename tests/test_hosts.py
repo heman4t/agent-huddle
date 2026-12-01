@@ -287,10 +287,64 @@ class HostsTests(unittest.TestCase):
                 self.assertTrue(result["hosts"][0]["action"].startswith("refuse: "))
                 self.assertIn(str(receipt), result["hosts"][0]["action"])
                 self.assertIn("refused for claude-code", error)
+                self.assertEqual(result["written"], [])  # Adopting this copy did not write SKILL.md.
+                self.assertNotIn("wrote SKILL.md", result["hosts"][0]["action"])
                 self.assertEqual(receipt.read_bytes(), data)
                 after = self.snapshot()
                 del after[str(receipt.relative_to(self.home))]
                 self.assertEqual(after, before)
+
+    def test_install_rechecks_the_receipt_after_planning_before_placing_a_fresh_skill(self):
+        self.roots(".claude")
+        skill = self.home / CLAUDE / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        receipt = skill.with_name(hosts.RECEIPT)
+        data = b"Owner's file saved after the install plan.\n"
+        plan = hosts.plan
+
+        def save_after_plan(*args, **kwargs):
+            result = plan(*args, **kwargs)
+            self.assertEqual(result["hosts"][0]["action"], "install")
+            receipt.write_bytes(data)
+            return result
+
+        with mock.patch.object(hosts, "plan", save_after_plan):
+            result, error = hosts.run(self.home, "install", ["claude-code"], True)
+        self.assertIn("refused for claude-code", error)
+        self.assertEqual(result["written"], [])
+        self.assertFalse(skill.exists())
+        self.assertEqual(receipt.read_bytes(), data)
+
+    def test_install_reports_a_placed_skill_when_a_late_foreign_receipt_is_preserved(self):
+        data = b"Owner's file saved before the install receipt.\n"
+        names = ["codex", "copilot-cli"]  # Both rows describe one SKILL.md.
+        for action in ("install", "update"):
+            with self.subTest(action=action):
+                home = self.home / action
+                for root in (".codex", ".copilot"):
+                    (home / root).mkdir(parents=True)
+                skill = home / SHARED / "SKILL.md"
+                if action == "update":
+                    self.earlier(skill)
+                receipt = skill.with_name(hosts.RECEIPT)
+                write = hosts._write
+
+                def save_before_receipt(home, path, *args):
+                    if path == receipt:
+                        self.assertEqual(skill.read_bytes(), hosts.SKILL)
+                        receipt.write_bytes(data)
+                    return write(home, path, *args)
+
+                with mock.patch.object(hosts, "_write", save_before_receipt):
+                    result, error = hosts.run(home, "install", names, True)
+                self.assertIn("refused for codex, copilot-cli", error)
+                self.assertEqual(result["written"], [str(skill)])
+                for row in result["hosts"]:
+                    self.assertTrue(row["action"].startswith("refuse: "))
+                    self.assertIn(str(receipt), row["action"])
+                    self.assertIn("this run wrote SKILL.md but did not write its receipt; kept the existing receipt",
+                                  row["action"])
+                self.assertEqual((skill.read_bytes(), receipt.read_bytes()), (hosts.SKILL, data))
 
     def test_settings_and_mcp_files_are_never_created_or_modified(self):
         self.roots(".claude", ".codex", ".gemini/config", ".gemini/antigravity", ".cursor", ".copilot")

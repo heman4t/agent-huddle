@@ -730,6 +730,7 @@ def install(home: Path, names=None) -> dict:
         if str(file) in outcome:  # Another host's row for this location was already refused or failed.
             row["action"] = outcome[str(file)]
         elif str(file) not in written:
+            placed = False
             try:
                 # What is replaced must match the receipt now, or be our exact text, whatever the plan saw.
                 recorded = _recorded(file.parent, for_install=True)
@@ -738,12 +739,17 @@ def install(home: Path, names=None) -> dict:
                 # the skill goes first, so a run killed before its receipt leaves what a rerun completes this way.
                 refused = _adoption(file)
                 left = _write(home, file, SKILL, (_digest(SKILL), recorded)) if refused is None else None
+                placed = refused is None and left is None
                 if not refused and left is None:
                     receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
                     _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
                     _tidy(file)
             except _ForeignReceipt as error:
-                row["action"] = outcome[str(file)] = f"refuse: {error}"
+                action = f"refuse: {error}"
+                if placed:
+                    written.append(str(file))
+                    action += "; this run wrote SKILL.md but did not write its receipt; kept the existing receipt"
+                row["action"] = outcome[str(file)] = action
                 continue
             except OSError as error:  # Reported in its row; the other locations are still installed.
                 row["action"] = outcome[str(file)] = f"fail: {error}"
