@@ -147,8 +147,9 @@ MCP = {
     "gemini-cli": _registration("gemini mcp add -s user", "-e", 'agent-huddle "$ADAPTER_PYTHON" -- -I -B -m agent_huddle.mcp_server'),
     "copilot-cli": _registration("copilot mcp add agent-huddle", "--env"),
     "cursor": "no command is documented: add the agent-huddle entry of examples/provider-mcp.json to ~/.cursor/mcp.json yourself",
-    "antigravity": "no command is documented: add the agent-huddle entry of examples/provider-mcp.json"
-                   " to ~/.gemini/config/mcp_config.json yourself",
+    "antigravity": "the CLI lists agy mcp add, but documents no flags for a local server's command and"
+                   " environment: add the agent-huddle entry of examples/provider-mcp.json to"
+                   " ~/.gemini/config/mcp_config.json yourself, or use Antigravity CLI's interactive MCP manager",
 }
 MCP_NOTE = ("mcp_registration is text for the operator: nothing here registers an MCP server or edits host settings."
             " One registration is one chat's identity; see PROVIDERS.md before running any.")

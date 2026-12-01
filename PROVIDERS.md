@@ -29,7 +29,10 @@ A coding agent with command access to the **same local disk and OS account** usu
 | GitHub Copilot CLI | `copilot mcp add` with `--env` values ([Copilot CLI MCP](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers)); see below. | List the servers as that page describes, then call `huddle_info`. |
 | Cursor | No command is documented: add the example's `agent-huddle` entry under `mcpServers` in `~/.cursor/mcp.json` ([Cursor MCP](https://cursor.com/docs/context/mcp)). | Check the server in Cursor's MCP settings, then call `huddle_info`. |
 
-Example commands for **one dedicated local profile** (POSIX shell; substitute the actual four values). They modify host configuration only when an operator deliberately runs them. In each, the server name comes before the environment options: Claude Code 2.1.252 reads `-e` as a list and takes a name after it for one more variable.
+Example commands for **one dedicated local profile** (POSIX shell; substitute the actual four values). They
+modify host configuration only when an operator deliberately runs them. Claude Code needs the server name
+before `-e` because Claude Code 2.1.252 reads `-e` as a list and takes a name after it for one more variable;
+Gemini CLI's documented syntax puts options before `<name>`.
 
 ```sh
 claude mcp add agent-huddle --scope local --transport stdio \

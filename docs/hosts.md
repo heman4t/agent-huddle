@@ -349,19 +349,30 @@ Sources: [hooks](https://geminicli.com/docs/hooks/) and its [reference](https://
 ### Antigravity (App, IDE and CLI)
 
 Sources: [hooks](https://antigravity.google/docs/hooks), [skills](https://antigravity.google/docs/skills),
-[MCP](https://antigravity.google/docs/mcp), [plugins](https://antigravity.google/docs/plugins).
+[rules](https://antigravity.google/docs/rules), [MCP](https://antigravity.google/docs/mcp),
+[plugins](https://antigravity.google/docs/plugins),
+[build plugins](https://antigravity.google/docs/build-plugins#lifecycle-hooks),
+[CLI reference](https://antigravity.google/docs/cli/reference).
 
 - **Skill.** Antigravity reads workspace skills in `.agents/skills`, and in each parent folder up to the
   repository root, and global skills in `~/.gemini/config/skills`. A bound project's `.agents/skills` copy
   therefore serves it; `hosts install` writes the global copy.
+- **Instructions.** Antigravity loads both `AGENTS.md` and `GEMINI.md` cumulatively
+  ([rules](https://antigravity.google/docs/rules)), so a workspace bound with `--add-agent-guidance` gives it
+  the guidance block twice, which is harmless. Unlike Claude Code and Gemini CLI, `@file` does not inline a
+  file's contents in Antigravity: it only resolves the path.
 - **Plugin.** `agy plugin install "$BUNDLE/plugins/agent-huddle"` (not run here).
-- **MCP.** No add command is documented: add the `agent-huddle` entry of `examples/provider-mcp.json` to
-  `~/.gemini/config/mcp_config.json` yourself. Remote servers use `serverUrl`.
+- **MCP.** The [CLI reference](https://antigravity.google/docs/cli/reference) lists `agy mcp add`, but
+  documents no flags for a local server's command and environment: add the `agent-huddle` entry of
+  `examples/provider-mcp.json` to `~/.gemini/config/mcp_config.json` yourself, or use Antigravity CLI's
+  interactive MCP manager. Remote servers use `serverUrl`.
 - **Hook.** Use the workspace file `.agents/hooks.json` (not the skill folder `.agents/skills`) and keep it
   uncommitted; the global file is `~/.gemini/config/hooks.json`. Hooks answer on stdout as JSON.
   `PreInvocation` runs before every model call, and its `injectSteps` are added to the conversation and stay
-  in the history, hence the longer cooldown. The page says nothing about hook exit codes, so the recipe
-  always exits 0 and prints `{}` when quiet.
+  in the history, hence the longer cooldown. Hooks must exit 0 with JSON on stdout, and any non-zero exit
+  code is logged and ignored, failing open
+  ([build plugins](https://antigravity.google/docs/build-plugins#lifecycle-hooks)), so the recipe always exits
+  0 and prints `{}` when quiet.
 
 ```json
 {
