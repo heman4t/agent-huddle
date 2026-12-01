@@ -261,6 +261,61 @@ class HostsTests(unittest.TestCase):
                             self.assertIn("refused for claude-code", error)
                         self.assertEqual(self.snapshot(), before)
 
+    def test_a_kept_skill_is_restored_and_reported_before_install_refuses_a_foreign_receipt(self):
+        names = ["codex", "copilot-cli"]  # Each host sees the recovery at its shared location.
+        self.roots(".codex", ".copilot")
+        skill = self.home / SHARED / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(hosts.SKILL)
+        kept = self.interrupted(skill)
+        receipt = skill.with_name(hosts.RECEIPT)
+        data = b"My own receipt notes.\n"
+        receipt.write_bytes(data)
+        mtime, before = receipt.stat().st_mtime_ns, self.snapshot()
+        for command in ("plan", "install"):
+            with self.subTest(preview=command):
+                preview, _ = hosts.run(self.home, command, names, False)
+                for action in self.actions(preview).values():
+                    self.assertTrue(action.startswith("restore: "), action)
+                    self.assertIn(str(kept), action)
+                    self.assertIn(f"unrecognized receipt at {receipt}", action)
+                self.assertEqual(self.snapshot(), before)
+        result, error = hosts.run(self.home, "install", names, True)
+        self.assertEqual((skill.read_bytes(), kept.exists()), (hosts.SKILL, False))
+        self.assertEqual((receipt.read_bytes(), receipt.stat().st_mtime_ns), (data, mtime))
+        self.assertIn("refused for", error)
+        for action in self.actions(result).values():
+            self.assertTrue(action.startswith(f"refuse: unrecognized receipt at {receipt}"), action)
+            self.assertIn("restored", action)
+            self.assertIn(str(kept), action)
+            self.assertIn(str(skill), action)
+        retry, _ = hosts.run(self.home, "install", names, True)
+        for action in self.actions(retry).values():
+            self.assertNotIn("restored", action)
+
+    def test_a_file_saved_before_recovery_stays_and_the_kept_copy_is_not_reported_as_restored(self):
+        self.roots(".claude")
+        skill = self.home / CLAUDE / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(hosts.SKILL)
+        kept = self.interrupted(skill)
+        receipt = skill.with_name(hosts.RECEIPT)
+        receipt.write_bytes(b"Owner's receipt")
+        place = hosts._place
+
+        def save_first(source, target):
+            target.write_bytes(b"Owner's new skill")
+            place(source, target)
+
+        with mock.patch.object(hosts, "_place", save_first):
+            result, error = hosts.run(self.home, "install", ["claude-code"], True)
+        action = self.actions(result)["claude-code"]
+        self.assertIn(f"refuse: unrecognized receipt at {receipt}", action)
+        self.assertNotIn("restored", action)
+        self.assertIn("refused for claude-code", error)
+        self.assertEqual((skill.read_bytes(), kept.read_bytes(), receipt.read_bytes()),
+                         (b"Owner's new skill", hosts.SKILL, b"Owner's receipt"))
+
     def test_a_foreign_receipt_saved_after_the_plan_or_while_the_receipt_is_staged_survives(self):
         self.roots(".claude")
         skill = self.home / CLAUDE / "SKILL.md"

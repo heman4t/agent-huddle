@@ -433,13 +433,18 @@ def _at(paths):
     return f"copies of SKILL.md kept aside are at {', '.join(map(str, paths))}"
 
 
+def _restore_plan(back, after):
+    # Plan must write nothing to learn whether this file system makes hard links. Windows uses a rename.
+    links = "" if os.name == "nt" else (
+        f"; putting it back needs hard links: on a file system without them, {BY_HAND}")
+    return f"restore: {_at([back])}; it goes back as SKILL.md first, {after}{links}"
+
+
 def _interrupted(directory, prefix):
     """The row for a SKILL.md gone with copies kept aside in its place, or None; `prefix` refuses or keeps."""
     back, _, left = _aside(directory)
-    if back is not None:  # plan cannot tell whether the file system makes hard links, and must write nothing to learn.
-        links = "" if os.name == "nt" else (  # There it is a rename.
-            f"; putting it back needs hard links: on a file system without them, {BY_HAND}")
-        return f"restore: {_at([back])}; it goes back as SKILL.md first, then this location is decided as usual{links}"
+    if back is not None:
+        return _restore_plan(back, "then this location is decided as usual")
     if len(left) == 1:
         return f"{prefix}{_at(left)}; inspect it, then move it back as SKILL.md or delete it"
     return f"{prefix}{_at(left)}; inspect them, then move one back as SKILL.md and delete the others" if left else None
@@ -492,8 +497,8 @@ def _acts(row):
 
 def _settle(home, rows):
     """What install and uninstall do first where a row acts: put back the copy an interrupted run kept aside, and drop
-    the names it left beside SKILL.md. Whether anything changed, and the fail: row of each location where it failed."""
-    changed, failed = False, {}
+    its leftover names. Return whether to replan, failures by location and the copies put back."""
+    changed, failed, restored = False, {}, {}
     for file in dict.fromkeys(Path(row["skill_file"]) for row in rows if _acts(row)):
         try:
             if _blocked(home, file.parent.parent.relative_to(home)):
@@ -502,11 +507,11 @@ def _settle(home, rows):
             changed = changed or back is not None or bool(drop)
             for path in drop:
                 os.unlink(path)
-            if back is not None:
-                _restore(back, file)  # A file saved there meanwhile stays; so does the copy, for the next run.
+            if back is not None and _restore(back, file) == file:
+                restored[str(file)] = back  # A file saved there meanwhile stays and counts as no restoration.
         except OSError as error:
             failed[str(file)] = f"fail: {error}"
-    return changed, failed
+    return changed, failed, restored
 
 
 def _install_action(home, skills):
@@ -516,7 +521,14 @@ def _install_action(home, skills):
             return "refuse: " + blocked
         directory = home / skills / NAME
         file = directory / "SKILL.md"
-        recorded = _recorded(directory, for_install=True)
+        try:
+            recorded = _recorded(directory, for_install=True)
+        except _ForeignReceipt as error:
+            if not _is(file):
+                back, _, _ = _aside(directory)
+                if back is not None:
+                    return _restore_plan(back, f"then install will refuse: {error}")
+            return f"refuse: {error}"
         if not _is(file):
             interrupted = _interrupted(directory, "refuse: ")
             if interrupted:
@@ -532,8 +544,6 @@ def _install_action(home, skills):
         if recorded is None:
             return UNRELATED
         return "update" if recorded == _digest(data) else "refuse: changed since it was installed"
-    except _ForeignReceipt as error:
-        return f"refuse: {error}"
     except OSError as error:  # A location that cannot be read is reported in its row; the others are still planned.
         return f"fail: {error}"
 
@@ -710,7 +720,7 @@ def plan(home: Path, names=None, command: str = "plan", report_staged=True) -> d
 
 def install(home: Path, names=None) -> dict:
     result = plan(home, names, "install", False)  # Report the staged names still there after the run.
-    changed, failed = _settle(home, result["hosts"])
+    changed, failed, restored = _settle(home, result["hosts"])
     if changed:  # What an interrupted run left is settled: each location is decided as usual.
         result = plan(home, names, "install", False)
     written, outcome = [], {}
@@ -762,6 +772,10 @@ def install(home: Path, names=None) -> dict:
                 row["action"] = outcome[str(file)] = _left(action, file, left)
                 continue
             written.append(str(file))
+    for row in result["hosts"]:
+        location = row["skill_file"]
+        if location in restored and row["action"].startswith(("refuse: ", "fail: ")):
+            row["action"] += f"; restored {restored[location]} as {location}"
     _named(home, result["hosts"], applied=True)  # A row the run rewrote names them again.
     _name_staged(home, result["hosts"])
     return {**result, "applied": True, "written": written}
@@ -789,7 +803,7 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
     """
     selected = _selected(names)
     rows = _removals(home, selected)
-    changed, failed = _settle(home, rows) if remove else (False, {})
+    changed, failed, _ = _settle(home, rows) if remove else (False, {}, {})
     if changed:  # What an interrupted run left is settled: each location is decided as usual.
         rows = _removals(home, selected)
     removed, outcome = [], {}
