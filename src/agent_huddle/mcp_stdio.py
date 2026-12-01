@@ -1,14 +1,15 @@
 """MCP over stdio with the standard library only: newline-delimited JSON-RPC 2.0 on stdin and stdout.
 
 The caller passes the tool table; this module owns only the wire. A legacy client opens with `initialize`
-(2025-06-18 or 2025-11-25) and the process keeps the negotiated version. Nothing is written to stderr.
+(2025-06-18 or 2025-11-25) and the process keeps the negotiated version. Bad input gets a JSON-RPC error and the
+next line is served. Nothing is written to stderr.
 
 Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle (initialize, version negotiation)
 and https://modelcontextprotocol.io/specification/2025-11-25/basic/transports (stdio framing).
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import json
 import sys
@@ -19,10 +20,21 @@ from . import __version__
 LEGACY_VERSIONS = ("2025-11-25", "2025-06-18")  # newest first: the counter-offer for any other requested version
 SERVER_INFO = {"name": "agent-huddle", "version": __version__}
 CAPABILITIES = {"tools": {"listChanged": False}}
+MAX_LINE = 1 << 20  # bytes in one message, newline excluded; a longer line is refused unread
+
+PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS = -32700, -32600, -32601, -32602
 
 
 class ToolError(Exception):
     """Raised by a handler for a failure the model should read: its message becomes an `isError` result."""
+
+
+class RpcError(Exception):
+    """A JSON-RPC error answer to the request at hand."""
+
+    def __init__(self, code: int, message: str, data: Any = None):
+        super().__init__(message)
+        self.code, self.message, self.data = code, message, data
 
 
 @dataclass(frozen=True)
@@ -42,6 +54,13 @@ class Tool:
         return entry
 
 
+def _error(mid: str | int | None, code: int, message: str, data: Any = None) -> dict:
+    error = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "id": mid, "error": error}
+
+
 class _Server:
     def __init__(self, tools: Sequence[Tool], instructions: str | None, output: BinaryIO):
         self.tools = {tool.name: tool for tool in tools}
@@ -55,31 +74,66 @@ class _Server:
 
     def handle(self, line: bytes) -> dict | None:
         """One line in; the response to write, or None for a notification."""
-        message = json.loads(line.decode("utf-8"))
+        try:
+            message = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):  # not UTF-8, not JSON, or nested deeper than the parser goes
+            return _error(None, PARSE_ERROR, "Parse error")
+        if not isinstance(message, dict):
+            return _error(None, INVALID_REQUEST, "Invalid Request: send one request object per line, not a batch")
+        mid = message.get("id")
+        if "id" in message and (not isinstance(mid, (str, int)) or isinstance(mid, bool)):
+            return _error(None, INVALID_REQUEST, "Invalid Request: an id is a string or an integer")
+        method = message.get("method")
+        if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
+            return _error(mid, INVALID_REQUEST, 'Invalid Request: needs "jsonrpc": "2.0" and a method name')
         if "id" not in message:
             return None  # A notification: the receiver must not answer.
-        mid, method, params = message["id"], message["method"], message.get("params", {})
-        return {"jsonrpc": "2.0", "id": mid, "result": self.request(method, params)}
+        try:
+            params = message.get("params", {})
+            if not isinstance(params, dict):
+                raise RpcError(INVALID_PARAMS, "Invalid params: params is an object")
+            return {"jsonrpc": "2.0", "id": mid, "result": self.request(method, params)}
+        except RpcError as error:
+            return _error(mid, error.code, error.message, error.data)
 
     def request(self, method: str, params: dict) -> dict:
+        meta = params.get("_meta", {})
+        if not isinstance(meta, dict):
+            raise RpcError(INVALID_PARAMS, "Invalid params: _meta is an object")
         if method == "initialize":
             return self.initialize(params)
         if method == "ping":
             return {}
+        if method not in ("tools/list", "tools/call"):
+            raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
+        if self.legacy is None:
+            raise RpcError(INVALID_PARAMS, "Invalid params: send initialize first")
         if method == "tools/list":
             return {"tools": [tool.listing() for tool in self.tools.values()]}
-        if method == "tools/call":
-            tool = self.tools[params["name"]]
-            return self.outcome(tool, params.get("arguments", {}), params.get("_meta", {}))
-        raise NotImplementedError(method)
+        return self.call(params, meta)
 
     def initialize(self, params: dict) -> dict:
-        requested = params["protocolVersion"]
+        requested = params.get("protocolVersion")
+        if not isinstance(requested, str):
+            raise RpcError(INVALID_PARAMS, "Invalid params: initialize needs a protocolVersion string")
         self.legacy = requested if requested in LEGACY_VERSIONS else LEGACY_VERSIONS[0]
         result = {"protocolVersion": self.legacy, "capabilities": CAPABILITIES, "serverInfo": SERVER_INFO}
         if self.instructions is not None:
             result["instructions"] = self.instructions
         return result
+
+    def call(self, params: dict, meta: dict) -> dict:
+        name, arguments = params.get("name"), params.get("arguments")
+        if not isinstance(name, str):
+            raise RpcError(INVALID_PARAMS, "Invalid params: tools/call needs a tool name")
+        tool = self.tools.get(name)
+        if tool is None:
+            raise RpcError(INVALID_PARAMS, f"Unknown tool: {name}")
+        if arguments is None:
+            arguments = {}  # absent or null: no arguments
+        if not isinstance(arguments, dict):
+            raise RpcError(INVALID_PARAMS, "Invalid params: arguments is an object")
+        return self.outcome(tool, arguments, meta)
 
     @staticmethod
     def outcome(tool: Tool, arguments: dict, meta: dict) -> dict:
@@ -98,12 +152,28 @@ class _Server:
         return result
 
 
+def _lines(source: BinaryIO) -> Iterator[bytes | None]:
+    """Each line of `source` until EOF, or None in place of a line over MAX_LINE, which is skipped without parsing."""
+    while line := source.readline(MAX_LINE + 1):
+        if len(line) <= MAX_LINE or line.endswith(b"\n"):
+            yield line
+            continue
+        while line and not line.endswith(b"\n"):
+            line = source.readline(MAX_LINE)
+        yield None
+
+
 def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: BinaryIO | None = None,
           stdout: BinaryIO | None = None) -> None:
     """Answer MCP requests from stdin on stdout until stdin ends."""
     source = sys.stdin.buffer if stdin is None else stdin
     server = _Server(tools, instructions, sys.stdout.buffer if stdout is None else stdout)
-    for line in iter(source.readline, b""):
-        response = server.handle(line)
+    for line in _lines(source):
+        if line is None:
+            response = _error(None, INVALID_REQUEST, f"Invalid Request: a message is at most {MAX_LINE} bytes")
+        elif line.strip():
+            response = server.handle(line)
+        else:
+            continue  # A blank line carries no message.
         if response is not None:
             server.write(response)

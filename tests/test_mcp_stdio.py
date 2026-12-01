@@ -161,6 +161,87 @@ class ToolFailureTests(unittest.TestCase):
         self.assertEqual(result["content"], [{"type": "text", "text": "opaque failed (TypeError)"}])
 
 
+class ProtocolErrorTests(unittest.TestCase):
+    """Bad input gets the JSON-RPC error the spec names, and the line after it is still served."""
+
+    def answer(self, *lines):
+        """The replies to `lines` sent after a legacy handshake, checking that a final ping is still answered."""
+        replies = exchange(initialize("2025-11-25", mid="init"), *lines, request("last", "ping"))
+        self.assertEqual(replies[0]["id"], "init")
+        self.assertEqual(replies[-1], {"jsonrpc": "2.0", "id": "last", "result": {}})
+        return replies[1:-1]
+
+    def assert_errors(self, replies, expected):
+        self.assertEqual([(r["id"], r["error"]["code"]) for r in replies], expected)
+        for reply in replies:
+            self.assertEqual(reply["jsonrpc"], "2.0")
+            self.assertNotIn("result", reply)
+            self.assertIsInstance(reply["error"]["message"], str)
+
+    def test_malformed_json_is_a_parse_error_with_a_null_id(self):
+        replies = self.answer(b'{"jsonrpc": "2.0", "id": 5,\n', b"\xff\xfe\n", b"[" * 100000 + b"\n")
+        self.assert_errors(replies, [(None, -32700)] * 3)
+
+    def test_a_line_that_is_not_one_request_object_is_an_invalid_request(self):
+        batch = [request(6, "ping"), request(7, "ping")]  # batching left JSON-RPC over MCP in 2025-06-18
+        replies = self.answer(json.dumps(batch).encode() + b"\n", b"[]\n", b"3\n", b'"ping"\n', b"null\n")
+        self.assert_errors(replies, [(None, -32600)] * 5)
+
+    def test_a_bad_envelope_is_an_invalid_request_answered_to_its_id(self):
+        replies = self.answer({"id": 7, "method": "ping"}, {"jsonrpc": "1.0", "id": 8, "method": "ping"},
+                              {"jsonrpc": "2.0", "id": 9}, {"jsonrpc": "2.0", "id": 10, "method": 5},
+                              {"jsonrpc": "2.0", "id": 11, "result": {}}, {"method": "notifications/initialized"})
+        self.assert_errors(replies, [(7, -32600), (8, -32600), (9, -32600), (10, -32600), (11, -32600), (None, -32600)])
+
+    def test_an_id_that_is_not_a_string_or_an_integer_is_an_invalid_request_with_a_null_id(self):
+        replies = self.answer(*({"jsonrpc": "2.0", "id": mid, "method": "ping"} for mid in (None, 1.5, True, [1], {})))
+        self.assert_errors(replies, [(None, -32600)] * 5)
+
+    def test_a_line_over_one_mebibyte_is_refused_unread_and_one_at_the_limit_is_served(self):
+        limit = 1 << 20
+
+        def call(mid, size):
+            base = json.dumps(request(mid, "tools/call", {"name": "echo", "arguments": {"pad": ""}}))
+            return json.dumps(request(mid, "tools/call", {"name": "echo", "arguments": {"pad": "x" * (size - len(base))}}))
+
+        at, over = call("at", limit).encode(), call("over", limit + 1).encode()
+        self.assertEqual((len(at), len(over)), (limit, limit + 1))
+        replies = self.answer(at + b"\n", over + b"\n", b"x" * (3 * limit) + b"\n")
+        self.assertEqual(replies[0]["id"], "at")
+        self.assertEqual(len(replies[0]["result"]["structuredContent"]["arguments"]["pad"]), limit - len(call("at", 0)))
+        self.assert_errors(replies[1:], [(None, -32600)] * 2)
+
+    def test_an_over_long_last_line_without_a_newline_is_refused(self):
+        replies = exchange(initialize("2025-11-25"), b"{" * ((1 << 20) + 1))
+        self.assert_errors(replies[1:], [(None, -32600)])
+
+    def test_an_unknown_method_is_method_not_found(self):
+        replies = self.answer(request(4, "resources/list"), request(5, "notifications/initialized"), request(6, "prompts/get"))
+        self.assert_errors(replies, [(4, -32601), (5, -32601), (6, -32601)])
+
+    def test_invalid_params_are_refused_with_invalid_params(self):
+        replies = self.answer(request(2, "tools/call", {"name": "nope"}), request(3, "tools/call", {}),
+                              request(4, "tools/call", {"name": 5}), request(5, "tools/call", {"name": "echo", "arguments": "x"}),
+                              request(6, "tools/call", {"name": "echo", "arguments": [1]}),
+                              {"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": [1]},
+                              request(8, "tools/call", {"name": "echo", "_meta": "x"}),
+                              request(9, "initialize", {}), request(10, "initialize", {"protocolVersion": 20250618}))
+        self.assert_errors(replies, [(n, -32602) for n in range(2, 11)])
+        self.assertEqual(replies[0]["error"]["message"], "Unknown tool: nope")
+
+    def test_null_arguments_are_no_arguments(self):
+        [reply] = self.answer(request(2, "tools/call", {"name": "echo", "arguments": None}))
+        self.assertEqual(reply["result"]["structuredContent"], {"arguments": {}, "meta": {}})
+
+    def test_a_tool_request_before_initialize_is_invalid_params_and_runs_nothing(self):
+        replies = exchange(request(1, "tools/list"), request(2, "tools/call", {"name": "crash"}), request(3, "ping"))
+        self.assert_errors(replies[:2], [(1, -32602), (2, -32602)])
+        self.assertEqual(replies[2]["result"], {})
+
+    def test_blank_lines_are_skipped(self):
+        self.assertEqual(self.answer(b"\n", b"   \r\n", b"\t\n"), [])
+
+
 @unittest.skipUnless(HAS_SDK, "install the optional [mcp] SDK extra for the conformance tests")
 class SdkConformanceTests(unittest.TestCase):
     """The official SDK client against this stdlib server, as hosts run it: a child process on stdio."""
