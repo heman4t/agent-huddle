@@ -8,7 +8,7 @@ Before investing further in agent-bridge we searched for an existing tool that d
 
 ## Re-check, 2 December 2026
 
-**Scope and method.** We re-checked the four deep-evaluated tools through their repositories, releases and the issues this study cites. We also searched GitHub, PyPI and the web for similar tools the study did not list. The rest of [Everything else found](#everything-else-found) was not re-checked. Nothing was run: the facts come from the GitHub API, release notes, READMEs and web pages. Star counts are as GitHub showed them on 2 December 2026.
+**Scope and method.** We re-checked the four deep-evaluated tools through their repositories, releases and the issues this study cites. We also searched GitHub, PyPI and the web for similar tools the study did not list. The rest of [Everything else found](#everything-else-found) was not re-checked. No rival tool was run: the facts come from the GitHub API, release notes, READMEs and web pages. Star counts are as GitHub showed them on 2 December 2026.
 
 **Verdict unchanged.** None of the four added exclusive seats, a received/running/completed acknowledgement machine or per-message TTL. The issues the study cites for these gaps are still open: agmsg #373 (claim/ack) and #515 (sender provenance), ACC #138 (TTL) and #141 (participant identity), and hcom #198 (a cursor that can lose messages). This verdict covers the four only. Some tools in the list further down have parts of the contract, and each fails it on other grounds.
 
