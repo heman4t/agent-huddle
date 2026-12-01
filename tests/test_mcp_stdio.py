@@ -330,6 +330,37 @@ class ModernEraTests(unittest.TestCase):
             self.assertEqual(replies[current]["result"]["resultType"], "complete")
 
 
+class CancellationTests(unittest.TestCase):
+    """notifications/cancelled: the server sends nothing more for that request; a stale or bad one is ignored."""
+
+    def test_a_cancelled_call_gets_no_answer_even_when_its_handler_finishes(self):
+        release, finished = threading.Event(), []
+
+        def slow(arguments, meta):
+            release.wait(5)
+            finished.append(True)
+            return {"done": True}
+
+        def go(arguments, meta):
+            release.set()
+            return {}
+
+        tools = [Tool("slow", "Wait for go.", {"type": "object"}, slow), Tool("go", "Release slow.", {"type": "object"}, go)]
+        replies = exchange(initialize("2025-11-25"), request(2, "tools/call", {"name": "slow"}),
+                           {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2, "reason": "timeout"}},
+                           request(3, "tools/call", {"name": "go"}),  # read after the cancellation, so slow returns after it
+                           tools=tools)
+        self.assertEqual(sorted(r["id"] for r in replies), [1, 3])
+        self.assertEqual(finished, [True])  # the handler ran to its end; only its answer was dropped
+
+    def test_a_cancellation_for_no_running_call_is_ignored_and_the_id_stays_usable(self):
+        replies = exchange(initialize("2025-11-25"),
+                           *({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params}
+                             for params in ({"requestId": 9}, {"requestId": [9]}, {"requestId": True}, {}, "x")),
+                           request(9, "tools/call", {"name": "echo"}))
+        self.assertEqual(sorted(r["id"] for r in replies), [1, 9])
+
+
 class ShutdownTests(unittest.TestCase):
     """A host ends a stdio server by closing its stdin, then by SIGTERM; Codex never sends SIGKILL. Each must end the
     process within a second even while a tool call runs, so an orphaned adapter never keeps holding a seat."""

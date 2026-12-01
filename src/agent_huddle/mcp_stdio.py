@@ -103,6 +103,8 @@ class _Server:
         self.lock = threading.Lock()  # one writer at a time, so lines never interleave
         self.closed = False  # set when serve() returns: nothing more goes out
         self.workers: list[threading.Thread] = []
+        self.running: set[str | int] = set()  # ids of tool calls not yet answered
+        self.cancelled: set[str | int] = set()  # those of them the client cancelled
 
     def write(self, message: dict) -> None:
         data = json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n"
@@ -116,9 +118,18 @@ class _Server:
                 self.closed = True
 
     def start(self, mid: str | int, job: Callable[[], dict]) -> None:
-        """Run a tool call beside the reader, which stays free to see EOF; it answers when the handler returns."""
+        """Run a tool call beside the reader, which stays free to see EOF; it answers when the handler returns, unless
+        the client cancelled it meanwhile. Python cannot stop a thread, so a cancelled handler still runs to its end."""
         def run() -> None:
-            self.write({"jsonrpc": "2.0", "id": mid, "result": job()})
+            result = job()
+            with self.lock:
+                self.running.discard(mid)
+                if mid in self.cancelled:
+                    self.cancelled.discard(mid)
+                    return
+            self.write({"jsonrpc": "2.0", "id": mid, "result": result})
+        with self.lock:
+            self.running.add(mid)
         worker = threading.Thread(target=run, name=f"mcp-call-{mid}", daemon=True)
         self.workers = [w for w in self.workers if w.is_alive()]
         self.workers.append(worker)
@@ -139,6 +150,7 @@ class _Server:
         if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
             return _error(mid, INVALID_REQUEST, 'Invalid Request: needs "jsonrpc": "2.0" and a method name')
         if "id" not in message:
+            self.notified(method, message.get("params"))
             return None  # A notification: the receiver must not answer.
         try:
             params = message.get("params", {})
@@ -151,6 +163,17 @@ class _Server:
             self.start(mid, answer)
             return None
         return {"jsonrpc": "2.0", "id": mid, "result": answer}
+
+    def notified(self, method: str, params: Any) -> None:
+        """Only a cancellation of a running call matters: its answer is dropped. Any other, and a cancellation that is
+        malformed or names no running call, is ignored, as the cancellation page says."""
+        if method != "notifications/cancelled" or not isinstance(params, dict):
+            return
+        cancelled = params.get("requestId")
+        if isinstance(cancelled, (str, int)) and not isinstance(cancelled, bool):
+            with self.lock:
+                if cancelled in self.running:
+                    self.cancelled.add(cancelled)
 
     def request(self, method: str, params: dict) -> dict | Callable[[], dict]:
         """The result, or for a valid tools/call the job that computes it."""
