@@ -83,7 +83,8 @@ What the command promises, each pinned by a test:
   as `.agent-huddle-kept-...-SKILL.md`, and the row names it.
 - A location that is refused, cannot be read or cannot be written gets a `fail:` or `refuse:` row; every
   other location is still handled, and the command exits 2. A presence check that cannot read a host's
-  directory gives that host `"present": "unknown"` and a `fail:` row.
+  directory gives that host `"present": "unknown"` and a `fail:` row. A receipt that cannot be read fails its
+  location too: only a missing receipt counts as none, so such a copy is neither replaced nor called someone else's.
 - `uninstall --host NAME` keeps a copy that another present host, not named, reads now, and its row names
   that host. When that cannot be checked, the copy is kept, the row says `fail: kept, ...` and the command
   exits 2. Each `agent-huddle` skill directory goes once it is empty; the directories above it stay.

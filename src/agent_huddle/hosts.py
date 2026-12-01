@@ -204,11 +204,18 @@ def _blocked(home, skills):
 
 
 def _recorded(directory):
-    """The hash in a receipt this installer wrote; None when the receipt is missing or is not ours."""
+    """The hash in a receipt this installer wrote; None when the receipt is missing or is not ours.
+
+    One that cannot be read raises: it may be ours, so its location fails rather than being taken for one without.
+    """
     try:
         with (directory / RECEIPT).open("rb") as stream:
-            value = json.loads(stream.read(4096).decode("utf-8"))
-    except (OSError, ValueError, RecursionError):
+            data = stream.read(4096)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
         return None
     digest = value.get("sha256") if isinstance(value, dict) else None
     return digest if isinstance(digest, str) and value == {"package": NAME, "schema": 1, "sha256": digest} else None

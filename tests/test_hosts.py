@@ -617,6 +617,30 @@ class HostsTests(unittest.TestCase):
         self.assertFalse((self.home / SHARED).exists())
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads anywhere")
+    def test_a_receipt_that_cannot_be_read_fails_its_location_and_is_left_as_it_is(self):
+        # Only a missing receipt means there is none: one that cannot be read is neither taken for absent nor replaced.
+        self.roots(".claude", ".codex", ".cursor")
+        hosts.install(self.home)
+        receipt = self.home / SHARED / hosts.RECEIPT
+        before = receipt.read_bytes()
+        receipt.chmod(0)
+        self.addCleanup(receipt.chmod, 0o600)
+        denied = f"[Errno 13] Permission denied: '{receipt}'"
+        for args in (("plan",), ("uninstall", "--yes"), ("install", "--yes")):
+            with self.subTest(command=args):
+                run = self.cli(*args, "--host", "codex", code=2)
+                self.assertEqual(self.actions(json.loads(run.stdout)), {"codex": "fail: " + denied})
+                self.assertEqual(json.loads(run.stderr)["error"], "failed for codex; see each host's action")
+                self.assertEqual(receipt.stat().st_mode & 0o777, 0)
+        # Cursor reads the shared copy first if it is ours, and that cannot be told: Claude Code's copy stays for it.
+        run = self.cli("uninstall", "--yes", "--host", "claude-code", code=2)
+        self.assertEqual(self.actions(json.loads(run.stdout)),
+                         {"claude-code": "fail: kept, since it cannot be checked whether cursor reads it: " + denied})
+        receipt.chmod(0o600)
+        skills = [(self.home / location / "SKILL.md").read_bytes() for location in (SHARED, CLAUDE)]
+        self.assertEqual([receipt.read_bytes(), *skills], [before, hosts.SKILL, hosts.SKILL])
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads anywhere")
     def test_a_presence_check_that_cannot_read_a_root_is_reported_in_its_row_and_the_other_hosts_still_run(self):
         # What a root-owned 0700 ~/.gemini left by `sudo gemini` looks like to its user.
         self.roots(".claude", ".codex", ".gemini")
