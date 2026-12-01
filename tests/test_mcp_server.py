@@ -345,6 +345,18 @@ class TransportTests(unittest.TestCase):
         self.assertAlmostEqual(lifetimes["default"], 86400, places=3)
         self.assertAlmostEqual(lifetimes["short"], 60, places=3)
 
+    def test_a_send_retry_must_repeat_the_lifetime(self):
+        from agent_huddle.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        server = build({**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"})
+        self.call(server, "huddle_join")
+        send = {"recipient_role": "author", "message_id": "one", "body": "hello", "ttl": 60}
+        first = self.call(server, "huddle_send", send)
+        self.assertEqual(self.call(server, "huddle_send", send), first)
+        for ttl in (120, None):
+            with self.subTest(ttl=ttl), self.assertRaisesRegex(ToolError, "duplicate id has different payload"):
+                self.call(server, "huddle_send", {**send, "ttl": ttl})
+
     def test_leave_survives_a_roster_edit_colliding_with_the_held_seat(self):
         from agent_huddle.mcp_server import build
         server = build(self.settings)

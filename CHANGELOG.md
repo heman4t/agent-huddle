@@ -10,6 +10,13 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
   finished (or after a never-claimed message expired), but the record of who set which state and when stays.
   The acknowledgements never held a body. The `retention` field of `init` keeps `removed_acknowledgments`, now
   always 0.
+- A retry with the same message ID must repeat the lifetime too: a different `--ttl` (or MCP `ttl`), or leaving
+  it out when the first send gave one, is refused as `duplicate id has different payload`. An identical retry
+  still returns the stored message.
+- A sender's retry of a message whose body was retired now says how that message ended, for example
+  `message finished (completed) and its body was retired after 24-hour retention; this id cannot be reused`,
+  so a lost reply to a send is not taken for a failed send. Another sender reusing the ID still gets only
+  `message retired after retention; id cannot be reused`.
 
 ## 0.5.0 (2026-12-02)
 

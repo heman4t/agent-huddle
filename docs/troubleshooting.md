@@ -117,10 +117,15 @@ completed, with failed allowed from any open state. Acknowledge `received` befor
 again with a new ID. A queued or received message can still be marked failed.
 
 **`duplicate id has different payload`.** A message ID names one message forever. A retry must repeat the same
-sender, recipient, reply link and body byte for byte; anything new needs a new ID.
+sender, recipient, reply link and body byte for byte, and the same `--ttl` (or leave it out both times);
+anything new needs a new ID.
 
 **`message content retired after 24-hour retention`** or **`message retired after retention; ...`.** The body
 was removed after its retention period. The ID stays reserved.
+
+**`message finished (completed) and its body was retired ...`** (or `finished (failed)`, or `expired
+unclaimed`). Your retry reached a message you sent earlier. It was stored, and it ended as the error says, so do
+not send it again under a new ID unless it expired unclaimed and the work is still wanted.
 
 **`body must contain text and be at most 65536 bytes`.** Send long text in parts, or point to a file in the
 project instead of pasting it.

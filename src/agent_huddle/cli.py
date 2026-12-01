@@ -29,6 +29,8 @@ TRANSITIONS = {
 }
 ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 RETENTION_SECONDS = 86400
+# The states a retired message can have, as a retry is told how it ended.
+RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (failed)", "queued": "expired unclaimed"}
 
 
 @dataclass(frozen=True)
@@ -212,9 +214,15 @@ class Mailbox(ChannelStore):
             if row is not None:
                 existing = Message(*row)
                 if not existing.body:
+                    # The sender's own retry learns its message landed and how it ended; anyone else only that the ID is taken.
+                    if existing.sender == args.sender and existing.state in RETIRED_OUTCOMES:
+                        raise ProtocolError(f"message {RETIRED_OUTCOMES[existing.state]} and its body was retired "
+                                            "after 24-hour retention; this id cannot be reused")
                     raise ProtocolError("message retired after retention; id cannot be reused")
-                if (existing.sender, existing.recipient, existing.reply_to, existing.body) != (
-                    args.sender, args.recipient, args.reply_to, args.body
+                # The lifetime is part of the payload. The stored expiry is created_at + ttl computed once,
+                # so the same ttl gives the same float again.
+                if (existing.sender, existing.recipient, existing.reply_to, existing.body, existing.expires_at) != (
+                    args.sender, args.recipient, args.reply_to, args.body, existing.created_at + ttl
                 ):
                     raise ProtocolError("duplicate id has different payload")
                 return existing

@@ -179,8 +179,9 @@ the actual outcome. A plain reply that needs no work still goes received, runnin
 Sending a message, a notice, `watch` or reading the inbox changes no state. Acknowledging never runs anything:
 whether a message's request is authorized is for the owner to say, not the message.
 
-Retries are safe: sending again with the same ID and the same payload returns the stored message, and
-repeating an acknowledgement is harmless. A message ID cannot be reused for different content.
+Retries are safe: sending again with the same ID and the same payload (sender, recipient, reply link, body and
+lifetime) returns the stored message, and repeating an acknowledgement is harmless. A message ID cannot be
+reused for different content.
 
 ## Message lifetime
 

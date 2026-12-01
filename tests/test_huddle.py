@@ -72,6 +72,45 @@ class HuddleTests(unittest.TestCase):
                      "claude", "--id", "one", "--body", "changed", ok=False)
         self.assertEqual(len(self.run_cli("inbox", "--project", "demo", "--agent", "claude")), 1)
 
+    def test_a_retry_with_a_different_lifetime_is_a_different_payload(self):
+        changed = "duplicate id has different payload"
+        short = self.send("short", ttl="60")
+        self.assertEqual(self.send("short", ttl="60"), short)
+        default = self.send("default")
+        self.assertEqual(self.send("default"), default)
+        self.assertEqual(self.send("default", ttl="86400"), default)  # the default is the maximum, said or not
+        self.assertEqual(self.send("fraction", ttl="0.1"), self.send("fraction", ttl="0.1"))
+        for ident, ttl in (("short", "120"), ("short", None), ("default", "3600"), ("fraction", "0.2")):
+            with self.subTest(ident=ident, ttl=ttl):
+                options = ["--ttl", ttl] if ttl else []
+                result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                                      "--id", ident, "--body", "hello", *options, ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], changed)
+        stored = self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "short")
+        self.assertEqual(stored["expires_at"], short["expires_at"])
+
+    def test_a_retry_of_a_retired_message_says_how_it_ended(self):
+        for ident in ("done", "error", "ignored"):
+            self.send(ident)
+        self.finish("done")
+        self.finish("error", "failed")
+        for ident in ("done", "error"):
+            self.age(ident, 86401)
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET expires_at = ? WHERE message_id = 'ignored'", (time.time() - 86401,))
+        self.run_cli("init")
+        retired = "its body was retired after 24-hour retention; this id cannot be reused"
+        for ident, ended in (("done", "finished (completed)"), ("error", "finished (failed)"),
+                             ("ignored", "expired unclaimed")):
+            with self.subTest(ident=ident):
+                result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                                      "--id", ident, "--body", "hello", ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], f"message {ended} and {retired}")
+        # Another sender's ID is not its message: it learns only that the ID is taken, not how that message ended.
+        result = self.run_cli("send", "--project", "demo", "--sender", "gemini", "--recipient", "claude",
+                              "--id", "done", "--body", "hello", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"], "message retired after retention; id cannot be reused")
+
     def body_file(self, data, name="body.txt"):
         path = pathlib.Path(self.tmp.name) / name
         path.write_bytes(data)
