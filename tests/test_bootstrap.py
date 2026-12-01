@@ -1032,6 +1032,32 @@ class BootstrapTests(unittest.TestCase):
                                  f"[Errno 13] Permission denied: '{repo.resolve() / '.agents' / 'skills'}'")
                 self.assertEqual(os.listdir(repo), [".agents"])  # Neither team.json nor join.py was published.
 
+    def test_a_file_where_a_binding_folder_belongs_stops_the_bind_before_team_bind(self):
+        # Below a file lstat() fails with NotADirectoryError, which _mode() reads as nothing there: preflight passed,
+        # team-bind published team.json, join.py was written, and only the skill's folder could not be made.
+        bootstrap = self.module()
+        real = bootstrap.run
+        for folder in (".agents", ".agents/skills/agent-huddle", ".agent-huddle"):
+            with self.subTest(folder=folder):
+                repo = self.work / "projects" / folder.replace("/", "-").lstrip(".")
+                (repo / folder).parent.mkdir(parents=True)
+                (repo / folder).write_text("mine\n", encoding="utf-8")
+                argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail),
+                        "--project", "demo", "--agent", "writer", "--agents", "writer", "reader",
+                        "--bind-workspace", str(repo)]
+                commands = []
+                with patch.object(sys, "argv", argv), \
+                        patch.object(bootstrap, "run", lambda argv: commands.append(argv) or real(argv)), \
+                        redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(bootstrap.main(), 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(json.loads(err.getvalue())["error"],
+                                 f"workspace binding collision: {repo.resolve() / folder} is not a directory")
+                self.assertNotIn("team-bind", [part for argv in commands for part in argv])
+                # Neither team.json nor join.py was published, and the file is as it was.
+                self.assertEqual(os.listdir(repo), [folder.split("/")[0]])
+                self.assertEqual((repo / folder).read_text(encoding="utf-8"), "mine\n")
+
     def test_a_reused_runtime_or_mailbox_entry_that_cannot_be_examined_is_the_error_on_every_python(self):
         # Each of these can predate the run, and from Python 3.14 is_file() and exists() answer False to any OSError:
         # an unsearchable installed package read as "differs from wheel", an installed file that cannot be examined

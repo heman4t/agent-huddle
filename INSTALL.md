@@ -153,8 +153,8 @@ It writes, inside the workspace only:
 
 If the roster uses role names instead of host names, map each host with `--alias HOST=ROLE`, for
 example `--agents builder reviewer --agent builder --alias claude=builder --alias codex=reviewer`.
-A file of the same name with other content stops the run before anything is bound. Binding does
-not join a seat.
+A file of the same name with other content, or anything but a folder where one of these folders
+belongs, stops the run before anything is bound. Binding does not join a seat.
 
 ## 6. Join
 

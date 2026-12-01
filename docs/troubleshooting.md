@@ -140,6 +140,10 @@ file where bootstrap writes one: an edited launcher or project skill (an edited 
 instructions file whose marked join block was changed, or a file another program saved there while bootstrap
 ran. Compare it with what you want to keep, move your changes elsewhere, remove the file, and run bootstrap again.
 
+**`workspace binding collision: PATH is not a directory`.** Something other than a folder, such as a file, has the
+name of a folder bootstrap writes into: `.agent-huddle`, `.agents`, `.agents/skills` or
+`.agents/skills/agent-huddle`. Nothing was bound. Move it elsewhere and run bootstrap again.
+
 **A run that was killed, or a file system without hard links.** Bootstrap writes each new file whole under a
 temporary name beside it, `NAME.<random>.tmp`, then links it to its name (on Windows, renames it), which never
 replaces a file and never leaves part of one. A run killed at that moment can leave the temporary file behind: it

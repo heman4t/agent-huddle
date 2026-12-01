@@ -410,10 +410,15 @@ CLAUDE_IMPORT = b"@AGENTS.md"
 
 def local_path(workspace, relative):
     path = workspace
-    for part in Path(relative).parts:
+    parts = Path(relative).parts
+    for depth, part in enumerate(parts, 1):
         path = path / part
-        if stat.S_ISLNK(_mode(path)):  # an entry that cannot be examined raises here, before team-bind
+        mode = _mode(path)  # an entry that cannot be examined raises here, before team-bind
+        if stat.S_ISLNK(mode):
             raise SetupError(f"workspace binding refuses symlink: {path}")
+        # Below anything but a folder every entry reads as absent (NotADirectoryError), so name it here.
+        if mode and depth < len(parts) and not stat.S_ISDIR(mode):
+            raise SetupError(f"workspace binding collision: {path} is not a directory")
     return path
 
 
