@@ -15,7 +15,8 @@ How to run the CLI:
 - **Output.** A successful command prints one JSON line on stdout and exits 0. The exceptions:
   `notices --text` prints one plain line or nothing; `watch` prints one JSON line per notice;
   `hosts`, `bootstrap.py` and `--help` print their own formats. Non-ASCII text is escaped when stdout is not
-  UTF-8.
+  UTF-8. DEL, the C1 controls (NEL among them) and U+2028 and U+2029 are always escaped, so a JSON line stays
+  one line for any line reader, whatever a message body holds.
 - **Errors.** A refused or failed command prints one line `{"error": "..."}` on stderr and exits 2. The
   `team-join` stop line also has `notice` and `candidates`. Ctrl-C exits 130. `watch` exits 3 when it timed
   out without a notice. A bad option is argparse's usage message and exit 2.

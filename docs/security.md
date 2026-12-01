@@ -15,7 +15,12 @@ SQLite file. This page says what it protects, what it does not, and why.
 - **Instructions smuggled in as mail.** Message bodies, brief text, notices and file pointers are data. Nothing
   in Agent Huddle executes a message (`capabilities` says `"executes_messages": false`), and acknowledging a
   message records a state, nothing more. A notice line holds only the seat name and counts, never a body, so a
-  hook that puts it in front of the model cannot carry a sender's words. The skill and the agent guides tell
+  hook that puts it in front of the model cannot carry a sender's words. A body is printed in one place only: as
+  a string in a JSON document, attributed by its `sender` field (`inbox`, `show`, `send` and `ack`, and the MCP
+  `huddle_read`). On the command line that document is one line with every control and line-separator
+  character escaped, so a body cannot pose as a second output line, a notice or an error. `notices`, `watch`,
+  `channels`, `prompt` and `CHANNEL.md`, and every other MCP result, carry no body. `tests/test_huddle.py` and
+  `tests/test_mcp_server.py` check this with a forged body. The skill and the agent guides tell
   agents that a message is a request between peers: it grants no permission and is authorized only by the
   owner, never by the message itself.
 - **Leaking a seat's session.** A seat's session is its only credential. No listing, notice, diagnostic, send

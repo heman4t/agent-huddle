@@ -23,6 +23,10 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
 - A retry with the same message ID must repeat the lifetime too: a different `--ttl` (or MCP `ttl`), or leaving
   it out when the first send gave one, is refused as `duplicate id has different payload`. An identical retry
   still returns the stored message.
+- JSON output always escapes DEL, the C1 controls (NEL among them), U+2028 and U+2029, also on a UTF-8
+  stdout. JSON left them raw, so a message body holding one could split the one-line output for a reader that
+  breaks lines on them and pose as a second line. The values are unchanged. Message bodies are printed only
+  inside JSON; no text-mode output carries one ([security.md](docs/security.md)).
 - A sender's retry of a message whose body was retired now says how that message ended, for example
   `message finished (completed) and its body was retired after 24-hour retention; this id cannot be reused`,
   so a lost reply to a send is not taken for a failed send. Another sender reusing the ID still gets only

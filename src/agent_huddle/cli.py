@@ -333,6 +333,11 @@ class Mailbox(ChannelStore):
             original = self._acknowledge(original, reply.sender, state, now)
 
 
+# What readable JSON leaves raw that line readers and terminals act on: DEL, the C1 controls (NEL among them)
+# and the Unicode line and paragraph separators. Outside its strings JSON is ASCII, so escaping them changes no value.
+RAW_BREAKS = re.compile("[\x7f-\x9f  ]")
+
+
 def emit(value) -> None:
     # Output follows committed writes, so it must not fail on encoding: readable
     # UTF-8 only on a UTF-8 stream, lossless JSON escapes everywhere else.
@@ -340,7 +345,9 @@ def emit(value) -> None:
         readable = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name == "utf-8"
     except LookupError:
         readable = False
-    print(json.dumps(value, ensure_ascii=not readable), flush=True)
+    # A peer body is printed only here, inside one JSON line that no line splitter or terminal can break.
+    text = RAW_BREAKS.sub(lambda match: f"\\u{ord(match.group()):04x}", json.dumps(value, ensure_ascii=not readable))
+    print(text, flush=True)
 
 
 def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
