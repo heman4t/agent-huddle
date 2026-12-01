@@ -61,7 +61,7 @@ The walk stops at the first folder that holds `.git` (a repository or worktree b
 stops below a folder that another account owns or that others may write, and it refuses a binding, a marker
 folder or a mailbox owned by another account. A symlink anywhere in the path is refused (the macOS `/tmp` and
 `/var` aliases are allowed). It never looks in other repositories or searches the disk for mailboxes. The home
-folder and the filesystem root cannot be bound.
+folder, however its name is spelled, and the filesystem root cannot be bound.
 
 **Linked git worktrees.** A worktree made with `git worktree add` has no `.agent-huddle/` of its own, since
 that folder is untracked. When the worktree has no binding, discovery reads its `.git` file and the main
@@ -77,9 +77,9 @@ worktree binds that worktree.
 
 A worktree has no launcher of its own either. From inside the worktree, run the main checkout's
 `.agent-huddle/join.py` by its path: it joins the main checkout's team, and because the current directory lies
-in a linked worktree of that checkout, it routes by the worktree's brief. The back
-link is compared as the operating system spells the path, so a worktree reached under another spelling (letter
-case on a case-insensitive disk, say) is refused until `git worktree repair` is run from that spelling.
+in a linked worktree of that checkout, it routes by the worktree's brief. Each link is compared by the folder it
+names, not by its text, so a checkout or worktree reached under another spelling (letter case on a
+case-insensitive disk, say) is the same one; only the `.git` name git writes must match exactly.
 
 ## The brief and routes
 

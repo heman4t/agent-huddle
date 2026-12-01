@@ -40,9 +40,11 @@ def brief_directory(registration: dict) -> Path | None:
     if "via_worktree" not in registration:
         return directory
     linked = linked_worktree(Path(registration["via_worktree"]))  # the pointer discover() followed, read again
-    if linked is None or not directory.is_relative_to(linked[1]):
+    # By identity: the bound directory may be spelled unlike git's record of the main checkout (MAIN/ for main/).
+    parts = None if linked is None else _stored_below(linked[1], directory)
+    if parts is None:
         raise ProtocolError(f"linked worktree changed since discovery: {registration['via_worktree']}")
-    return linked[0] / directory.relative_to(linked[1])
+    return linked[0].joinpath(*parts)
 
 
 def _fields(value, name, required, optional=()) -> dict:
@@ -229,7 +231,13 @@ def _stored(parent: Path, typed: str) -> str:
 
 
 def below(directory: Path, location: Path) -> tuple[str, ...] | None:
-    """location's segments below directory, each as its folder stores it, in Unicode NFC; None when not inside.
+    """location's segments below directory, each as its folder stores it, in Unicode NFC; None when not inside."""
+    parts = _stored_below(directory, location)
+    return None if parts is None else tuple(unicodedata.normalize("NFC", part) for part in parts)
+
+
+def _stored_below(directory: Path, location: Path) -> list[str] | None:
+    """location's segments below directory, each exactly as its folder stores it; None when not inside.
 
     macOS and Windows open a name in any letter case, and macOS in any Unicode form, so neither path's text says
     where it is: directory is found among location's parents by identity, and each name below by its entry.
@@ -248,7 +256,7 @@ def below(directory: Path, location: Path) -> tuple[str, ...] | None:
     for typed in where.parts[len(where.parts) - depth:]:
         parts.append(_stored(above, typed))
         above = above / parts[-1]
-    return tuple(unicodedata.normalize("NFC", part) for part in parts)
+    return parts
 
 
 def routed(found: dict, directory: Path | None, location: Path | None) -> list[tuple[str, str]]:
