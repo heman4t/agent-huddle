@@ -77,6 +77,10 @@ What the command promises, each pinned by a test:
   left byte for byte. Its own copy that you edited is refused as "changed since it was installed".
 - `install` is idempotent and replaces only a file whose bytes still match its receipt, which is how a later
   release replaces this one's text. `uninstall` removes a file only while it still matches its receipt.
+  Both check the copy they have just taken aside with one rename, so an edit saved after the plan was made goes
+  back in place and its row says "changed since it was installed"; a file saved there meanwhile is never
+  overwritten. If a new `SKILL.md` was saved before an edited copy could go back, the edited copy stays beside it
+  as `.agent-huddle-kept-...-SKILL.md`, and the row names it.
 - A location that is refused, cannot be read or cannot be written gets a `fail:` or `refuse:` row; every
   other location is still handled, and the command exits 2. A presence check that cannot read a host's
   directory gives that host `"present": "unknown"` and a `fail:` row.

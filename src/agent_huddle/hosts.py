@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
 import tempfile
 
@@ -20,6 +21,9 @@ RECEIPT = ".agent-huddle-receipt.json"
 # Prefix of the file each write stages beside its target. One that a killed run left behind is ours: classification
 # ignores it, and the next install or uninstall deletes it.
 STAGING = ".agent-huddle-staging-"
+# Prefix of the name a SKILL.md is taken aside under while its bytes are checked. A changed copy that cannot go back
+# stays under it. Never STAGING: leftovers are deleted, and this may be the owner's edit.
+KEPT = ".agent-huddle-kept-"
 UNRELATED = "refuse: an unrelated skill of the same name is there"
 
 # The single source of the skill text; plugins/agent-huddle/skills/agent-huddle/SKILL.md is a byte-identical copy.
@@ -289,7 +293,52 @@ def _uninstall_action(home, skills):
         return f"fail: {error}"
 
 
-def _write(home, file, data):
+def _restore(aside, file):
+    """Put a copy taken aside back, never over a file saved there meanwhile; where the copy is now."""
+    try:
+        os.link(aside, file)
+    except FileExistsError:
+        return aside
+    os.unlink(aside)
+    return file
+
+
+def _swap(file, digests, staged=None):
+    """Remove the file, or with `staged` link that in its place, only while its bytes hash to one of `digests`.
+
+    The bytes checked are the ones a single rename took aside, so an edit saved after any earlier check goes back, and
+    a file saved in the place meanwhile is never overwritten. None when done; otherwise where the copy found there is
+    now: the file, or the name it stays under when a new file took its place first.
+    """
+    aside = file.with_name(f"{KEPT}{secrets.token_hex(8)}-{file.name}")
+    try:
+        os.rename(file, aside)
+    except FileNotFoundError:  # Nothing there to check.
+        aside = None
+    if aside is not None:
+        try:
+            ours = _digest(_head(aside)) in digests
+        except OSError:
+            _restore(aside, file)
+            raise
+        if not ours:
+            return _restore(aside, file)
+        os.unlink(aside)
+    if staged is not None:
+        try:
+            os.link(staged, file)
+        except FileExistsError:
+            return file
+    return None
+
+
+def _left(action, file, left):
+    """The row for a copy found changed and left: where it stays, when a new file took its place."""
+    return action if left == file else f"{action}; that copy is kept as {left}: a new SKILL.md was saved in its place"
+
+
+def _write(home, file, data, digests=None):
+    """Write through a copy staged beside the file: over whatever is there, or with `digests` only as _swap allows."""
     directory = home
     for part in file.parent.relative_to(home).parts:
         directory = directory / part
@@ -299,7 +348,10 @@ def _write(home, file, data):
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
+        if digests is not None:
+            return _swap(file, digests, staged)
         os.replace(staged, file)
+        return None
     finally:
         Path(staged).unlink(missing_ok=True)
 
@@ -329,22 +381,30 @@ def plan(home: Path, names=None, command: str = "plan") -> dict:
 
 def install(home: Path, names=None) -> dict:
     result = plan(home, names, "install")
-    written, failed = [], {}
+    written, outcome = [], {}
     for row in result["hosts"]:
         file = Path(row["skill_file"])
         if row["action"] not in ("install", "update"):  # Absent, unknown, refused or unreadable: nothing to write.
             continue
-        if str(file) in failed:  # Another host's row for this location already failed.
-            row["action"] = failed[str(file)]
+        if str(file) in outcome:  # Another host's row for this location was already refused or failed.
+            row["action"] = outcome[str(file)]
         elif str(file) not in written:
             try:
-                _write(home, file, SKILL)  # The skill first: our exact text without a receipt is completed by a rerun.
-                receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
-                _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
-                for leftover in _leftovers(file.parent):
-                    leftover.unlink(missing_ok=True)
+                # What is replaced must match the receipt now, or be our exact text, whatever the plan saw.
+                recorded = _recorded(file.parent)
+                # The skill first: our exact text without a receipt is completed by a rerun.
+                left = _write(home, file, SKILL, (_digest(SKILL), recorded))
+                if left is None:
+                    receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
+                    _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
+                    for leftover in _leftovers(file.parent):
+                        leftover.unlink(missing_ok=True)
             except OSError as error:  # Reported in its row; the other locations are still installed.
-                row["action"] = failed[str(file)] = f"fail: {error}"
+                row["action"] = outcome[str(file)] = f"fail: {error}"
+                continue
+            if left is not None:  # Saved there after the plan was made: it stays.
+                action = "refuse: changed since it was installed" if recorded else UNRELATED
+                row["action"] = outcome[str(file)] = _left(action, file, left)
                 continue
             written.append(str(file))
     return {**result, "applied": True, "written": written}
@@ -365,17 +425,24 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
             action = _kept(home, skills, selected)
         rows.append({"host": host, "action": action, "skill_file": str(home / skills / NAME / "SKILL.md"),
                      "location_serves": _readers(skills)})
-    removed, failed = [], {}
+    removed, outcome = [], {}
     for row in rows if remove else ():
         file = Path(row["skill_file"])
-        if row["action"] == "remove" and str(file) in failed:  # Another host's row for this location already failed.
-            row["action"] = failed[str(file)]
+        if row["action"] == "remove" and str(file) in outcome:  # Another host's row for it was kept or failed.
+            row["action"] = outcome[str(file)]
         elif row["action"] == "remove" and str(file) not in removed:
             try:
-                for path in (file, file.with_name(RECEIPT), *_leftovers(file.parent)):
-                    path.unlink(missing_ok=True)
+                recorded = _recorded(file.parent)  # What is removed must match the receipt now.
+                left = _swap(file, (recorded,))
+                if left is None:
+                    for path in (file.with_name(RECEIPT), *_leftovers(file.parent)):
+                        path.unlink(missing_ok=True)
             except OSError as error:  # Reported in its row; the other locations are still removed.
-                row["action"] = failed[str(file)] = f"fail: {error}"
+                row["action"] = outcome[str(file)] = f"fail: {error}"
+                continue
+            if left is not None:  # Saved there after it was checked: it stays.
+                action = "keep: changed since it was installed" if recorded else "keep: not installed by agent-huddle"
+                row["action"] = outcome[str(file)] = _left(action, file, left)
                 continue
             try:
                 file.parent.rmdir()
