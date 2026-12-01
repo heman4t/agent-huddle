@@ -71,7 +71,10 @@ agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id I
   the same channel.
 - `--ttl SECONDS` is the lifetime, more than 0 and at most 86,400, the default.
 
-Sender and recipient must differ and be on the same channel. Prints the stored message.
+Sender and recipient must differ and be on the same channel. Prints the stored message and `recipient_seat`:
+`held` when a session holds the recipient's seat, `vacant` when none does (the message waits until a chat
+joins that seat and reads it), or `not_a_seat` when the recipient is a base agent. It is the state at the
+moment of the send or retry, never the holder's session.
 
 ### `agent-huddle inbox`
 

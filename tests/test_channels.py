@@ -65,6 +65,22 @@ class ChannelTests(unittest.TestCase):
                          {"artist-design": False, "builder-design": True, "reviewer-design": False})
         self.assertTrue(all("session" not in r for r in rows))
 
+    def test_send_says_whether_a_session_holds_the_recipient_seat(self):
+        self.join("builder", "design", "builder-session")
+        vacant = self.send("one", "builder-design", "reviewer-design", "--session", "builder-session")
+        self.assertEqual(vacant["recipient_seat"], "vacant")
+        stored = self.cli("show", "--project", "demo", "--agent", "builder-design", "--id", "one")
+        self.assertEqual({k: v for k, v in vacant.items() if k != "recipient_seat"}, stored)  # additive only
+        self.join("reviewer", "design", "reviewer-session")
+        retry = self.send("one", "builder-design", "reviewer-design", "--session", "builder-session")
+        self.assertEqual(retry, {**vacant, "recipient_seat": "held"})  # a retry tells the state now
+        self.join("reviewer", "design", "reviewer-session", cmd="leave")
+        self.assertEqual(self.send("two", "builder-design", "reviewer-design", "--session", "builder-session")
+                         ["recipient_seat"], "vacant")
+        # A base agent has no seat to hold: its mailbox is read without joining.
+        self.assertEqual(self.send("base", "builder", "reviewer")["recipient_seat"], "not_a_seat")
+        self.assertNotIn("reviewer-session", json.dumps(retry))
+
     def test_dynamic_seats_bind_writes_to_session_and_isolate_channels(self):
         self.join("builder", "topic-1", "a")
         self.join("builder", "topic-1", "a")

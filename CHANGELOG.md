@@ -4,6 +4,12 @@
 
 The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
 
+**Added**
+
+- `send` and the MCP `huddle_send` report `recipient_seat`: `held` when a chat holds the recipient's seat,
+  `vacant` when none does, `not_a_seat` for a base agent. A sender can tell "nobody is there" from "not read
+  yet". The other fields are unchanged.
+
 **Changed**
 
 - Retention keeps a retired message's acknowledgements. It still clears the body 24 hours after the message

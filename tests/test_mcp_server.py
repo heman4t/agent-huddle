@@ -345,6 +345,19 @@ class TransportTests(unittest.TestCase):
         self.assertAlmostEqual(lifetimes["default"], 86400, places=3)
         self.assertAlmostEqual(lifetimes["short"], 60, places=3)
 
+    def test_send_says_whether_a_session_holds_the_recipient_seat(self):
+        from agent_huddle.mcp_server import build
+        send = {**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"}
+        reviewer = build(send)
+        author = build({**send, "HUDDLE_AGENT": "author", "HUDDLE_SESSION": "author-chat"})
+        self.call(reviewer, "huddle_join")
+        message = {"recipient_role": "author", "message_id": "one", "body": "hello"}
+        self.assertEqual(self.call(reviewer, "huddle_send", message),
+                         {"message_id": "one", "state": "queued", "recipient": "author-work", "recipient_seat": "vacant"})
+        self.call(author, "huddle_join")
+        self.assertEqual(self.call(reviewer, "huddle_send", message)["recipient_seat"], "held")
+        self.assertEqual(self.call(reviewer, "huddle_send", {**message, "message_id": "two"})["recipient_seat"], "held")
+
     def test_a_send_retry_must_repeat_the_lifetime(self):
         from agent_huddle.mcp_server import build
         from mcp.server.mcpserver.exceptions import ToolError

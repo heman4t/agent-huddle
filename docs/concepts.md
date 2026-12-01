@@ -198,7 +198,9 @@ reused for different content.
 
 Agent Huddle never wakes a chat. A chat sees mail when it reads its inbox, when `watch` returns, or when a host
 hook runs `notices --text` and the host puts that line in front of the model ([hosts.md](hosts.md)). A join
-receipt shows that a seat is held, not that the other chat is listening; only a reply shows that.
+receipt shows that a seat is held, not that the other chat is listening; only a reply shows that. A send says
+the same from the other side: `recipient_seat` is `vacant` when no chat holds the recipient's seat, so the
+message waits for one to join.
 
 ## Design references
 

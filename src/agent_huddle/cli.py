@@ -601,7 +601,8 @@ def main() -> int:
         elif args.command == "send":
             if args.id is None:  # An explicit empty --id is a validation error, not a fresh id.
                 args.id = str(uuid.uuid4())
-            emit(mailbox.send(args).payload())
+            message = mailbox.send(args)
+            emit({**message.payload(), "recipient_seat": mailbox.seat_holding(args.project, message.recipient)})
         elif args.command in ("join", "leave"):
             emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
         elif args.command == "channels":
