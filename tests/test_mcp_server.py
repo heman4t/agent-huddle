@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -182,6 +183,31 @@ class TransportTests(unittest.TestCase):
             self.assertIn("reference data", described[name])
             self.assertNotIn("owner's", described[name])  # nothing checks who wrote the brief
             self.assertNotIn("\n", described[name])
+
+    def test_the_read_only_tools_are_those_security_says_may_add_sqlite_sidecars_to_a_wal_mailbox(self):
+        from agent_huddle.mcp_server import build
+        self.brief()  # huddle_info opens the mailbox only to show a brief's live roster
+        server = build({**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"})  # every tool, huddle_send too
+        read_only = {tool.name for tool in asyncio.run(server.list_tools()) if tool.annotations.read_only_hint}
+        security = (SRC.parent / "docs" / "security.md").read_text(encoding="utf-8")
+        adapter = security.split("## The optional MCP adapter", 1)[1].split("\n## ", 1)[0]
+        (passage,) = [item for item in adapter.split("\n- ") if "`-wal`" in item]
+        self.assertEqual(set(re.findall(r"`(huddle_\w+)`", passage)), read_only)
+        self.call(server, "huddle_join")
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:  # an operator's switch; no command does it
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        for name in sorted(read_only):
+            with self.subTest(name):
+                with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
+                    db.execute("PRAGMA user_version")  # closing the last read-write connection removes the sidecars
+                before = {path.name: path.read_bytes() for path in self.root.iterdir()}
+                self.call(server, name, {"message_id": "own"} if name == "huddle_read" else None)
+                after = {path.name: path.read_bytes() for path in self.root.iterdir()}
+                self.assertEqual(sorted(after.keys() - before.keys()), ["mailbox.sqlite3-shm", "mailbox.sqlite3-wal"])
+                self.assertEqual({key: after[key] for key in before}, before, "a read-only tool changed a file")
 
     def test_join_routes_by_the_configured_workspace_only_to_an_approved_channel(self):
         from agent_huddle.mcp_server import build

@@ -93,6 +93,9 @@ The adapter is an extra (`pip install 'agent_huddle-…whl[mcp]'`), not part of 
   loopback address and refuses any request with an `Origin` header, so requests from a browser page are refused. Its token is
   one per process, not a multi-user authorization service. Do not expose it beyond the machine; for remote
   access put an authenticating gateway in front, as [PROVIDERS.md](../PROVIDERS.md) describes.
+- `huddle_info`, `huddle_doctor`, `huddle_inbox` and `huddle_read` are marked read-only (`readOnlyHint`) and open
+  the mailbox over a read-only connection. As for `doctor`, on a WAL-mode mailbox each of them may cause SQLite to
+  create its `-wal`/`-shm` files, which that connection cannot remove. The other tools write the mailbox.
 
 A static MCP registration is a static identity: a host that reuses one server for every chat gives them all the
 same session. See [PROVIDERS.md](../PROVIDERS.md).
