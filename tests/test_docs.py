@@ -84,6 +84,22 @@ class DocumentTests(unittest.TestCase):
         for line in shown:
             self.assertIn(line, run.stdout.splitlines())
 
+    def test_the_quickstart_makes_a_git_repository_only_of_its_own_throwaway_folder(self):
+        # Pasted for a real project that is not under Git, `git init` would make it a repository: the demo folder is
+        # a throwaway one, and both documents say what happens in a real project instead.
+        (quickstart,) = blocks(ROOT / "README.md", "quickstart")
+        self.assertEqual([line for line in quickstart.splitlines() if "git init" in line], ["git init -q ~/code/demo"])
+        needed = ("A real project is usually a Git checkout already",
+                  "asks you to confirm the launcher before running it")
+        for document in (ROOT / "README.md", ROOT / "docs" / "tutorial.md"):
+            text = " ".join(document.read_text(encoding="utf-8").split())
+            with self.subTest(document=document.name):
+                self.assertEqual([phrase for phrase in needed if phrase not in text], [])
+                self.assertEqual(re.findall(r"(?i)\bstand(?:s|ing)? (?:in )?for your project", text), [])
+        intro = (ROOT / "README.md").read_text(encoding="utf-8").split("<!-- test: quickstart start -->")[0]
+        self.assertTrue("throwaway demo folder, `~/code/demo`" in " ".join(intro.split()),
+                        "the quickstart does not introduce its folder as a throwaway demo folder")
+
     def test_the_command_reference_shows_every_command_and_option_of_the_real_help(self):
         from agent_huddle.cli import parser
         reference = (ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
