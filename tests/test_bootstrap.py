@@ -1038,7 +1038,8 @@ class BootstrapTests(unittest.TestCase):
         args = ("--bind-workspace", str(repo), "--add-agent-guidance")
         binding = self.call(*args)["workspace_binding"]
         self.assertEqual(binding["leftover_files"], [str(repo.resolve() / relative) for relative in left])
-        self.assertEqual(binding["leftover_note"], "left by an interrupted bind; delete them once no bind is running")
+        self.assertEqual(binding["leftover_note"], "staged files that may belong to an active or interrupted bind;"
+                                                   " delete them once no bind is running")
         for relative in left + lookalikes:
             self.assertEqual((repo / relative).read_bytes(), b"staged\n", relative)
         for relative in left:

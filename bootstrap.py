@@ -682,7 +682,8 @@ def bind_workspace(prefix, options, args, workspace):
         binding["claude_skill_note"] = claude_note
     if left:
         binding["leftover_files"] = left
-        binding["leftover_note"] = "left by an interrupted bind; delete them once no bind is running"
+        binding["leftover_note"] = ("staged files that may belong to an active or interrupted bind;"
+                                    " delete them once no bind is running")
     return binding
 
 

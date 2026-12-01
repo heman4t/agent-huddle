@@ -168,7 +168,8 @@ hidden temporary name beside it, `.NAME.agent-huddle-<random>.tmp`, then links i
 it), which never replaces a file and never leaves part of one. A run killed at that moment can leave the temporary
 file behind, after the link a second name for the same file that `git add -A` would pick up. Bootstrap removes only
 the temporary file its own run made, since another bind may be writing one beside the same file. Instead, the next
-bind lists each one it finds in `leftover_files`, with a `leftover_note`: delete them once no bind is running.
+bind lists each one it finds in `leftover_files`, with a `leftover_note`: such a file may belong to an active or an
+interrupted bind, so delete them once no bind is running.
 A folder on a file system without hard links (some network shares, FAT and exFAT drives) cannot publish that way.
 On a first bind there, `team-bind` creates `.agent-huddle/team.json` in place instead, and bootstrap every other
 new file but one; creating a file in place never replaces a file either. The one is the optional Claude Code copy:
