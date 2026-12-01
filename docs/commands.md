@@ -196,8 +196,10 @@ agent-huddle --root ROOT team-bind --project P [--workspace DIR] [--default-chan
 Writes `DIR/.agent-huddle/team.json` (default: the current directory), which names the mailbox root, the
 project, an optional default channel and provider aliases. `--alias codex=reviewer` lets a chat that says
 `--agent codex` join as the base role `reviewer`. The home directory and the filesystem root cannot be
-bound, a symlink in the path is refused, and a different existing binding is never overwritten.
-`bootstrap.py --bind-workspace` runs this for you and adds the launcher and the skill.
+bound, a symlink in the path is refused, and a different existing binding is never overwritten. The folder
+bound is the first, from DIR upward, that holds `.agent-huddle/team.json`, the launcher `.agent-huddle/join.py`
+or `.git`; without one, DIR itself. `bootstrap.py --bind-workspace` runs this for you and adds the launcher and
+the skill.
 
 ### `agent-huddle team-info`
 
@@ -222,8 +224,8 @@ Joins this workspace's team without being told the mailbox path.
 
 - `--workspace` is where the binding is looked for, from DIR upward (default: the current directory).
 - `--exact` takes only DIR's own `.agent-huddle/team.json`: never an enclosing binding, and never the main
-  checkout's for a linked worktree. Without one it exits 2 with `missing team descriptor: PATH`, before any seat
-  is taken. The generated launcher passes it.
+  checkout's for a linked worktree. Without one it exits 2 with `missing team descriptor: PATH` and asks to
+  restore that file or bind the folder again, before any seat is taken. The generated launcher passes it.
 - `--agent` is your base role or a registered alias; default `HUDDLE_AGENT`, or `codex` when
   `CODEX_THREAD_ID` is set.
 - `--session` is this chat's stable ID; default `HUDDLE_SESSION`, or `CODEX_THREAD_ID` for codex.
@@ -335,7 +337,8 @@ The launcher a binding writes for this machine; do not commit it. Any Python 3 c
 to the installed runtime and runs `team-join --exact` with `--workspace` set to its own workspace and `--path`
 to `--path` (default `.`). So it always joins the team of the workspace it lives in, wherever it is run, and
 routes by the place of the task. If that workspace's `team.json` is gone, it exits 2 rather than join an
-enclosing team; bind the workspace again. `--agent`, `--session`, `--new-session` and `--channel` are passed on.
+enclosing team; restore the file, or bind this folder again (the launcher makes the bind land here, not on an
+enclosing folder). `--agent`, `--session`, `--new-session` and `--channel` are passed on.
 
 ### `agent-huddle-mcp`
 

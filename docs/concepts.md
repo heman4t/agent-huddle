@@ -55,7 +55,8 @@ cooperative, not enforced: see [security.md](security.md#seat-ownership-is-coope
 **Binding** a project writes `.agent-huddle/team.json`. From then on a chat working anywhere inside the
 project can say "Join the team", and nobody passes mailbox paths around. The launcher always joins the team
 of the workspace it lives in; the place of the task only picks a route. It reads only the `team.json` beside
-it (`team-join --exact`): if that is gone, it stops and asks for a new bind rather than join an enclosing team.
+it (`team-join --exact`): if that is gone, it stops rather than join an enclosing team, and asks for the file
+back or for a new bind of its folder, which then lands there because the launcher marks it.
 `team-join` without `--exact` walks up from its directory to the nearest binding and joins that team.
 
 The walk stops at the first folder that holds `.git` (a repository or worktree boundary). On POSIX it also

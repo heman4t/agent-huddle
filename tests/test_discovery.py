@@ -587,7 +587,66 @@ class DiscoveryTests(unittest.TestCase):
                     discover(start, exact=True)
                 error = str(caught.exception)
                 self.assertIn(f'missing team descriptor: {start / ".agent-huddle" / "team.json"};', error)
-                self.assertIn('bind it again', error)
+                self.assertIn('restore it if it was moved or deleted, or ask the owner to bind this folder again',
+                              error)
+
+    def test_bind_lands_on_a_folder_an_earlier_bind_left_its_launcher_in(self):
+        # That launcher's stop asks for this folder to be bound again, so the rebind must land here, not on the
+        # enclosing repository or binding. Only a real marker folder holding a regular join.py is such evidence.
+        from agent_huddle.discovery import workspace_root
+        marker = self.sub / '.agent-huddle'
+        self.assertEqual(workspace_root(self.sub), self.project)  # no marker: the repository root, as before
+        marker.mkdir(mode=0o700)
+        self.assertEqual(workspace_root(self.sub), self.project)  # empty
+        (marker / 'notes.txt').write_text('unrelated')
+        self.assertEqual(workspace_root(self.sub), self.project)  # an unrelated file only
+        (marker / 'join.py').mkdir()
+        self.assertEqual(workspace_root(self.sub), self.project)  # join.py is a directory
+        (marker / 'join.py').rmdir()
+        (marker / 'join.py').symlink_to(marker / 'notes.txt')
+        self.assertEqual(workspace_root(self.sub), self.project)  # join.py is a symlink
+        (marker / 'join.py').unlink()
+        (marker / 'join.py').write_text('# launcher\n')
+        for start in (self.sub, self.sub / 'deeper'):
+            start.mkdir(exist_ok=True)
+            with self.subTest(start=start):
+                self.assertEqual(workspace_root(start), self.sub)
+        # A launcher that cannot be examined is never taken for a missing one, on any Python.
+        for python314 in (False, True):
+            queries = self.python314_queries() if python314 else nullcontext()
+            with self.subTest(python314=python314), self.unexaminable(marker / 'join.py'), queries:
+                with self.assertRaisesRegex(OSError, 'simulated I/O error'):
+                    workspace_root(self.sub)
+        # Inside an enclosing binding too: bind writes the child's own descriptor and leaves the parent's alone.
+        parent = self.bind(workspace=self.project)
+        saved = self.marker.read_bytes()
+        child = self.bind(default_channel='child')
+        self.assertEqual(child['team_file'], str(marker / 'team.json'))
+        self.assertEqual((self.discover()['default_channel'], self.discover(self.project)), ('child', parent))
+        self.assertEqual(self.marker.read_bytes(), saved)
+        # A symlinked marker folder is refused, as before.
+        shutil.rmtree(marker)
+        elsewhere = self.base / 'elsewhere'
+        elsewhere.mkdir()
+        (elsewhere / 'join.py').write_text('# launcher\n')
+        marker.symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'symlink team descriptor'):
+            workspace_root(self.sub)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_a_launcher_in_a_marker_folder_another_account_may_write_is_refused(self):
+        from agent_huddle.discovery import workspace_root
+        marker = self.sub / '.agent-huddle'
+        marker.mkdir()
+        (marker / 'join.py').write_text('# launcher\n')
+        marker.chmod(0o777)
+        with self.assertRaisesRegex(ValueError, 'marker directory is writable by another account'):
+            workspace_root(self.sub)
+        marker.chmod(0o700)
+        with patch('os.getuid', return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(ValueError, 'marker directory is not owned'):
+                workspace_root(self.sub)
+        self.assertEqual(workspace_root(self.sub), self.sub)
 
     def test_unbound_main_checkout_and_plain_trees_behave_as_before(self):
         lane, _ = self.worktree()

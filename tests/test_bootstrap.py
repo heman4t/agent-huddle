@@ -391,25 +391,54 @@ class BootstrapTests(unittest.TestCase):
         # From a place that is neither, it still joins its own team, as 0.4.0 did; that place routes nothing.
         self.assertEqual(join("s6", self.work), ("writer-review", "default"))
 
+    def launch(self, workspace, session):
+        return subprocess.run([sys.executable, "-I", str(workspace / ".agent-huddle" / "join.py"), "--agent", "writer",
+                               "--session", session], cwd=workspace, capture_output=True, text=True, timeout=15)
+
     def test_a_launcher_whose_descriptor_is_gone_joins_no_enclosing_team(self):
         # A launcher joins only the binding beside it: with that team.json moved away, it never climbs to a parent's.
         parent = self.work / "parent"
         inner = parent / "child"
         inner.mkdir(parents=True)
+        child_mail = self.mail
         self.call("--bind-workspace", str(inner), "--default-channel", "child")
         self.git("init", "-q", str(parent))
         self.mail = self.work / "parent mail"
         self.call("--bind-workspace", str(parent), "--default-channel", "parent")
         descriptor = inner / ".agent-huddle" / "team.json"
         descriptor.rename(descriptor.with_suffix(".bak"))
-        run = subprocess.run([sys.executable, "-I", str(inner / ".agent-huddle" / "join.py"), "--agent", "writer",
-                              "--session", "scratch-chat"], cwd=inner, capture_output=True, text=True, timeout=15)
+        run = self.launch(inner, "scratch-chat")
         self.assertEqual(run.returncode, 2, run.stdout)
         error = json.loads(run.stderr)["error"]
         self.assertIn(f"missing team descriptor: {descriptor.resolve()}", error)
-        self.assertIn("bind it again", error)
+        self.assertIn("restore it if it was moved or deleted, or ask the owner to bind this folder again", error)
         with closing(sqlite3.connect(self.mail / "mailbox.sqlite3")) as con:
             self.assertEqual(con.execute("SELECT count(*) FROM seats").fetchone(), (0,))
+        # Binding this folder again, as the stop says, lands here (the launcher marks it) and the launcher joins.
+        parent_team = (parent / ".agent-huddle" / "team.json").read_bytes()
+        self.mail = child_mail
+        binding = self.call("--bind-workspace", str(inner), "--default-channel", "child")["workspace_binding"]
+        self.assertEqual(Path(binding["team_file"]), inner.resolve() / ".agent-huddle" / "team.json")
+        self.assertEqual((parent / ".agent-huddle" / "team.json").read_bytes(), parent_team)
+        run = self.launch(inner, "scratch-chat")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        seat = json.loads(run.stdout)
+        self.assertEqual((seat["identity"], Path(seat["root"])), ("writer-child", child_mail.resolve()))
+
+    def test_a_folder_whose_descriptor_is_gone_is_bound_again_not_its_repository(self):
+        # Inside a repository with no binding of its own, the rebind writes nothing into the repository root.
+        repo = self.work / "repository"
+        inner = repo / "child"
+        inner.mkdir(parents=True)
+        self.call("--bind-workspace", str(inner), "--default-channel", "child")
+        self.git("init", "-q", str(repo))
+        (inner / ".agent-huddle" / "team.json").unlink()
+        binding = self.call("--bind-workspace", str(inner), "--default-channel", "child")["workspace_binding"]
+        self.assertEqual(Path(binding["team_file"]), inner.resolve() / ".agent-huddle" / "team.json")
+        self.assertEqual(sorted(path.name for path in repo.iterdir()), [".git", "child"])
+        run = self.launch(inner, "scratch-chat")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["identity"], "writer-child")
 
     def test_created_claude_md_imports_agents_md_and_an_existing_one_is_only_appended_to(self):
         # Claude Code reads AGENTS.md only while the project has no CLAUDE.md. A CLAUDE.md created here must

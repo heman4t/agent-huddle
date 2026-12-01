@@ -333,9 +333,9 @@ def discover(workspace: Path, *, store: bool = True, exact: bool = False) -> dic
         team_file = _marker(directory)
         if _mode(team_file):
             return _resolve(team_file, _read(team_file), store)
-        if exact:
+        if exact:  # the launcher beside it makes workspace_root() land that rebind here, not on an enclosing folder
             raise ProtocolError(f"missing team descriptor: {team_file}; only this workspace's own binding is used: "
-                                "ask the owner to bind it again")
+                                "restore it if it was moved or deleted, or ask the owner to bind this folder again")
         # A fresh linked worktree lacks the untracked .agent-huddle/; without its own, use its main checkout's.
         linked = linked_worktree(directory) if boundary else None
         if linked is not None:
@@ -360,9 +360,15 @@ def workspace_root(workspace: Path) -> Path:
     directory = scope[0][0]
     for candidate, git_boundary in scope:
         marker = candidate / _TEAM
-        if stat.S_ISLNK(_mode(marker.parent)) or stat.S_ISLNK(_mode(marker)):
+        folder = _mode(marker.parent)
+        if stat.S_ISLNK(folder) or stat.S_ISLNK(_mode(marker)):
             raise ProtocolError(f"symlink team descriptor: {marker}")
-        if _mode(marker) or git_boundary:
+        # The launcher an earlier bind left marks its folder even with team.json gone, so the rebind its stop asks
+        # for lands here rather than on an enclosing binding or repository.
+        launcher = stat.S_ISDIR(folder) and stat.S_ISREG(_mode(marker.parent / "join.py"))
+        if launcher:
+            _owned(marker.parent, "workspace marker directory")
+        if _mode(marker) or launcher or git_boundary:
             directory = candidate
             break
     return directory

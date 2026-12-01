@@ -41,7 +41,8 @@ What changes for you:
   0.4.0 did, and now takes `--path` (default: the current directory) to pick the brief route that covers that
   place. Run from a linked worktree of the workspace, it uses that worktree's brief; from anywhere else, it
   routes nothing. If the workspace's `.agent-huddle/team.json` is gone, it now stops with `missing team
-  descriptor` instead of joining an enclosing binding, as 0.4.0's could; bind the workspace again.
+  descriptor` instead of joining an enclosing binding, as 0.4.0's could; restore the file, or bind that folder
+  again (the launcher makes the bind land there).
 - **Messages live 24 hours by default**, instead of one hour. Pass `--ttl 3600` if you relied on the shorter
   lifetime. Messages sent before the upgrade keep their expiry.
 - **`CLAUDE.md`.** 0.4.0's `--add-agent-guidance` created a `CLAUDE.md` holding only the marked join block. Claude
