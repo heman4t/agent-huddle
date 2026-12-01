@@ -84,9 +84,11 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
   or one with another hard link. The refusal identifies the link or tells the owner how to replace the copy or
   change its permissions. A staging or backup name left by a killed run for that same file does not count.
   `install --yes` removes a leftover staging link to that same file even for an unchanged skill. Other possible
-  staged files are never deleted: each row names them, to inspect once no `hosts` run is active. A receipt file
-  this installer did not write is refused, not replaced. The skill and its receipt are fsynced before they are
-  published. Without hard links, `install` tells you when to copy it by hand.
+  staged files are preserved and listed for inspection once no `hosts` run is active. When creating a receipt,
+  install preserves any file that appears at its path. An existing receipt can be replaced only if its contents
+  passed the final format check. A save after that check can still be overwritten. If the receipt is refused,
+  the row reports any skill already restored or written. Staged files are synced before publication. Without
+  hard links, install can adopt a hand-copied skill and write and sync a new receipt in place.
 - A Claude Code copy of the project skill in `.claude/skills/agent-huddle/`; when it cannot be written the
   binding still completes and `claude_skill_note` says why.
 - Plugin and marketplace manifests for Claude Code, Codex, Cursor, Gemini CLI, Antigravity and Copilot CLI

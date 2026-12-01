@@ -107,9 +107,9 @@ What the command promises, each pinned by a test:
   is refused before `SKILL.md` is touched, since a rename that replaces could discard a file saved at that moment:
   `fail: FOLDER is on a file system that makes no hard links (...), so the skill cannot be placed without risking
   an overwrite; nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there
-  yourself`. Do that (over an earlier release's copy too), then run `install --yes` again: a `SKILL.md` that holds
-  exactly this release's text, with no receipt or an earlier one, needs only the receipt, which takes no hard link,
-  so it is written and the row says `install`; the next run says `unchanged`. The adoption checks above apply.
+  yourself`. After copying the skill, run `install --yes` again. A `SKILL.md` that holds this release's exact
+  text, with no receipt or an earlier recognized one, needs only the receipt. The adoption checks above apply.
+  On success the row says `install` and the next run says `unchanged`.
   If the POSIX mode has a group or other write bit set, `chmod 600` clears those bits.
 - A run killed after taking `SKILL.md` aside, or a copy that could not go back, leaves it as
   `.agent-huddle-kept-` + 16 lowercase hex digits + `-SKILL.md`. Only that exact name counts: a backup you named
@@ -133,11 +133,17 @@ What the command promises, each pinned by a test:
   staging name that is another hard link to the `SKILL.md` it adopts or finds unchanged.
 - A location that is refused, cannot be read or cannot be written gets a `fail:` or `refuse:` row; every
   other location is still handled, and the command exits 2. A presence check that cannot read a host's
-  directory gives that host `"present": "unknown"` and a `fail:` row. A receipt that cannot be read fails its
-  location too: only a missing receipt counts as none, so such a copy is neither replaced nor called someone else's.
-- If the receipt has unrecognized contents, install reports `refuse: unrecognized receipt at PATH`
-  and leaves it in place. Install checks again immediately before publishing its receipt. A concurrent save
-  between that last check and the rename can still be overwritten.
+  directory gives that host `"present": "unknown"` and a `fail:` row. A receipt that cannot be read fails
+  its location too.
+- Install recognizes a JSON receipt of at most 4096 bytes with exactly three fields. The `package` must be
+  `agent-huddle`, the `schema` must be the integer `1`, and `sha256` must contain 64 lowercase hexadecimal
+  characters. Unrecognized contents stay in place and the row names the receipt. If a kept skill can be
+  restored, the plan names it and the applied row reports the restoration. If this run wrote `SKILL.md`
+  before the receipt was refused, the row reports that too, and `written` includes the skill path.
+- At the final check, an absent receipt is published only if its name is still free. On a file system without
+  hard links, install creates the new receipt exclusively, writes it in place, and syncs it. An interrupted
+  write can leave a partial receipt. Inspect it before retrying. If the final check found a recognized receipt,
+  install replaces it by rename. A file saved at that name between the check and the rename can be overwritten.
 - `uninstall --host NAME` keeps a copy that another present host, not named, reads now, and its row names
   that host. When that cannot be checked, the copy is kept, the row says `fail: kept, ...` and the command
   exits 2. Each `agent-huddle` skill directory goes once it is empty; the directories above it stay.
