@@ -316,9 +316,10 @@ python3 -I bootstrap.py --install-dir DIR --root MAILBOX --project P --agent YOU
 ```
 
 Run from an unpacked release. It checks every file against `SHA256SUMS.txt`, installs the wheel into a
-private environment under `--install-dir` (offline), runs a self-test in a temporary mailbox, and creates the
-mailbox only when `--root` is new. An existing mailbox is checked read-only and never migrated; a different
-roster is refused. Running it again reuses the environment and changes nothing.
+private environment under `--install-dir` (offline), runs a self-test in a temporary mailbox, checks that the
+environment's `agent-huddle` program starts, and creates the mailbox only when `--root` is new. An existing
+mailbox is checked read-only and never migrated; a different roster is refused. Running it again reuses the
+environment after the same checks and changes nothing.
 
 - `--install-dir` defaults to `.huddle-local` inside the unpacked release and `--root` to `INSTALL_DIR/mailbox`.
   Always pass both, outside the unpacked release, so an upgrade does not leave them behind. With

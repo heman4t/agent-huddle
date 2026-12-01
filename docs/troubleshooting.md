@@ -171,6 +171,12 @@ refuses a launcher whose interpreter lies in the project. Nothing was written. R
 `--install-dir` outside the project; an installation that already sits in the project stays as it was
 ([upgrading.md](upgrading.md#an-install-directory-inside-the-project)).
 
+**`runtime program does not start: PROGRAM --help: ...`.** Bootstrap runs the environment's `agent-huddle`
+program, the one notice hooks run, and it could not start the interpreter it names. A new environment is not
+kept; report the message as a bug. For an environment an earlier run built, the message goes on `delete ENV once
+no chat or hook is using it and run bootstrap again`: do that, and the rerun rebuilds the environment at the same
+path, where bound launchers and hooks already look for it.
+
 **A run that was killed, or a file system without hard links.** Bootstrap, and the `team-bind` it runs for
 `.agent-huddle/team.json`, writes each new file whole under a hidden temporary name beside it,
 `.NAME.agent-huddle-<random>.tmp`, then links it to its name (on Windows, renames it), which never replaces a file

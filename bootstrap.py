@@ -168,14 +168,33 @@ def installation_lock(target):
         lock.unlink()
 
 
-def relocate_scripts(built, final):
-    """venv and pip write the build path into activation and console scripts; give them the final one."""
-    old, new = str(built).encode(), str(final).encode()
+def relocate_scripts(built, spellings, final):
+    """venv and pip write the build path into activation and console scripts; give them the final one in place of
+    each spelling of built: venv's as typed, pip's as the staged interpreter reports it (on a case-insensitive disk,
+    the disk's case, which realpath does not give)."""
+    olds, new = [str(spelling).encode() for spelling in spellings], str(final).encode()
     for script in (built / ("Scripts" if os.name == "nt" else "bin")).iterdir():
         if script.is_file() and not script.is_symlink():
-            data = script.read_bytes()
-            if old in data:
-                script.write_bytes(data.replace(old, new))
+            data = relocated = script.read_bytes()
+            for old in olds:
+                relocated = relocated.replace(old, new)
+            if relocated != data:
+                script.write_bytes(relocated)
+
+
+def check_program(env, reused):
+    """Run the agent-huddle program as a notice hook does: it starts the interpreter whose path pip wrote into it, so a
+    path that relocation missed stops this run, not a later hook. On Windows the path is in the launcher .exe, which
+    exits non-zero when it cannot start that interpreter."""
+    program = env / ("Scripts/agent-huddle.exe" if os.name == "nt" else "bin/agent-huddle")
+    try:
+        run([str(program), "--help"])
+    except (OSError, SetupError) as error:  # OSError: the program, or the interpreter it names, cannot be executed
+        # A reused environment is refused, not repaired: the staging folder its program names is recorded nowhere
+        # else, and deleting the environment lets the rerun rebuild it where launchers and hooks look for it.
+        advice = (f"; delete {env} once no chat or hook is using it and run bootstrap again, which rebuilds it at "
+                  "the same path") if reused else ""
+        raise SetupError(f"runtime program does not start: {program} --help: {error}{advice}") from error
 
 
 def runtime(target, wheel, digest):
@@ -185,6 +204,7 @@ def runtime(target, wheel, digest):
     if _mode(env / ".complete.json", follow=True):
         options = verified_environment(env, wheel, digest, True)
         smoke(options + ["-m", "agent_huddle"])
+        check_program(env, True)
         return options, True
     if _mode(env, follow=True):
         raise SetupError(f"incomplete installation at {env}; inspect it or choose a fresh --install-dir")
@@ -194,12 +214,16 @@ def runtime(target, wheel, digest):
     created.mkdir(mode=0o700)
     try:
         venv.EnvBuilder(with_pip=True).create(created)
-        smoke(verified_environment(created, wheel, digest, False) + ["-m", "agent_huddle"])
-        relocate_scripts(created, env)
+        options = verified_environment(created, wheel, digest, False)
+        smoke(options + ["-m", "agent_huddle"])
+        prefix = json.loads(run(options + ["-c", "import sys,json; print(json.dumps(sys.prefix))"]))
+        relocate_scripts(created, [created, prefix], env)
         atomic_json(created / ".complete.json", {"wheel_sha256": digest})
         os.rename(created, env)
-        created = env  # This run's environment now lives at its final name.
-        return verified_environment(env, wheel, digest, True), False
+        created = env  # This run's environment now lives at its final name: a failure below removes it.
+        options = verified_environment(env, wheel, digest, True)
+        check_program(env, False)
+        return options, False
     except BaseException:
         shutil.rmtree(created, ignore_errors=True)
         raise

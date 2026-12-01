@@ -79,9 +79,9 @@ python3 -I "$BUNDLE/bootstrap.py" --install-dir "$INSTALL_DIR" --root "$MAILBOX"
 ```
 
 On Windows use `py -3 -I`. This needs no network: it builds a private environment from the wheel in
-the bundle, runs a self-test in a temporary mailbox and creates the shared mailbox only if
-`$MAILBOX` is new. An existing mailbox is checked read-only and never migrated; a roster that
-differs from its configuration is refused.
+the bundle, runs a self-test in a temporary mailbox, checks that the environment's `agent-huddle`
+program starts and creates the shared mailbox only if `$MAILBOX` is new. An existing mailbox is
+checked read-only and never migrated; a roster that differs from its configuration is refused.
 
 Check that the exit code is 0 and the printed JSON has `"self_test_passed": true`. Keep two values
 from it: `context_file`, and `python`, the interpreter every later command uses:
