@@ -1055,6 +1055,36 @@ class BootstrapTests(unittest.TestCase):
         published = (target.stat().st_dev, target.stat().st_ino)  # The staged file fsynced is the one replace names.
         self.assertEqual(calls, [("fsync", published, len(data)), ("replace", published, target)])
 
+    def test_an_install_receipt_is_flushed_and_fsynced_before_its_name_points_at_it(self):
+        # The install directory's receipts are staged and put in place by os.replace, which on XFS and the like can reach
+        # the disk before the data. An empty receipt after a power loss makes every later run refuse the directory
+        # ("unowned nonempty install directory", "installed wheel receipt differs"). So the same order as above.
+        bootstrap = self.module()
+        calls, real_fsync, real_replace = [], os.fsync, os.replace
+
+        def fsync(fd):
+            info = os.fstat(fd)
+            calls.append(("fsync", (info.st_dev, info.st_ino), info.st_size))
+            real_fsync(fd)
+
+        def replaced(source, destination, *args, **kwargs):
+            info = os.stat(source)
+            calls.append(("replace", (info.st_dev, info.st_ino), Path(destination).name))
+            return real_replace(source, destination, *args, **kwargs)
+
+        argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail), "--project", "demo",
+                "--agent", "writer", "--agents", "writer", "reader"]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err, \
+                patch.object(bootstrap.os, "fsync", fsync), patch.object(bootstrap.os, "replace", replaced):
+            self.assertEqual(bootstrap.main(), 0, err.getvalue())
+        (env,) = (self.target / "envs").iterdir()  # .complete.json is replaced in before its folder is renamed here.
+        for receipt in (self.target / ".bootstrap-owner.json", env / ".complete.json"):
+            with self.subTest(receipt=receipt.name):
+                info = os.stat(receipt)
+                published = (info.st_dev, info.st_ino)
+                self.assertEqual([call for call in calls if call[1] == published],
+                                 [("fsync", published, info.st_size), ("replace", published, receipt.name)])
+
     def test_a_run_stages_under_a_hidden_name_and_removes_only_its_own(self):
         # A run killed before its finally block leaves its staged file beside the target, after the link a second name
         # for the public file. So it is named .NAME.agent-huddle-XXXXXXXX.tmp, which a later bind can recognise. A run

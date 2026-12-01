@@ -59,6 +59,11 @@ def atomic_json(path, data):
         with os.fdopen(fd, "w", encoding="utf-8") as out:
             json.dump(data, out, indent=2)
             out.write("\n")
+            out.flush()
+            # As in publish_new(): the contents are durable before the name points at them, for a file system without
+            # ext4's rename-over heuristic (XFS), where an empty receipt makes every later run refuse the install
+            # directory. The directory entry itself is not claimed.
+            os.fsync(out.fileno())
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
