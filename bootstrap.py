@@ -494,8 +494,8 @@ def publish_new(path, data, required=True):
     The complete bytes are written, fsynced and closed in a staged file beside path (mkstemp: 0600, O_BINARY on Windows)
     that os.link, or on Windows os.rename, then names path. Neither ever replaces a file, so a run killed at any moment
     leaves no file at path. Never os.replace: it would discard a file the owner saved there in that instant. Without
-    hard links a required file is created exclusively, never over a file either, but a run killed while it writes
-    leaves a partial one that the next bind reports as a collision."""
+    hard links a required file is created exclusively, never over a file either, but a run killed while it writes, or
+    a write that fails (a full disk, EIO), leaves a partial one that the next bind reports as a collision."""
     fd, staged = stage(path)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -521,10 +521,16 @@ def publish_new(path, data, required=True):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     except FileExistsError:
         return _holds(path, data)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())  # Durable contents before closing, as above; the same claim and no more.
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())  # Durable contents before closing, as above; the same claim and no more.
+    except OSError as error:
+        # Closed and left at path, never removed: an editor may replace the name, or write into the file, after any
+        # check this run could make. So it is named, for the owner to judge. discovery.bind() words team.json's alike.
+        raise SetupError(f"{path} was created but not completely written ({error}); inspect it, delete it if it is "
+                         "only the partial generated file, then bind again") from error
     return True
 
 

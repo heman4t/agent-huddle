@@ -404,8 +404,8 @@ def workspace_root(workspace: Path) -> Path:
 
 
 def bind(workspace: Path, root: Path, project: str, default_channel: str | None, aliases: dict[str, str]) -> dict:
-    """Publish a complete descriptor once (without hard links, one a killed run may leave partial); concurrent binders
-    cannot overwrite it."""
+    """Publish a complete descriptor once (without hard links, one a killed run or a failed write may leave partial);
+    concurrent binders cannot overwrite it."""
     directory = workspace_root(workspace)
     team_file = directory / _TEAM
     actual = _plain(root)
@@ -444,13 +444,20 @@ def bind(workspace: Path, root: Path, project: str, default_channel: str | None,
     finally:
         Path(name).unlink(missing_ok=True)
     # No hard links (some network shares, FAT, exFAT): create it exclusively, never over a file. A run killed while it
-    # writes leaves part of one, which the next discover() or bind() reports as an invalid descriptor by its path.
+    # writes, or a write that fails (a full disk, EIO), leaves part of one, which the next discover() or bind() reports
+    # as an invalid descriptor by its path.
     try:
         fd = os.open(team_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     except FileExistsError:
         return existing()
-    with os.fdopen(fd, "wb") as out:
-        out.write(payload)
-        out.flush()
-        os.fsync(out.fileno())
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+    except OSError as error:
+        # Closed and left there, never removed: an editor may replace the name, or write into the file, after any
+        # check this run could make. So it is named, worded as bootstrap's publish_new() words its own files.
+        raise ProtocolError(f"{team_file} was created but not completely written ({error}); inspect it, delete it "
+                            "if it is only the partial generated file, then bind again") from error
     return resolved

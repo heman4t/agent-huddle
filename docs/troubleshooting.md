@@ -185,15 +185,22 @@ it is not written, `claude_skill_note` says why, and the binding completes with 
 `.agents/skills/agent-huddle/SKILL.md` into `.claude/skills/agent-huddle/` yourself if you want it. A rebind there
 leaves `team.json` and each file already bound as it is, replaces a launcher that an earlier version or install
 directory wrote whole and by rename (which needs no hard link), creates any missing file in place as a first bind
-does, and skips a missing Claude Code copy again with its note. A run killed while it creates a file in place
-leaves part of it, and the next run stops on it: with `invalid workspace team descriptor PATH: ...` for
-`team.json` (as `team-info` and every join do) and with `workspace binding collision` for any other file. Inspect
-and preserve any user content before removing a confirmed partial generated file, then run bootstrap again.
+does, and skips a missing Claude Code copy again with its note. A run killed while it creates a file in place, or
+a write there that fails (a full drive, an I/O error), leaves part of it, and the next run stops on it: with
+`invalid workspace team descriptor PATH: ...` for `team.json` (as `team-info` and every join do) and with
+`workspace binding collision` for any other file. Inspect and preserve any user content before removing a
+confirmed partial generated file, then run bootstrap again.
+
+**`PATH was created but not completely written ([Errno N] ...); inspect it, ...`.** On a file system without hard
+links a bind created PATH in place, and writing it then failed, for example `[Errno 28] No space left on device`
+on a full drive. The part written, or nothing, is at PATH. The bind removes nothing, since another program may
+have written there after any check it could make. Free the space or fix the drive, inspect PATH and preserve any
+user content, delete it if it is only the partial generated file, then bind again.
 
 **`invalid workspace team descriptor PATH: ...`.** The binding at PATH, `.agent-huddle/team.json`, is not a
-complete descriptor: empty or cut short by a bind killed while it created the file in place (see above), or
-edited by hand. Nothing joins or binds through it, and nothing rewrites it. Inspect and preserve any user content
-before removing a confirmed partial generated file, then bind again.
+complete descriptor: empty or cut short by a bind killed while it created the file in place, or whose write there
+failed (see above), or edited by hand. Nothing joins or binds through it, and nothing rewrites it. Inspect and
+preserve any user content before removing a confirmed partial generated file, then bind again.
 
 **`a different team binding already exists here; refusing to overwrite it`.** The project is bound to another
 mailbox or project. To move it, delete `.agent-huddle/team.json` after every chat has left, then bind again.

@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, nullcontext, redirect_stderr, redirect_stdout
 import sqlite3
 import subprocess
 import sys
@@ -1224,6 +1224,83 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual(sorted(path.name for path in team.parent.iterdir()), ["join.py", "team.json"])
         from agent_huddle.discovery import _NO_HARD_LINKS
         self.assertEqual(_NO_HARD_LINKS, bootstrap.NO_HARD_LINKS)  # Two copies: bootstrap cannot import the package.
+
+    @unittest.skipIf(os.name == "nt", "Windows publishes by rename, which needs no hard link")
+    def test_without_hard_links_a_failed_write_is_named_and_its_partial_file_left_for_the_owner(self):
+        # Created in place, a file whose write fails while the run is alive (ENOSPC on a full FAT stick) keeps the part
+        # written. Nothing removes it: an editor may replace the name or write into it after any check, and some of
+        # these are files the owner edits. The error names it and the errno; once the owner deletes it, a bind succeeds.
+        bootstrap = self.module()
+        fdopen, full = os.fdopen, OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        no_links = patch.object(bootstrap.os, "link", side_effect=OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP)))
+
+        def failing(target, attempted):
+            """os.fdopen whose stream, for the file created in place at target only, writes half and then fails."""
+            class Full(io.BufferedWriter):
+                def write(self, data):
+                    attempted.append(bytes(data))
+                    super().write(data[:len(data) // 2])
+                    self.flush()
+                    raise full
+
+            def opened(fd, *args, **kwargs):  # A staged copy is written whole; only the in-place write fails.
+                if os.path.lexists(target) and os.path.samestat(os.fstat(fd), os.stat(target)):
+                    return Full(io.FileIO(fd, "w"))
+                return fdopen(fd, *args, **kwargs)
+            return patch.object(bootstrap.os, "fdopen", opened)
+
+        def error(path):
+            return (f"{path} was created but not completely written ({full}); inspect it, delete it if it is only the "
+                    "partial generated file, then bind again")
+
+        for name, relative, data, publish_file in self.publications(bootstrap):
+            if name == "Claude Code copy":  # Skipped without hard links: never created in place.
+                continue
+            with self.subTest(file=name):
+                repo = self.work / f"failed write {name}"
+                repo.mkdir()
+                target, attempted = repo / relative, []
+                with no_links, failing(target, attempted), self.assertRaises(bootstrap.SetupError) as raised:
+                    publish_file(repo)
+                self.assertEqual(str(raised.exception), error(target))
+                self.assertEqual(attempted, [data])
+                self.assertEqual(target.read_bytes(), data[:len(data) // 2])
+                self.assertEqual([path for path in repo.rglob("*") if path.is_file()], [target])  # Nor a staged copy.
+                os.unlink(target)  # The documented recovery: delete it, then bind again.
+                with no_links:
+                    self.assertIsNone(publish_file(repo))
+                self.assertEqual(target.read_bytes(), data)
+
+        # Through main(): one JSON error and exit 2, with the partial launcher kept as it is and refused by a rerun.
+        repo = self.work / "failed write bound"
+        repo.mkdir()
+        self.git("init", "-q", str(repo))
+        launcher, attempted = repo.resolve() / ".agent-huddle" / "join.py", []
+        argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail), "--project", "demo",
+                "--agent", "writer", "--agents", "writer", "reader", "--bind-workspace", str(repo)]
+
+        def bind(*patches):
+            out, err = io.StringIO(), io.StringIO()
+            with ExitStack() as stack:
+                for context in (patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err), *patches):
+                    stack.enter_context(context)
+                return bootstrap.main(), out.getvalue(), err.getvalue()
+
+        status, _, err = bind(no_links, failing(launcher, attempted))
+        self.assertEqual((status, json.loads(err)), (2, {"ready": False, "error": error(launcher)}))
+        self.assertEqual(launcher.read_bytes(), attempted[0][:len(attempted[0]) // 2])
+        self.assertEqual(sorted(path.name for path in launcher.parent.iterdir()), ["join.py", "team.json"])
+        self.assertFalse(os.path.lexists(repo / ".agents"))  # The bind stopped there.
+        partial = launcher.read_bytes()
+        status, _, err = bind(no_links)
+        self.assertEqual((status, launcher.read_bytes()), (2, partial))
+        self.assertIn(f"workspace binding collision: {launcher} has unrelated", json.loads(err)["error"])
+        os.unlink(launcher)
+        status, out, err = bind(no_links)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(launcher.read_bytes(), attempted[0])
+        self.assertEqual((repo / ".agents/skills/agent-huddle/SKILL.md").read_bytes(), bootstrap.BOUND_SKILL)
+        self.assertEqual(json.loads(out)["workspace_binding"]["launcher"], str(launcher))
 
     def test_a_claude_code_path_that_cannot_be_examined_is_named_as_the_cause_on_every_python(self):
         # From Python 3.14 Path.exists() and is_*() answer False for any OSError, so an entry that cannot be examined
