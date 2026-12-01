@@ -77,10 +77,13 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
   action still counts as done if that copy disappears or cannot be listed afterward. Uninstall
   removes only a skill that matches its receipt, or this release's exact text beside a receipt; one without a
   receipt is kept. `install` adopts an exact copy by writing only the receipt. It refuses symlinks. On POSIX,
-  it also refuses another user's copy, one writable by group or others, or one with another hard link. The
-  refusal identifies the link or tells the owner how to replace the copy or change its permissions. A staging
-  or backup name left by a killed run for that same file does not count. `install --yes` removes a leftover
-  staging link even for an unchanged skill. Without hard links, `install` tells you when to copy it by hand.
+  it also refuses another user's copy, one writable by group or others (mode bits only; ACLs are not examined),
+  or one with another hard link. The refusal identifies the link or tells the owner how to replace the copy or
+  change its permissions. A staging or backup name left by a killed run for that same file does not count.
+  `install --yes` removes a leftover staging link to that same file even for an unchanged skill. Other possible
+  staged files are never deleted: each row names them, to inspect once no `hosts` run is active. A receipt file
+  this installer did not write is refused, not replaced. The skill and its receipt are fsynced before they are
+  published. Without hard links, `install` tells you when to copy it by hand.
 - A Claude Code copy of the project skill in `.claude/skills/agent-huddle/`; when it cannot be written the
   binding still completes and `claude_skill_note` says why.
 - Plugin and marketplace manifests for Claude Code, Codex, Cursor, Gemini CLI, Antigravity and Copilot CLI
