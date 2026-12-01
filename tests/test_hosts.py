@@ -768,23 +768,28 @@ class HostsTests(unittest.TestCase):
         skill, edit = self.home / SHARED / "SKILL.md", b"A saved edit of the earlier copy.\n"
         kept = skill.with_name(f"{hosts.KEPT}0123456789abcdef-SKILL.md")
         kept.write_bytes(edit)
-        note, link = f"; a copy of SKILL.md kept aside is at {kept}", os.link
+        note = f"; a copy of SKILL.md kept aside is at {kept}"
         full = f"[Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}"
 
-        def failing(source, target, *args, **kwargs):
-            if Path(source).name.startswith(hosts.STAGING) and Path(target) == skill:
-                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-            return link(source, target, *args, **kwargs)
-        for command, earlier, placement, actions in (  # The action in plan, in the preview, once applied.
-                ("install", False, link, ("unchanged", "unchanged", "unchanged")),
-                ("install", True, failing, ("update", "update", f"fail: {full}")),
-                ("install", True, link, ("update", "update", "update")),
-                ("uninstall", False, link, ("unchanged", "remove", "remove"))):
+        def failing(real):
+            """Placing the staged copy as SKILL.md fails, whichever call makes it: os.link, or os.rename on Windows."""
+            def place(source, target, *args, **kwargs):
+                if Path(source).name.startswith(hosts.STAGING) and Path(target) == skill:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                return real(source, target, *args, **kwargs)
+            return place
+        for command, earlier, fails, actions in (  # The action in plan, in the preview, once applied.
+                ("install", False, False, ("unchanged", "unchanged", "unchanged")),
+                ("install", True, True, ("update", "update", f"fail: {full}")),
+                ("install", True, False, ("update", "update", "update")),
+                ("uninstall", False, False, ("unchanged", "remove", "remove"))):
             with self.subTest(command=command, earlier=earlier, applied=actions[2]):
                 if earlier:
                     self.earlier(skill)
                 results = [hosts.plan(self.home, ["codex"]), hosts.run(self.home, command, ["codex"], False)[0]]
-                with mock.patch.object(os, "link", placement):
+                placement = (mock.patch.multiple(os, link=failing(os.link), rename=failing(os.rename)) if fails
+                             else contextlib.nullcontext())
+                with placement:
                     results.append(hosts.run(self.home, command, ["codex"], True)[0])
                 self.assertEqual([self.actions(result) for result in results],
                                  [{"codex": action + note} for action in actions])
