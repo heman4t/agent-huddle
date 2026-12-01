@@ -807,13 +807,16 @@ class HuddleTests(unittest.TestCase):
             self.assertEqual(self.history(to), before)
             return json.loads(result.stderr)["error"]
         for ident in ("done", "rejected", "expired", "late", "claimed"):
-            self.send(ident, **({"ttl": "1"} if ident in ("expired", "late", "claimed") else {}))
+            self.send(ident)
         self.finish("done")
         self.finish("rejected", "failed")
         self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "claimed", "--state", "received")
         for state in ("received", "running"):
             self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "late", "--state", state)
-        time.sleep(1.1)
+        # Expire them now, after their acknowledgements: no sleep, so a slow runner cannot expire one too early.
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET expires_at = ? WHERE message_id IN ('expired', 'late', 'claimed')",
+                       (time.time() - 1,))
         for to, state in (("done", "completed"), ("rejected", "failed")):
             with self.subTest(original=to):
                 self.assertEqual(refused("re-" + to, to), f"cannot complete the reply-to message: it is already {state}")
