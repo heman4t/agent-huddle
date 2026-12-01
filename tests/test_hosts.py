@@ -947,7 +947,7 @@ class HostsTests(unittest.TestCase):
                         result, error = hosts.run(home, command, ["claude-code"], True)
                     at = f"; a copy of SKILL.md kept aside is at {kept}"  # install's plan named it already.
                     expected = (action + (at if command == "install" or race == "gone" else "")
-                                + (f"{note}'{goes}'" if race == "denied" else ""))
+                                + (f"{note}{str(goes)!r}" if race == "denied" else ""))  # As OSError shows it.
                     self.assertEqual((self.actions(result), error), ({"claude-code": expected}, None))
                     self.assertEqual(result["written" if command == "install" else "removed"], [str(skill)])
                     self.assertEqual(kept.read_bytes(), edit)
