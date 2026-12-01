@@ -368,6 +368,26 @@ class BootstrapTests(unittest.TestCase):
         # From a place that is neither, it still joins its own team, as 0.4.0 did; that place routes nothing.
         self.assertEqual(join("s6", self.work), ("writer-review", "default"))
 
+    def test_a_launcher_whose_descriptor_is_gone_joins_no_enclosing_team(self):
+        # A launcher joins only the binding beside it: with that team.json moved away, it never climbs to a parent's.
+        parent = self.work / "parent"
+        inner = parent / "child"
+        inner.mkdir(parents=True)
+        self.call("--bind-workspace", str(inner), "--default-channel", "child")
+        self.git("init", "-q", str(parent))
+        self.mail = self.work / "parent mail"
+        self.call("--bind-workspace", str(parent), "--default-channel", "parent")
+        descriptor = inner / ".agent-huddle" / "team.json"
+        descriptor.rename(descriptor.with_suffix(".bak"))
+        run = subprocess.run([sys.executable, "-I", str(inner / ".agent-huddle" / "join.py"), "--agent", "writer",
+                              "--session", "scratch-chat"], cwd=inner, capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 2, run.stdout)
+        error = json.loads(run.stderr)["error"]
+        self.assertIn(f"missing team descriptor: {descriptor.resolve()}", error)
+        self.assertIn("bind it again", error)
+        with closing(sqlite3.connect(self.mail / "mailbox.sqlite3")) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM seats").fetchone(), (0,))
+
     def test_created_claude_md_imports_agents_md_and_an_existing_one_is_only_appended_to(self):
         # Claude Code reads AGENTS.md only while the project has no CLAUDE.md. A CLAUDE.md created here must
         # therefore import it, or the project's own instructions stop loading the moment guidance is added.

@@ -43,6 +43,11 @@ account owns or that others may write. Run the command from inside the bound pro
 this one. The project's launcher, `.agent-huddle/join.py`, has no such walk: it always joins its own workspace's
 team. A raw release folder is not a project.
 
+**`missing team descriptor: PATH; only this workspace's own binding is used: ask the owner to bind it again`.**
+The launcher, or `team-join --exact`, found no `.agent-huddle/team.json` in its own workspace: it was moved or
+deleted. It never joins an enclosing binding instead, and no seat was taken. Ask the owner to bind the workspace
+again with its mailbox root and project.
+
 **`invalid linked worktree binding at PATH: ...`.** A linked worktree without its own binding points at a main
 checkout, and a pointer did not check out: a stale back link, a moved repository, a bare repository, a symlink
 or a file another account may write. `git worktree repair`, run in the worktree, rewrites stale links. Discovery

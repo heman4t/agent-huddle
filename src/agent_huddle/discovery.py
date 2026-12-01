@@ -321,16 +321,21 @@ def _marker(directory: Path) -> Path:
     return team_file
 
 
-def discover(workspace: Path, *, store: bool = True) -> dict:
+def discover(workspace: Path, *, store: bool = True, exact: bool = False) -> dict:
     """Stop at the closest descriptor even if broken; never silently pick a parent.
 
-    store=False accepts a binding whose mailbox database does not exist yet, for a caller that only looks."""
+    store=False accepts a binding whose mailbox database does not exist yet, for a caller that only looks.
+    exact=True reads only workspace's own descriptor, as a launcher must: it never climbs to an enclosing binding
+    or uses a linked worktree's main checkout, so a launcher whose team.json is gone joins nothing."""
     start = None
     for directory, boundary in _scope(workspace):
         start = start or directory
         team_file = _marker(directory)
         if _mode(team_file):
             return _resolve(team_file, _read(team_file), store)
+        if exact:
+            raise ProtocolError(f"missing team descriptor: {team_file}; only this workspace's own binding is used: "
+                                "ask the owner to bind it again")
         # A fresh linked worktree lacks the untracked .agent-huddle/; without its own, use its main checkout's.
         linked = linked_worktree(directory) if boundary else None
         if linked is not None:

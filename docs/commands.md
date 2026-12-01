@@ -214,12 +214,16 @@ says `empty`). Use it to check a brief after editing it.
 ### `agent-huddle team-join`
 
 ```text
-agent-huddle team-join [--workspace DIR] [--agent NAME] [--channel C] [--path PATH] [--session ID | --new-session]
+agent-huddle team-join [--workspace DIR] [--exact] [--agent NAME] [--channel C] [--path PATH]
+    [--session ID | --new-session]
 ```
 
 Joins this workspace's team without being told the mailbox path.
 
-- `--workspace` is where the binding is looked for (default: the current directory).
+- `--workspace` is where the binding is looked for, from DIR upward (default: the current directory).
+- `--exact` takes only DIR's own `.agent-huddle/team.json`: never an enclosing binding, and never the main
+  checkout's for a linked worktree. Without one it exits 2 with `missing team descriptor: PATH`, before any seat
+  is taken. The generated launcher passes it.
 - `--agent` is your base role or a registered alias; default `HUDDLE_AGENT`, or `codex` when
   `CODEX_THREAD_ID` is set.
 - `--session` is this chat's stable ID; default `HUDDLE_SESSION`, or `CODEX_THREAD_ID` for codex.
@@ -328,9 +332,10 @@ python3 -I .agent-huddle/join.py --agent YOUR_PROVIDER --session YOUR_STABLE_CHA
 ```
 
 The launcher a binding writes for this machine; do not commit it. Any Python 3 can start it: it hands over
-to the installed runtime and runs `team-join` with `--workspace` set to its own workspace and `--path` to
-`--path` (default `.`). So it always joins the team of the workspace it lives in, wherever it is run, and
-routes by the place of the task. `--agent`, `--session`, `--new-session` and `--channel` are passed on.
+to the installed runtime and runs `team-join --exact` with `--workspace` set to its own workspace and `--path`
+to `--path` (default `.`). So it always joins the team of the workspace it lives in, wherever it is run, and
+routes by the place of the task. If that workspace's `team.json` is gone, it exits 2 rather than join an
+enclosing team; bind the workspace again. `--agent`, `--session`, `--new-session` and `--channel` are passed on.
 
 ### `agent-huddle-mcp`
 

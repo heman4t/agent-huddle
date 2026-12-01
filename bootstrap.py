@@ -268,7 +268,7 @@ p.add_argument("--channel", help="channel assigned by the owner")
 p.add_argument("--path", default=".", help="the directory of your task, where the brief's channel routes are "
                "matched (default: the current directory)")
 a = p.parse_args()
-args = [PYTHON_PATH, "-I", "-B", "-m", "agent_huddle", "team-join",
+args = [PYTHON_PATH, "-I", "-B", "-m", "agent_huddle", "team-join", "--exact",
         "--workspace", str(Path(__file__).resolve().parents[1]), "--path=" + a.path]
 for key in ("agent", "session", "channel"):
     value = getattr(a, key)

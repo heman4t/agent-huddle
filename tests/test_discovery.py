@@ -574,6 +574,21 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(own['team_file'], str(lane / '.agent-huddle' / 'team.json'))
         self.assertEqual(self.discover(lane / 'src'), own)
 
+    def test_exact_discovery_reads_only_the_workspaces_own_descriptor(self):
+        # What a launcher asks for: never an enclosing binding and never a linked worktree's main checkout.
+        from agent_huddle.discovery import discover
+        result = self.bind()
+        self.assertEqual(discover(self.project, exact=True), result)
+        lane, _ = self.worktree()
+        self.assertEqual(self.discover(lane)['via_worktree'], str(lane))  # without exact, as before
+        for start in (self.sub, lane, lane / 'src'):
+            with self.subTest(start=start):
+                with self.assertRaises(ValueError) as caught:
+                    discover(start, exact=True)
+                error = str(caught.exception)
+                self.assertIn(f'missing team descriptor: {start / ".agent-huddle" / "team.json"};', error)
+                self.assertIn('bind it again', error)
+
     def test_unbound_main_checkout_and_plain_trees_behave_as_before(self):
         lane, _ = self.worktree()
         with self.assertRaisesRegex(ValueError, 'no workspace team binding'):
