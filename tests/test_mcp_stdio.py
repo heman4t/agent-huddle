@@ -90,10 +90,24 @@ def modern(mid, method, params=None, meta=MODERN_META):
 
 
 def exchange(*messages, tools=TOOLS, instructions=None):
-    """Feed each message as one line (bytes go as they are), until EOF; return the response objects in output order."""
+    """Feed each message as one line (bytes go as they are), until EOF; return the response objects in output order.
+    serve() runs on a thread, so a server that never returns fails the test instead of hanging the whole run."""
     lines = [m if isinstance(m, bytes) else json.dumps(m).encode() + b"\n" for m in messages]
-    out = io.BytesIO()
-    serve(tools, stdin=io.BytesIO(b"".join(lines)), stdout=out, instructions=instructions)
+    out, raised = io.BytesIO(), []
+
+    def run():
+        try:
+            serve(tools, stdin=io.BytesIO(b"".join(lines)), stdout=out, instructions=instructions)
+        except BaseException as error:
+            raised.append(error)
+
+    server = threading.Thread(target=run, name="exchange", daemon=True)
+    server.start()
+    server.join(5.0)
+    if server.is_alive():
+        raise AssertionError("serve() was still running 5 s after its stdin ended")
+    if raised:
+        raise raised[0]
     return [json.loads(line) for line in out.getvalue().splitlines()]
 
 
