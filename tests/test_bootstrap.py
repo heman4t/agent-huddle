@@ -762,6 +762,22 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual((context["environment_reused"], Path(context["python"]).parents[1]), (False, env))
         subprocess.run([str(program), "--help"], check=True, capture_output=True, timeout=30)
 
+    def test_the_program_check_ignores_the_callers_python_variables(self):
+        # Bootstrap and every runtime call run with -I. A PYTHONHOME, or a PYTHONPATH that shadows agent_huddle, in the
+        # caller's shell must not fail the program check: on reuse its advice would delete a working runtime, and the
+        # rebuild in the same shell would fail too and leave none.
+        shadow = self.work / "shadow" / "agent_huddle"
+        shadow.mkdir(parents=True)
+        (shadow / "__init__.py").write_text("raise ImportError('a shadowing checkout')\n", encoding="utf-8")
+        for variables in ({"PYTHONHOME": str(self.work / "no such home")}, {"PYTHONPATH": str(shadow.parent)}):
+            with self.subTest(variables=sorted(variables)), patch.dict(os.environ, variables):
+                fresh = self.call()  # A fresh install under the first; a reuse after it.
+                self.assertTrue(fresh["self_test_passed"])
+                reused = self.call()
+                self.assertEqual((reused["environment_reused"], reused["python"]), (True, fresh["python"]))
+        program = Path(fresh["python"]).parent / ("agent-huddle.exe" if os.name == "nt" else "agent-huddle")
+        subprocess.run([str(program), "--help"], check=True, capture_output=True, timeout=30)
+
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_mailbox_root_in_a_symlink_loop_is_one_json_error_on_every_python(self):
         bootstrap = self.module()

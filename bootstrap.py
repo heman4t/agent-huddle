@@ -34,8 +34,8 @@ class SetupError(ValueError):
     pass
 
 
-def run(argv):
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+def run(argv, env=None):
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=120, env=env)
     if result.returncode:
         detail = result.stderr.strip() or result.stdout.strip()
         try:
@@ -218,10 +218,12 @@ def sync_installed(env, packages):
 def check_program(env, reused):
     """Run the agent-huddle program as a notice hook does: it starts the interpreter whose path pip wrote into it, so a
     path that relocation missed stops this run, not a later hook. On Windows the path is in the launcher .exe, which
-    exits non-zero when it cannot start that interpreter."""
+    exits non-zero when it cannot start that interpreter. Without the caller's PYTHON* variables, which -I ignores for
+    every other runtime call: a PYTHONHOME or PYTHONPATH in this shell says nothing about the environment."""
     program = env / ("Scripts/agent-huddle.exe" if os.name == "nt" else "bin/agent-huddle")
+    clean = {key: value for key, value in os.environ.items() if not key.upper().startswith("PYTHON")}
     try:
-        run([str(program), "--help"])
+        run([str(program), "--help"], env=clean)
     except (OSError, SetupError) as error:  # OSError: the program, or the interpreter it names, cannot be executed
         # A reused environment is refused, not repaired: the staging folder its program names is recorded nowhere
         # else, and deleting the environment lets the rerun rebuild it where launchers and hooks look for it.
