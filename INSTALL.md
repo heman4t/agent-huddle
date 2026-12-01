@@ -225,7 +225,9 @@ Remove only what the owner names.
 
 - User-level skill: `"$HUDDLE_PYTHON" -I -B -m agent_huddle hosts uninstall` prints what would be
   removed and exits 2; add `--yes` to remove it. A file that was edited after it was installed, or
-  that this tool did not install, is kept and reported. With `--host NAME`, a copy is kept when a
+  that this tool did not install, is kept and reported. So is this release's text with no receipt
+  beside it, which may be a copy you made by hand: `hosts install --yes` adopts it, and uninstall
+  then removes it. With `--host NAME`, a copy is kept when a
   host you did not name, and that is present, reads it now (it is the first copy of ours in that
   host's reading order); the output names that host. When that cannot be checked, the copy is kept,
   its row says `fail: kept, ...` and the command exits 2. Each `agent-huddle` skill

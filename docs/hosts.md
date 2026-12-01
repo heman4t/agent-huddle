@@ -76,11 +76,15 @@ What the command promises, each pinned by a test:
 - A symlink anywhere on the way is refused. A skill of the same name that it did not install is refused and
   left byte for byte. Its own copy that you edited is refused as "changed since it was installed".
 - `install` is idempotent and replaces only a file whose bytes still match its receipt, which is how a later
-  release replaces this one's text. `uninstall` removes a file only while it still matches its receipt.
-  Both check the copy they have just taken aside with one rename, so an edit saved after the plan was made goes
-  back in place and its row says "changed since it was installed"; a file saved there meanwhile is never
-  overwritten. If a new `SKILL.md` was saved before an edited copy could go back, the edited copy stays beside it
-  as `.agent-huddle-kept-...-SKILL.md`, and the row names it.
+  release replaces this one's text. `uninstall` removes a file only while it still matches its receipt, or holds
+  this release's text beside a receipt, which an update killed before replacing the receipt leaves. Without a
+  receipt, this release's exact text may be a copy you made by hand, so `uninstall` keeps it: `keep: SKILL.md holds
+  this release's exact text, but no receipt records that agent-huddle placed it (a copy made by hand, or an install
+  interrupted before its receipt); run install to adopt it, or delete it yourself`. `install` adopts it by writing
+  the receipt, and `uninstall` then removes it. Both check the copy they have just taken aside with one rename, so
+  an edit saved after the plan was made goes back in place and its row says "changed since it was installed"; a
+  file saved there meanwhile is never overwritten. If a new `SKILL.md` was saved before an edited copy could go
+  back, the edited copy stays beside it as `.agent-huddle-kept-...-SKILL.md`, and the row names it.
 - The new copy is placed with a hard link (on Windows, a rename), which never replaces a file, and the old copy is
   deleted only after that: a write that fails puts the old copy back, and if that fails too, its `fail:` row names
   where the old copy is kept. A skills folder on a file system without hard links (FAT, exFAT, some network drives)

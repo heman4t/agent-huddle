@@ -32,6 +32,9 @@ KEPT_NAME = re.compile(re.escape(KEPT) + r"[0-9a-f]{16}-SKILL\.md")
 # What to do with a copy kept aside that cannot go back by itself: putting it back takes a hard link (but on Windows).
 BY_HAND = "move it back as SKILL.md yourself, or delete it"
 UNRELATED = "refuse: an unrelated skill of the same name is there"
+UNRECORDED = ("keep: SKILL.md holds this release's exact text, but no receipt records that agent-huddle placed it (a"
+              " copy made by hand, or an install interrupted before its receipt); run install to adopt it, or delete"
+              " it yourself")
 # What link(2) says where the file system makes no hard links: EPERM on Linux (FAT, for one), ENOTSUP on macOS (FAT,
 # exFAT, SMB), EOPNOTSUPP from some network file systems, EMLINK where a file may have only one name. A placement
 # there could only rename over SKILL.md, which may discard a file saved meanwhile, so the location is refused instead.
@@ -405,8 +408,12 @@ def _uninstall_action(home, skills):
         if interrupted:
             return interrupted
         if recorded is None:
-            return "keep: not installed by agent-huddle" if _is(file) else "remove" if _leftovers(directory) else "absent"
-        if _is(file) and _digest(_head(file)) != recorded:
+            if _is(file):  # Copying SKILL.md by hand is supported: our exact text alone does not make it ours.
+                return UNRECORDED if _head(file) == SKILL else "keep: not installed by agent-huddle"
+            return "remove" if _leftovers(directory) else "absent"
+        # The receipt shows it installed here, so this release's text is ours too: an update killed before replacing
+        # the receipt leaves that.
+        if _is(file) and _digest(_head(file)) not in (recorded, _digest(SKILL)):
             return "keep: changed since it was installed"
         return "remove"
     except OSError as error:
@@ -607,7 +614,8 @@ def _removals(home, selected):
 
 
 def uninstall(home: Path, names=None, remove: bool = False) -> dict:
-    """Remove only a skill whose bytes still match its receipt; everything else is reported and kept.
+    """Remove only a skill whose bytes still match its receipt, or this release's text; everything else is reported
+    and kept. Without a receipt nothing is removed: a copy made by hand has none until install adopts it.
 
     A copy is kept while a present host left out of `names` reads it now: where install would put that host's copy
     does not matter, only which copy of ours comes first in its read order.
@@ -626,8 +634,8 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
             row["action"] = outcome[str(file)]
         elif row["action"] == "remove" and str(file) not in removed:
             try:
-                recorded = _recorded(file.parent)  # What is removed must match the receipt now.
-                left = _swap(file, (recorded,))
+                recorded = _recorded(file.parent)  # What is removed must match the receipt now, or be SKILL beside it.
+                left = _swap(file, (recorded, _digest(SKILL)) if recorded else ())
                 if left is None:
                     for path in (file.with_name(RECEIPT), *_leftovers(file.parent)):
                         path.unlink(missing_ok=True)

@@ -286,6 +286,50 @@ class HostsTests(unittest.TestCase):
         self.assertFalse(directory.exists())
         self.assertEqual(self.actions(hosts.install(self.home))["claude-code"], "install")
 
+    def test_an_update_killed_after_placing_skill_md_is_removed_by_uninstall(self):
+        # Killed before the receipt is replaced: the receipt still records the earlier text, and SKILL.md holds this
+        # release's. The receipt shows agent-huddle installed here, so our exact text is ours to remove.
+        self.roots(".claude")
+        skill = self.home / CLAUDE / "SKILL.md"
+        earlier = self.earlier(skill)
+        self.killed(self.home, 3)
+        self.assertEqual((skill.read_bytes(), hosts._recorded(skill.parent)),
+                         (hosts.SKILL, hashlib.sha256(earlier).hexdigest()))
+        before = self.snapshot()
+        self.assertEqual(self.actions(hosts.uninstall(self.home, ["claude-code"])), {"claude-code": "remove"})
+        self.assertEqual(self.snapshot(), before)
+        result, error = hosts.run(self.home, "uninstall", ["claude-code"], True)
+        self.assertEqual((self.actions(result), result["removed"], error),
+                         ({"claude-code": "remove"}, [str(skill)], None))
+        self.assertFalse(skill.parent.exists())
+
+    def test_our_exact_text_without_a_receipt_is_kept_by_uninstall_until_install_adopts_it(self):
+        # Copying SKILL.md by hand is a supported path, so without a receipt our exact text may be the owner's own copy:
+        # uninstall keeps it and says how to have it removed. install writes the receipt, and then it is ours.
+        keep = ("keep: SKILL.md holds this release's exact text, but no receipt records that agent-huddle placed it (a"
+                " copy made by hand, or an install interrupted before its receipt); run install to adopt it, or delete"
+                " it yourself")
+        for case in ("copied by hand", "an install killed before its receipt"):
+            with self.subTest(case=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                if case == "copied by hand":
+                    skill.parent.mkdir(parents=True)
+                    skill.write_bytes(hosts.SKILL)
+                else:
+                    self.killed(home, 3)
+                before = self.snapshot()
+                self.assertEqual(self.actions(hosts.uninstall(home, ["claude-code"])), {"claude-code": keep})
+                result, error = hosts.run(home, "uninstall", ["claude-code"], True)
+                self.assertEqual((self.actions(result), result["removed"], error), ({"claude-code": keep}, [], None))
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(hosts.install(home, ["claude-code"])["written"], [str(skill)])
+                result, error = hosts.run(home, "uninstall", ["claude-code"], True)
+                self.assertEqual((self.actions(result), result["removed"], error),
+                                 ({"claude-code": "remove"}, [str(skill)], None))
+                self.assertFalse(skill.parent.exists())
+
     def test_uninstall_removes_only_files_that_still_match_what_was_installed(self):
         self.roots(".claude", ".codex", ".gemini/antigravity")
         hosts.install(self.home)
@@ -533,8 +577,6 @@ class HostsTests(unittest.TestCase):
                     before = self.snapshot()
                     self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": planned})
                     self.assertEqual(self.snapshot(), before)
-                    if case == "a copy of ours" and command == "uninstall":
-                        continue  # SKILL.md's text is not the one its receipt records until install completes it.
                     result, error = hosts.run(home, command, ["claude-code"], True)
                     self.assertEqual((self.actions(result), error),
                                      ({"claude-code": planned if command == "install" else "remove"}, None))
