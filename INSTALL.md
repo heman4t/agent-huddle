@@ -90,7 +90,8 @@ from it: `context_file`, and `python`, the interpreter every later command uses:
 HUDDLE_PYTHON=/the/python/value/from/the/output
 ```
 
-Running the same command again is safe: it reuses the environment and changes nothing.
+Running the same command again is safe: it reuses the environment, leaves the runtime and mailbox as
+they are, and rewrites the context file.
 
 ## 4. Let every agent host find it
 
