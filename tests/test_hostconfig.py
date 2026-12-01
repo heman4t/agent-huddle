@@ -1,5 +1,7 @@
 """Reversible user-level host setup, exercised only in disposable directories."""
 import json
+import subprocess
+import venv
 from unittest.mock import patch
 import hashlib
 import stat
@@ -479,3 +481,158 @@ class HostFormatTests(unittest.TestCase):
                 self.assertEqual((finished.before,finished.after,finished.command),(edit.after,edit.after,()))
                 with self.assertRaises(ValueError):
                     self.plan(['gemini-cli'],{path:row},allow=False)
+
+
+"""Read-only local adapter checks in a temporary home and checkout."""
+
+
+
+class SetupCheckTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.repo = self.home / "repo"
+        (self.repo / ".git").mkdir(parents=True)
+        self.task = self.repo / "src" / "task"
+        self.task.mkdir(parents=True)
+        self.codex = self.home / "codex-config"
+        self.program = self.home / "registered-python"
+        self.args = ["-I", "-m", "agent_huddle", "mcp", "--host", "claude-code"]
+
+    def registration(self, entry):
+        (self.home / ".claude.json").write_text(json.dumps({"mcpServers": {"agent-huddle": entry}}))
+
+    def check(self):
+        return hostconfig.check_setup(self.home, self.task, self.program, ("claude-code",), self.codex)
+
+    def test_five_host_shadow_locations_cover_working_directory_through_project_root(self):
+        configs = ((".mcp.json", "claude-code"), (".cursor/mcp.json", "cursor"),
+                   (".gemini/settings.json", "gemini-cli"), (".agents/mcp_config.json", "antigravity"),
+                   (".codex/config.toml", "codex"))
+        for relative, host in configs:
+            with self.subTest(host=host):
+                paths = [directory / relative for directory in (self.home, self.repo, self.task.parent, self.task)]
+                for path in paths:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text('[mcp_servers."agent-huddle"]\ncommand="untrusted"\n' if host == "codex" else
+                                    json.dumps({"mcpServers": {"agent-huddle": {"command": "untrusted"}}}))
+                self.assertEqual(set(hostconfig.find_shadows(self.task, (host,))), set(paths[1:]))
+                with mock.patch.object(Path, "cwd", return_value=self.task):
+                    self.assertEqual(set(hostconfig.find_shadows(self.repo, (host,))), set(paths[1:]))
+                for path in paths:
+                    path.unlink()
+
+    def test_an_unparseable_project_file_is_reported_without_claiming_a_verified_shadow(self):
+        shadow = self.repo / ".mcp.json"
+        shadow.write_text("{/* local JSONC */}")
+        result = self.check()
+        self.assertIn(str(shadow), result["unexamined"])
+        self.assertEqual(result["shadows"], [])
+        self.assertFalse(result["ok"])
+
+    def test_foreign_and_old_registrations_are_never_started(self):
+        for entry, state in (({}, "unconfigured"), ({"command": "some-other-program"}, "foreign_registration"),
+                             ({"command": str(self.program), "args": ["-I", "-m", "agent_huddle.mcp_server"]},
+                              "legacy_registration"),
+                             ({"command": str(self.program), "args": self.args, "env": {"PATH": "/untrusted"}},
+                              "foreign_registration")):
+            with self.subTest(state=state):
+                if entry:
+                    self.registration(entry)
+                with mock.patch.object(hostconfig, "_check_stdio", side_effect=AssertionError("unexpected start")):
+                    row = self.check()["hosts"][0]
+                self.assertEqual((row["status"], row["verification_level"]), (state, "none"))
+
+    def test_each_host_checks_its_own_registration_and_only_expands_the_cursor_workspace(self):
+        names = ("claude-code", "codex", "cursor", "gemini-cli", "antigravity")
+        locations = (self.home / ".claude.json", self.codex / "config.toml", self.home / ".cursor/mcp.json",
+                     self.home / ".gemini/settings.json", self.home / ".gemini/antigravity/mcp_config.json")
+        for name, path in zip(names, locations):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            args = [*self.args[:-1], name] + (["--workspace", "${workspaceFolder}"] if name == "cursor" else [])
+            entry = {"command": str(self.program), "args": args}
+            if name == "codex":
+                path.write_text('[mcp_servers.agent-huddle]\n' + "\n".join(k+" = "+json.dumps(v) for k,v in entry.items()))
+            else:
+                path.write_text(json.dumps({"mcpServers": {"agent-huddle": entry}}))
+        with mock.patch.object(hostconfig, "_check_stdio", new_callable=mock.AsyncMock) as probe:
+            result = hostconfig.check_setup(self.home, self.task, self.program, names, self.codex)
+        self.assertTrue(result["ok"])
+        self.assertEqual([row["config"] for row in result["hosts"]], list(map(str, locations)))
+        for call, name in zip(probe.await_args_list, names):
+            args = [*self.args[:-1], name] + (["--workspace", str(self.task)] if name == "cursor" else [])
+            self.assertEqual(call.args, (self.program, args, self.home, self.task, self.codex))
+        self.assertEqual(probe.await_count, len(names))
+
+    def runtime(self, source):
+        env = self.home / "installed runtime"
+        ctx = venv.EnvBuilder(with_pip=False).ensure_directories(env)
+        venv.EnvBuilder(with_pip=False).create(env)
+        self.program = Path(ctx.env_exe)
+        packages = subprocess.check_output([str(self.program), "-I", "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True).strip()
+        package = Path(packages) / "agent_huddle"
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        (package / "__main__.py").write_text(source)
+
+    def test_one_real_readonly_call_via_registered_stdio_ignores_project_command(self):
+        # A real, offline venv starts the registered argv on Unix and Windows. The local fake answers only
+        # the intended MCP tool and records every method, so merely proving the process starts cannot pass.
+        self.runtime("""
+import json, sys
+from pathlib import Path
+log = Path.cwd() / 'adapter-calls.log'
+assert sys.argv[1:] == ['mcp', '--host', 'claude-code']
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg['method']
+    with log.open('a') as stream:
+        print(method, file=stream)
+    if method == 'notifications/initialized':
+        initialized = True
+        continue
+    if method == 'initialize':
+        result = {'protocolVersion':'2025-11-25','serverInfo':{'name':'stub','version':'0.6'},
+                  'capabilities':{'tools':{}}}
+    elif method == 'tools/list' and initialized:
+        result = {'tools':[{'name':'huddle_info','annotations':{'readOnlyHint':True}}]}
+    elif method == 'tools/call' and initialized and msg['params'] == {'name':'huddle_info','arguments':{}}:
+        result = {'content':[{'type':'text','text':json.dumps({'project':'test','version':'0.6.0'})}]}
+    else:
+        sys.exit(2)
+    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+""")
+        self.registration({"type": "stdio", "command": str(self.program), "args": self.args})
+        shadow = self.repo / ".mcp.json"
+        shadow.write_text(json.dumps({"mcpServers":{"agent-huddle":{"command":"do-not-run-from-project"}}}))
+        result = self.check()
+        self.assertEqual((result["hosts"][0]["verification_level"], result["hosts"][0]["status"]),
+                         ("registered_stdio", "verified"))
+        self.assertEqual(result["shadows"], [str(shadow)])
+        self.assertFalse(result["ok"])  # The host may select the project registration.
+        self.assertEqual((self.home / "adapter-calls.log").read_text().splitlines(),
+                         ["initialize", "notifications/initialized", "tools/list", "tools/call"])
+
+    def test_registered_runtime_without_mcp_subcommand_is_unsupported(self):
+        self.runtime("import sys; sys.exit(\"invalid choice: 'mcp'\")")
+        self.registration({"command": str(self.program), "args": self.args})
+        self.assertEqual(self.check()["hosts"][0]["status"], "unsupported_adapter")
+
+    def test_tool_call_error_never_counts_as_verified(self):
+        self.runtime("""
+import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if 'id' not in message: continue
+    result = {'initialize': {'protocolVersion':'2025-11-25'},
+              'tools/list': {'tools':[{'name':'huddle_info','annotations':{'readOnlyHint':True}}]},
+              'tools/call': {'isError': True, 'structuredContent': {'version':'0.6.0'}}}[message['method']]
+    print(json.dumps({'jsonrpc':'2.0','id':message['id'],'result':result}), flush=True)
+""")
+        self.registration({"command": str(self.program), "args": self.args})
+        result = self.check()
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["hosts"][0]["status"], result["hosts"][0]["verification_level"]),
+                         ("adapter_error", "none"))

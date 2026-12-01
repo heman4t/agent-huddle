@@ -1,5 +1,6 @@
 """Preview, verify and reverse the owner's user-scope MCP registrations."""
 from __future__ import annotations
+import asyncio
 import shlex
 import shutil
 from contextlib import contextmanager, nullcontext
@@ -528,3 +529,209 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
         notes.append(approval_policy(host, allow))
         notes.extend(_existing_named_grants(home, host))
     return edits, notes
+
+
+_CHECK_PROJECT_FILES = {"claude-code": ".mcp.json", "codex": ".codex/config.toml", "cursor": ".cursor/mcp.json",
+                        "gemini-cli": ".gemini/settings.json", "antigravity": ".agents/mcp_config.json"}
+_CHECK_USER_FILES = {"claude-code": ".claude.json", "cursor": ".cursor/mcp.json",
+                     "gemini-cli": ".gemini/settings.json"}
+_CHECK_LIMIT = 1 << 20
+
+
+def _check_entry(path):
+    """Read only the registration's own scope. An unparseable file cannot prove the name is absent."""
+    try:
+        kind = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(kind):
+        raise ValueError("configuration is not a regular file")
+    with path.open("rb") as stream:
+        data = stream.read(_CHECK_LIMIT + 1)
+    if len(data) > _CHECK_LIMIT:
+        raise ValueError("configuration exceeds 1 MiB")
+    text = data.decode("utf-8")
+    parsed = _parse_toml(text) if path.suffix == ".toml" else json.loads(text)
+    key = "mcp_servers" if path.suffix == ".toml" else "mcpServers"
+    if not isinstance(parsed, dict) or not isinstance(parsed.get(key, {}), dict):
+        raise ValueError("invalid server registration table")
+    servers = parsed.get(key, {})
+    if "agent-huddle" in servers and not isinstance(servers["agent-huddle"], dict):
+        raise ValueError("invalid agent-huddle entry")
+    return servers.get("agent-huddle")
+
+
+def _shadow_files(workspace, names):
+    workspace, cwd = workspace.resolve(strict=True), Path.cwd().resolve()
+    start = cwd if cwd.is_relative_to(workspace) else workspace
+    directories = [start, *start.parents]
+    # A linked worktree has a .git file, an ordinary checkout a .git directory. A plain bound workspace can
+    # supply its own boundary. With no marker, use only directories between start and the supplied workspace.
+    root = next((part for part in directories if (part / ".git").exists()), None)
+    if root is None:
+        root = next((part for part in directories if (part / ".agent-huddle" / "team.json").is_file()), workspace)
+    shadowed, unexamined = [], []
+    for directory in directories:
+        for name in dict.fromkeys(names):
+            relative = _CHECK_PROJECT_FILES.get(name)
+            if not relative:
+                continue
+            path = directory / relative
+            try:
+                if path.parent != directory and path.parent.is_symlink():
+                    raise ValueError("project config directory is a symlink")
+                if _check_entry(path) is not None:
+                    shadowed.append(path)
+            except (OSError, ValueError, RecursionError):
+                unexamined.append(path)
+        if directory == root:
+            break
+    return shadowed, unexamined
+
+
+def find_shadows(workspace: Path, names: tuple) -> list[Path]:
+    """Project files with an agent-huddle registration. Fail closed when a file could not be inspected."""
+    found, uncertain = _shadow_files(workspace, names)
+    if uncertain:
+        raise ValueError("cannot check project MCP configuration: " + ", ".join(map(str, uncertain)))
+    return found
+
+
+class _CheckFailure(ValueError):
+    def __init__(self, status, detail):
+        super().__init__(detail)
+        self.status = status
+
+
+async def _check_stdio(command, args, home, workspace, codex_home):
+    """Speak MCP directly to the registered adapter, without a model, provider, or write tool."""
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR",
+                                             "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_STATE_HOME")
+           if key in os.environ}
+    env.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(codex_home))
+    proc = await asyncio.create_subprocess_exec(str(command), *args, cwd=home, env=env, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=_CHECK_LIMIT)
+    initial_error = asyncio.create_task(proc.stderr.read(4096))
+
+    async def write(message):
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
+        await proc.stdin.drain()
+
+    async def request(idx, method, params):
+        await write({"id": idx, "method": method, "params": params})
+        for _ in range(64):
+            raw = await proc.stdout.readline()
+            if not raw:
+                error = await initial_error
+                if b"invalid choice: 'mcp'" in error:
+                    raise _CheckFailure("unsupported_adapter", "installed runtime lacks the mcp subcommand")
+                raise _CheckFailure("adapter_error", "adapter exited before replying")
+            msg = json.loads(raw)
+            if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+                raise ValueError("invalid MCP response")
+            if "method" in msg:
+                if "id" in msg:
+                    if msg["method"] == "roots/list":
+                        await write({"id": msg["id"], "result": {"roots": [{"uri": workspace.as_uri()}]}})
+                    elif msg["method"] == "ping":
+                        await write({"id": msg["id"], "result": {}})
+                    else:
+                        await write({"id": msg["id"], "error": {"code": -32601, "message": "method unavailable"}})
+                continue
+            if type(msg.get("id")) is not int or msg["id"] != idx or not isinstance(msg.get("result"), dict):
+                raise _CheckFailure("adapter_error", f"adapter did not return a valid response to {method}")
+            return msg["result"]
+        raise ValueError("too many MCP messages")
+
+    async def probe():
+        init = await request(1, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {"roots": {}},
+                            "clientInfo": {"name": "agent-huddle-setup-check", "version": "1"}})
+        if init.get("protocolVersion") not in ("2025-06-18", "2025-11-25"):
+            raise _CheckFailure("unsupported_adapter", "adapter did not negotiate a supported MCP version")
+        await write({"method": "notifications/initialized"})
+        listing = await request(2, "tools/list", {})
+        tool = next((t for t in listing.get("tools", []) if isinstance(t, dict) and t.get("name") == "huddle_info"), {})
+        if tool.get("annotations", {}).get("readOnlyHint") is not True:
+            raise _CheckFailure("unsupported_adapter", "adapter does not advertise read-only huddle_info")
+        reply = await request(3, "tools/call", {"name": "huddle_info", "arguments": {}})
+        if reply.get("isError", False) is not False:
+            raise _CheckFailure("adapter_error", "huddle_info reported an error")
+        info = reply.get("structuredContent")
+        if info is None:
+            contents = reply.get("content", [])
+            payload = next((c["text"] for c in contents if isinstance(c, dict) and c.get("type") == "text"
+                            and isinstance(c.get("text"), str)), "")
+            info = json.loads(payload)
+        if not isinstance(info, dict) or not isinstance(info.get("version"), str):
+            raise _CheckFailure("adapter_error", "huddle_info returned an unrecognized result")
+
+    try:
+        await asyncio.wait_for(probe(), timeout=6)
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        proc.stdin.close()
+        initial_error.cancel()
+        await asyncio.gather(initial_error, return_exceptions=True)
+        # Drain the pipes after termination: asyncio's wait can otherwise block on a full pipe.
+        await asyncio.wait_for(proc.communicate(), timeout=2)
+
+
+def _check_user_path(home, codex_home, name):
+    if name == "codex":
+        return codex_home / "config.toml"
+    if name == "antigravity":
+        paths = [home / ".gemini" / sub / "mcp_config.json" for sub in ("config", "antigravity")]
+        present = [p for p in paths if p.is_file()]
+        if len(present) > 1:
+            raise _CheckFailure("ambiguous_config", "multiple Antigravity registration files exist")
+        return present[0] if present else paths[0]
+    if name not in _CHECK_USER_FILES:
+        raise _CheckFailure("unsupported_host", "this host has no supported user registration")
+    return home / _CHECK_USER_FILES[name]
+
+
+def check_setup(home: Path, workspace: Path, python: Path, names: tuple, codex_home: Path) -> dict:
+    """Read registrations and verify the actual huddle_info call through an exact owner-configured stdio command."""
+    found, uncertain = _shadow_files(workspace, names)
+    rows = []
+    for name in names:
+        row = {"host": name, "verification_level": "none"}
+        try:
+            path = _check_user_path(home, codex_home, name)
+            row["config"] = str(path)
+            entry = _check_entry(path)
+            if entry is None:
+                raise _CheckFailure("unconfigured", "no user-scope agent-huddle registration")
+            args = ["-I", "-m", "agent_huddle", "mcp", "--host", name]
+            if name == "cursor":
+                args += ["--workspace", "${workspaceFolder}"]
+            if entry.get("command") == str(python) and isinstance(entry.get("args"), list) and \
+                    "agent_huddle.mcp_server" in entry["args"]:
+                raise _CheckFailure("legacy_registration", "legacy env-bound adapter registration")
+            allowed = {"type", "command", "args", "env", "trust", "default_tools_approval_mode", "enabled"}
+            if (not python.is_absolute() or entry.get("command") != str(python) or entry.get("args") != args
+                    or entry.get("type", "stdio") != "stdio" or entry.get("env", {}) != {}
+                    or entry.get("enabled", True) is not True or entry.keys() - allowed):
+                raise _CheckFailure("foreign_registration", "registration differs from this installation's command")
+            if name == "cursor":
+                args[-1] = str(workspace.resolve(strict=True))
+            try:
+                asyncio.run(_check_stdio(python, args, home, workspace.resolve(strict=True), codex_home))
+            except _CheckFailure:
+                raise
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError, asyncio.TimeoutError):
+                raise _CheckFailure("adapter_error", "registered stdio adapter unavailable or returned invalid MCP") from None
+            row.update(status="verified", verification_level="registered_stdio",
+                       detail="huddle_info replied over the registered adapter; host tool loading and approval unverified")
+        except _CheckFailure as error:
+            row.update(status=error.status, detail=str(error))
+        except (ValueError, OSError, RecursionError):
+            row.update(status="unreadable_config", detail="user configuration could not be read or parsed")
+        rows.append(row)
+    return {"ok": bool(rows) and all(row["status"] == "verified" for row in rows) and not (found or uncertain),
+            "hosts": rows, "shadows": list(map(str, found)), "unexamined": list(map(str, uncertain)),
+            "advisory": "Project registrations may override user registrations. Direct checks use only user registrations."}
