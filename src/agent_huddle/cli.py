@@ -335,7 +335,7 @@ class Mailbox(ChannelStore):
 
 # What readable JSON leaves raw that line readers and terminals act on: DEL, the C1 controls (NEL among them)
 # and the Unicode line and paragraph separators. Outside its strings JSON is ASCII, so escaping them changes no value.
-RAW_BREAKS = re.compile("[\x7f-\x9f  ]")
+RAW_BREAKS = re.compile("[\x7f-\x9f\u2028\u2029]")
 
 
 def emit(value) -> None:
