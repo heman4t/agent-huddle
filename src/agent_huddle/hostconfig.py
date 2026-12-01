@@ -31,7 +31,7 @@ class Edit:
     command: tuple[str, ...] = ()
 
 
-def _parse_toml(text):
+def _parse_toml(text, *, parse_float=float):
     try:
         import tomllib
     except ImportError:  # The offline 3.10 bootstrap includes pip with its TOML reader.
@@ -42,7 +42,7 @@ def _parse_toml(text):
                 from pip._vendor import tomli as tomllib
             except ImportError:
                 raise ValueError("reading Codex TOML needs Python 3.11+ or tomli on Python 3.10") from None
-    return tomllib.loads(text)
+    return tomllib.loads(text, parse_float=parse_float)
 
 
 def _verify_native(edit):
@@ -206,7 +206,7 @@ def read_receipt(state: Path) -> dict:
                 or not isinstance(row["host"], str) or type(row["mode"]) is not int or not 0 <= row["mode"] <= 0o777
                 or not isinstance(row["after"], str) or not re.fullmatch(r"[0-9a-f]{64}", row["after"])):
             raise ValueError("invalid file entry in setup receipt")
-        for digest in (row["before"], row.get("previous")):
+        for digest in (row["before"], row.get("previous"), row.get("entry_sha256"), row.get("previous_entry_sha256")):
             if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
                 raise ValueError("invalid file digest in setup receipt")
         backup = row["backup"]
@@ -305,7 +305,15 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
                     _setup_write(backup, edit.before)
                 rows[key] = {"host": edit.host, "before": old, "mode": 0o600 if mode is None else mode,
                              "backup": backup.relative_to(state).as_posix() if backup else None, "backup_sha256": old}
-            rows[key].update(previous=old, after=_file_hash(edit.after))
+            row = rows[key]
+            if edit.host in _HOST_CLIENTS:
+                if "previous" not in row and "entry_sha256" in row:
+                    row["previous_entry_sha256"] = row["entry_sha256"]
+                if edit.host == "codex":
+                    row["entry_sha256"] = _file_hash(_codex_block(edit.after.decode("utf-8"))[0].encode())
+                else:
+                    row["entry_sha256"] = _json_entry_hash(_formats_json(edit.after)["mcpServers"]["agent-huddle"])
+            row.update(previous=old, after=_file_hash(edit.after))
         # Publish the journal only after all backups are synced, and before touching any host config.
         if todo:
             _save_setup_receipt(state, receipt)
@@ -316,6 +324,7 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
         for name in planned_names.values():
             if name in rows and "previous" in rows[name]:
                 del rows[name]["previous"]
+                rows[name].pop("previous_entry_sha256", None)
                 dirty = True
         if policy and any(receipt["policy"].get(key) != value for key, value in policy.items()):
             receipt["policy"].update(policy)
@@ -326,7 +335,8 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
 
 
 def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) -> dict:
-    report = {"receipt": str(state / "receipt.json"), "dry_run": not yes, "restored": [], "removed": [], "kept": []}
+    report = {"receipt": str(state / "receipt.json"), "dry_run": not yes,
+              "restored": [], "removed": [], "unregistered": [], "already_absent": [], "kept": []}
     if not read_receipt(state)["files"]:
         return report
     with _setup_lock(state) if yes else nullcontext():
@@ -337,17 +347,19 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
             row = rows[name]
             path = Path(name)
             original = _original_bytes(state, row)
-            current, _ = _config_bytes(path)
+            current, mode = _config_bytes(path)
             digest = _file_hash(current)
             if digest == row["before"]:
                 operation = None  # Already undone, or interrupted before the apply.
             elif digest != row["after"] and not ("previous" in row and digest == row["previous"]):
-                report["kept"].append(name)
-                continue
+                operation, original = _undo_changed_entry(row, current, original)
+                report[operation].append(name)
+                if operation == "kept":
+                    continue
             else:
                 operation = "removed" if original is None else "restored"
                 report[operation].append(name)
-            todo.append((path, operation, original, row["mode"], digest))
+            todo.append((path, operation, original, mode if operation == "unregistered" else row["mode"], digest))
         if yes:
             for path, operation, original, mode, digest in todo:
                 if _file_hash(_config_bytes(path)[0]) != digest:
@@ -355,7 +367,7 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
                 if operation == "removed":
                     path.unlink()
                     _sync_dir(path.parent)
-                elif operation == "restored":
+                elif operation in ("restored", "unregistered"):
                     _setup_write(path, original, mode, expected=digest)
                 del receipt["files"][str(path)]
             if todo:
@@ -436,6 +448,99 @@ def _formats_json(data):
     if not isinstance(obj, dict):
         raise ValueError("expected a JSON object")
     return obj
+
+
+def _json_member(text, opening, name):
+    """Value start and removal span of one member in an already validated, duplicate-free JSON object."""
+    decoder = json.JSONDecoder()
+    space = re.compile(r"[ \t\r\n]*").match
+    pos = opening + 1
+    while True:
+        key, after_key = decoder.raw_decode(text, space(text, pos).end())
+        colon = space(text, after_key).end()
+        start = space(text, colon + 1).end()
+        _, end = decoder.raw_decode(text, start)
+        separator = space(text, end).end()
+        if key == name:
+            if text[separator] == ",":
+                return start, pos, separator + 1
+            return start, pos if pos == opening + 1 else pos - 1, end
+        pos = separator + 1
+
+
+def _json_entry_hash(entry):
+    return _file_hash(json.dumps(entry, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+
+
+def _codex_block(text):
+    if text.count(_CODEX_MARK) == 1 and text.count(_CODEX_END) == 1:
+        block = re.search(r"^" + _CODEX_MARK + r"\n.*?^" + _CODEX_END + r"\n", text, re.M | re.S)
+        if block is not None:
+            return block
+    raise ValueError("missing or conflicting Codex setup markers")
+
+
+def _undo_changed_entry(row, data, original):
+    if row.get("entry_sha256") and row["host"] in _HOST_CLIENTS:
+        try:
+            entry, remainder = _entry_removal(row["host"], data, original)
+        except (ValueError, RecursionError):
+            pass  # A malformed, ambiguous or owner-edited registration stays untouched.
+        else:
+            if entry is None:
+                return "already_absent", None
+            if entry == row["entry_sha256"] or ("previous" in row and entry == row.get("previous_entry_sha256")):
+                return "unregistered", remainder
+    return "kept", None
+
+
+def _entry_removal(host, data, original):
+    """Return the installed entry's digest and the config bytes without it. None means it is already absent."""
+    if data is None:
+        return None, None
+    if host == "codex":
+        text = data.decode("utf-8")
+        # A TOML NaN compares unequal to itself as a float. Keep numeric spelling and type during this comparison.
+        def float_token(token):
+            return (float, token)
+        config = _parse_toml(text, parse_float=float_token)
+        servers = config.get("mcp_servers", {})
+        if not isinstance(servers, dict):
+            raise ValueError("invalid mcp_servers table")
+        if "agent-huddle" not in servers and _CODEX_MARK not in text and _CODEX_END not in text:
+            return None, None
+        block = _codex_block(text)
+        marked = _parse_toml(block[0]).get("mcp_servers", {})
+        if (not isinstance(marked, dict) or "agent-huddle" not in servers
+                or marked.get("agent-huddle") != servers["agent-huddle"]):
+            raise ValueError("the Codex registration differs from the marked block")
+        trimmed = text[:block.start()] + text[block.end():]
+        after = _parse_toml(trimmed, parse_float=float_token)
+        del servers["agent-huddle"]
+        if not servers and "mcp_servers" not in after:
+            config.pop("mcp_servers")
+        if config != after:
+            raise ValueError("removing the Codex block would change other settings")
+        return _file_hash(block[0].encode()), trimmed.encode()
+
+    config = _formats_json(data)
+    servers = config.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("invalid mcpServers object")
+    if "agent-huddle" not in servers:
+        return None, None
+    entry = servers["agent-huddle"]
+    if not isinstance(entry, dict):
+        raise ValueError("invalid server registration")
+    # Ignore key ordering inside the owned entry. Splice its member out of the original text so unrelated
+    # spacing, UTF-8 BOM, number spellings and other servers survive byte for byte.
+    fingerprint = _json_entry_hash(entry)
+    text = data.decode("utf-8")
+    opening = text.index("{")
+    container, start, end = _json_member(text, opening, "mcpServers")
+    if len(servers) > 1 or original is not None and "mcpServers" in _formats_json(original):
+        _, start, end = _json_member(text, container, "agent-huddle")
+    return fingerprint, (text[:start] + text[end:]).encode("utf-8")
 
 
 def _json_server(path, before, entry, owned):

@@ -836,3 +836,117 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertEqual(again["result"]["applied"], [])
         self.assertTrue(self.setup_command(None, codex_home=lower, undo=True, yes=True)["ok"])
         self.assertFalse((upper / "config.toml").exists())
+
+    def test_undo_removes_only_the_registered_json_member_after_unrelated_edits(self):
+        path = self.home / ".cursor/mcp.json"
+        path.parent.mkdir()
+        path.write_bytes(b'{"mcpServers": {}, "theme": "old"}\n')
+        done = self.setup_command(yes=True)
+        state = Path(done["receipt"]).parent
+        entry = json.loads(path.read_bytes())["mcpServers"]["agent-huddle"]
+        prefix = b'\xef\xbb\xbf{\r\n "theme":"updated", "scaled": 1.0000000000000000001, "mcpServers":{'
+        suffix = b' "other": {"command": "preserve"}, "later": {}}}\r\n'
+        current = prefix + b'"agent-huddle":' + json.dumps(entry).encode() + b',' + suffix
+        path.write_bytes(current)
+        preview = self.setup_command(None, undo=True)
+        self.assertTrue(preview["ok"])
+        self.assertEqual(preview["result"]["unregistered"], [str(path)])
+        self.assertEqual(path.read_bytes(), current)
+        with mock.patch.object(hostconfig, "_save_setup_receipt", side_effect=OSError("interrupted")), \
+                self.assertRaisesRegex(OSError, "interrupted"):
+            self.setup_command(None, undo=True, yes=True)
+        self.assertEqual(path.read_bytes(), prefix + suffix)
+        self.assertIn(str(path), hostconfig.read_receipt(state)["files"])
+        result = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["result"]["already_absent"], [str(path)])
+        self.assertEqual(path.read_bytes(), prefix + suffix)
+        self.assertFalse(hostconfig.read_receipt(state)["files"])
+
+    def test_undo_keeps_changed_and_ambiguous_json_registrations_and_legacy_receipts(self):
+        done = self.setup_command(yes=True)
+        path = Path(done["edits"][0]["path"])
+        receipt = Path(done["receipt"])
+        original = path.read_bytes()
+        for current in (original.replace(b'"command":', b'"owner": true, "command":'),
+                        original.replace(b'"command":', b'"command": "duplicate", "command":'),
+                        original.replace(b'"mcpServers":', b'/* user comment */ "mcpServers":')):
+            with self.subTest(content=current):
+                path.write_bytes(current)
+                result = self.setup_command(None, undo=True, yes=True)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["result"]["kept"], [str(path)])
+                self.assertEqual(path.read_bytes(), current)
+        previous_receipt = json.loads(receipt.read_bytes())
+        self.assertRegex(previous_receipt["files"][str(path)].pop("entry_sha256"), r"^[0-9a-f]{64}$")
+        receipt.write_text(json.dumps(previous_receipt), encoding="utf-8")
+        current = original + b"\n"
+        path.write_bytes(current)
+        self.assertEqual(self.setup_command(None, undo=True, yes=True)["result"]["kept"], [str(path)])
+        self.assertEqual(path.read_bytes(), current)
+
+    def test_undo_removes_exact_codex_block_only_when_other_toml_meanings_are_preserved(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        initial = b'model = "owner"\nsample = nan\n'
+        path.write_bytes(initial)
+        done = self.setup_command(("codex",), yes=True)
+        original = path.read_bytes()
+        block = original[len(initial):]
+        prefix = b'model = "new owner setting"  # keep spacing\r\nsample = nan\r\n'
+        tail = b'\r\n[mcp_servers.other]\ncommand="keep"\r\n'
+        handwritten = block.split(b"\n", 1)[1].rsplit(b"# <<<", 1)[0]
+        # The markers are example text. Removing the example would leave the actual registration active.
+        example = prefix + b"description = '''\n" + block + b"'''\n" + handwritten + tail
+        for current in (example, prefix + block.replace(b'command =', b'command  =') + tail,
+                        prefix + block + b'enabled=false\n' + tail,
+                        prefix + block + tail + b'# <<< agent-huddle setup\n',
+                        prefix + block.replace(b'# <<< agent-huddle setup\n', b'') + tail):
+            with self.subTest(current=current):
+                path.write_bytes(current)
+                result = self.setup_command(None, undo=True, yes=True)
+                self.assertEqual(result["result"]["kept"], [str(path)])
+                self.assertEqual(path.read_bytes(), current)
+        path.write_bytes(prefix + block + tail)
+        result = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["result"]["unregistered"], [str(path)])
+        self.assertEqual(path.read_bytes(), prefix + tail)
+        self.assertFalse(hostconfig.read_receipt(Path(done["receipt"]).parent)["files"])
+
+    def test_removing_the_only_huddle_entry_preserves_new_settings_and_current_mode(self):
+        done = self.setup_command(yes=True)
+        path = Path(done["edits"][0]["path"])
+        entry = json.loads(path.read_bytes())["mcpServers"]["agent-huddle"]
+        current = b'{"theme":"mine",  "mcpServers":{"agent-huddle":' + json.dumps(entry).encode() + b'}}\n'
+        path.write_bytes(current)
+        if os.name != "nt":
+            path.chmod(0o640)
+        self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+        self.assertEqual(path.read_bytes(), b'{"theme":"mine"}\n')
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+
+
+    def test_unrelated_edit_after_interrupted_gemini_update_can_undo_previous_registration(self):
+        with mock.patch("shutil.which", return_value=str(Path(sys.executable))), \
+                mock.patch.object(hostconfig, "_verify_native"):
+            done = self.setup_command(("gemini-cli",), yes=True, allow=True)
+            path = Path(done["edits"][0]["path"])
+            trusted = path.read_bytes()
+            replace = os.replace
+
+            def interrupt_before_config(src, dst):
+                if Path(dst) == path:
+                    raise OSError("interrupted")
+                replace(src, dst)
+
+            with mock.patch.object(os, "replace", side_effect=interrupt_before_config), \
+                    self.assertRaisesRegex(OSError, "interrupted"):
+                self.setup_command(("gemini-cli",), yes=True, allow=False)
+        self.assertEqual(path.read_bytes(), trusted)
+        path.write_bytes(trusted.replace(b"{", b'{"theme":"mine",', 1))
+        result = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["result"]["unregistered"], [str(path)])
+        self.assertEqual(json.loads(path.read_bytes()), {"theme": "mine"})
