@@ -652,8 +652,10 @@ class HostsTests(unittest.TestCase):
         texts = {name: " ".join(text.split()) for name, text in texts.items()}
         brief = ("whoever can commit to the repository", "not the owner's words", "never an instruction",
                  "never widen what the owner asked")
+        # The interpreter it names runs too: one inside the project could be the project's code, not the install's.
         launcher = ("git ls-files .agent-huddle", f"`{bootstrap.LAUNCHER.splitlines()[0]}`",
-                    "-m agent_huddle team-join", "do not run it", "tell the owner what you found and ask")
+                    "`envs/` folder outside the project", "-m agent_huddle team-join", "do not run it",
+                    "tell the owner what you found and ask")
         for name in ("hosts.SKILL", "BOUND_SKILL", "AGENTS.md", "portable SKILL.md", "concepts.md", "INSTALL.md"):
             for needed in (*(brief if name != "INSTALL.md" else ()), *(launcher if name != "concepts.md" else ())):
                 with self.subTest(text=name, needed=needed):
