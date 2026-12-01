@@ -66,7 +66,13 @@ TOOLS = [Tool("echo", "Return the arguments and the request _meta.", {"type": "o
          Tool("listing", "Return a list.", {"type": "object", "additionalProperties": False}, lambda arguments, meta: [1, 2]),
          Tool("refuse", "Fail as a tool does.", {"type": "object"}, refuse),
          Tool("crash", "Fail as a bug does.", {"type": "object"}, crash),
-         Tool("opaque", "Return a value JSON cannot hold.", {"type": "object"}, lambda arguments, meta: {"x": object()})]
+         Tool("opaque", "Return a value JSON cannot hold.", {"type": "object"}, lambda arguments, meta: {"x": object()}),
+         Tool("nan", "Return a number JSON has no word for.", {"type": "object"}, lambda arguments, meta: {"x": float("nan")})]
+
+
+def strict(constant):
+    """json.loads accepts NaN and Infinity; JSON, and the parsers hosts use, do not."""
+    raise ValueError(f"{constant} on stdout is not JSON")
 
 
 def initialize(version, mid=1):
@@ -112,7 +118,7 @@ def exchange(*messages, tools=TOOLS, instructions=None):
         raise AssertionError("serve() was still running 5 s after its stdin ended")
     if raised:
         raise raised[0]
-    return [json.loads(line) for line in out.getvalue().splitlines()]
+    return [json.loads(line, parse_constant=strict) for line in out.getvalue().splitlines()]
 
 
 def by_id(responses):
@@ -211,6 +217,11 @@ class ToolFailureTests(unittest.TestCase):
         result = self.call("opaque")
         self.assertIs(result["isError"], True)
         self.assertEqual(result["content"], [{"type": "text", "text": "opaque failed (TypeError)"}])
+
+    def test_a_number_json_has_no_word_for_is_an_is_error_result_not_invalid_json(self):
+        result = self.call("nan")  # exchange() parses stdout strictly, so a bare NaN there fails the test
+        self.assertIs(result["isError"], True)
+        self.assertEqual(result["content"], [{"type": "text", "text": "nan failed (ValueError)"}])
 
 
 class ProtocolErrorTests(unittest.TestCase):

@@ -259,7 +259,9 @@ class _Server:
         model can read it and the loop goes on."""
         try:
             value = tool.handler(dict(arguments), dict(meta))
-            text = json.dumps(value, ensure_ascii=False)  # the model reads the characters; the wire line escapes them
+            # The model reads the characters (the wire line escapes them). NaN and Infinity are not JSON, and a host's
+            # strict parser would reject the whole line, so they raise ValueError here and the call fails instead.
+            text = json.dumps(value, ensure_ascii=False, allow_nan=False)
         except ToolError as error:
             return {"content": [{"type": "text", "text": str(error)}], "isError": True}
         except Exception as error:  # A handler bug: name its type only, since its message may hold private values.
