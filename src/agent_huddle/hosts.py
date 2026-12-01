@@ -21,10 +21,11 @@ NAME = "agent-huddle"
 # Written beside SKILL.md: the hash this installer wrote, so it replaces and removes nothing else.
 RECEIPT = ".agent-huddle-receipt.json"
 # Prefix of the file each write stages beside its target. One that a killed run left behind is ours: classification
-# ignores it, and the next install or uninstall deletes it.
+# ignores it, and the next install that writes, or uninstall, deletes it.
 STAGING = ".agent-huddle-staging-"
 # The whole name tempfile.mkstemp gives a copy _write stages: until its run deletes that name, a SKILL.md placed from it
-# has two. Only this name, beside SKILL.md and for the same file, is not counted against adopting it.
+# has two. Only this name, beside SKILL.md and for the same file, is not counted against adopting it, and an applied
+# install deletes it even where SKILL.md is unchanged.
 STAGED_NAME = re.compile(re.escape(STAGING) + r"[a-z0-9_]{8}")
 # Prefix of the name a SKILL.md is taken aside under while its bytes are checked. A changed copy that cannot go back
 # stays under it. Never STAGING: leftovers are deleted, and this may be the owner's edit.
@@ -247,17 +248,30 @@ def _head(file):
 
 
 def _left_by_us(file, found):
-    """How many other names of the file `found` describes a killed run left beside it: the staged copy it placed, or a
+    """The other names of the file `found` describes that a killed run left beside it: the staged copy it placed, or a
     copy it put back, under the exact name it gave. Each is the same plain file, and the next applied run deletes it."""
-    count = 0
+    left = []
     for name in os.listdir(file.parent):
         if STAGED_NAME.fullmatch(name) or KEPT_NAME.fullmatch(name):
             try:
                 other = os.lstat(file.parent / name)
             except FileNotFoundError:  # Gone since the listing: not discounted, so the count refuses.
                 continue
-            count += stat.S_ISREG(other.st_mode) and os.path.samestat(other, found)
-    return count
+            if stat.S_ISREG(other.st_mode) and os.path.samestat(other, found):
+                left.append(file.parent / name)
+    return left
+
+
+def _tidy(file):
+    """Delete each staged name a killed run left as another name of SKILL.md: it holds the very bytes in place, so
+    nothing is lost. A staged file that is not SKILL.md may be a concurrent run's, and stays."""
+    try:
+        found = os.lstat(file)
+    except FileNotFoundError:
+        return
+    for path in _left_by_us(file, found):
+        if STAGED_NAME.fullmatch(path.name):
+            path.unlink(missing_ok=True)
 
 
 def _adoption(file):
@@ -298,7 +312,7 @@ def _adoption(file):
     if found.st_uid != os.getuid():
         return (f"{ours} another user owns it (uid {found.st_uid}); replace it with a copy of your own, then install"
                 " again")
-    if found.st_nlink != 1 and found.st_nlink - _left_by_us(file, found) != 1:
+    if found.st_nlink != 1 and found.st_nlink - len(_left_by_us(file, found)) != 1:
         return f"{ours} it has {found.st_nlink} names; replace it with a plain copy, then install again"
     if found.st_mode & 0o022:
         mode = f"{stat.S_IMODE(found.st_mode):04o}"
@@ -654,6 +668,12 @@ def install(home: Path, names=None) -> dict:
         file = Path(row["skill_file"])
         if str(file) in failed and _acts(row):
             row["action"] = failed[str(file)]
+        if row["action"].split("; ", 1)[0] == "unchanged":  # An adoption killed before its staged name went leaves it.
+            try:
+                _tidy(file)
+            except OSError as error:
+                row["action"] = f"fail: {error}"
+            continue
         # Absent, unknown, refused or unreadable: nothing to write. What follows "; " names copies kept aside.
         if row["action"].split("; ", 1)[0] not in ("install", "update"):
             continue

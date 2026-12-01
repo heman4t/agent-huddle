@@ -370,6 +370,33 @@ class HostsTests(unittest.TestCase):
                 self.assertTrue(os.path.samestat(os.stat(skill), copied))
                 self.assertEqual(os.stat(skill).st_nlink, 1)
 
+    def test_a_staged_name_left_beside_an_unchanged_skill_md_goes_when_install_is_applied(self):
+        # An adoption writes the receipt, then deletes the staged name a killed run left as SKILL.md's second. Killed
+        # between the two, every later install finds SKILL.md unchanged: applied, it deletes that name too, which holds
+        # the very bytes in place. A staged name for another file may be a concurrent run's, and stays.
+        self.roots(".claude")
+        skill = self.home / CLAUDE / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(hosts.SKILL)
+        skill.with_name(hosts.RECEIPT).write_text(json.dumps(
+            {"package": "agent-huddle", "schema": 1, "sha256": hashlib.sha256(hosts.SKILL).hexdigest()}))
+        ours, theirs = skill.with_name(f"{hosts.STAGING}abc_1234"), skill.with_name(f"{hosts.STAGING}xyz_5678")
+        os.link(skill, ours)
+        theirs.write_bytes(hosts.SKILL)  # Our text in another file: a concurrent run's staged copy.
+        before = self.snapshot()
+        self.assertEqual(self.actions(hosts.plan(self.home, ["claude-code"])), {"claude-code": "unchanged"})
+        self.assertEqual(self.snapshot(), before)  # plan deletes nothing.
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError(errno.EACCES, "denied")):
+            result, error = hosts.run(self.home, "install", ["claude-code"], True)
+        self.assertEqual((self.actions(result), error),
+                         ({"claude-code": "fail: [Errno 13] denied"}, "failed for claude-code; see each host's action"))
+        self.assertEqual(self.snapshot(), before)
+        result, error = hosts.run(self.home, "install", ["claude-code"], True)
+        self.assertEqual((self.actions(result), result["written"], error), ({"claude-code": "unchanged"}, [], None))
+        self.assertEqual(sorted(path.name for path in skill.parent.iterdir()),
+                         sorted(["SKILL.md", hosts.RECEIPT, theirs.name]))
+        self.assertEqual((os.stat(skill).st_nlink, skill.read_bytes(), theirs.read_bytes()), (1, hosts.SKILL, hosts.SKILL))
+
     def test_an_update_killed_after_placing_skill_md_is_removed_by_uninstall(self):
         # Killed before the receipt is replaced: the receipt still records the earlier text, and SKILL.md holds this
         # release's. The receipt shows agent-huddle installed here, so our exact text is ours to remove.

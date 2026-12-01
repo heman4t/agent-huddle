@@ -86,7 +86,8 @@ What the command promises, each pinned by a test:
   chmod would reach every other name of the file. So it is adopted only as a plain file of yours, with one name, that
   no one else may write (on Windows, where those are ACLs, only its kind and bytes are checked). A name that a run
   killed before deleting it left beside `SKILL.md` for the same file (its staged copy, `.agent-huddle-staging-` + 8
-  characters, or a copy it put back, named as below) is not counted, and `install --yes` deletes it. Otherwise
+  characters, or a copy it put back, named as below) is not counted, and `install --yes` deletes it, also once the
+  row says `unchanged` (that row leaves a staged file that is not `SKILL.md`: it may be another run's). Otherwise
   nothing is written, and the row says what to do: `refuse: PATH holds this release's skill but others may write it
   (mode 0666); run chmod 600 PATH, then install again`, `... but it has 2 names; replace it with a plain copy, then
   install again` or `... but another user owns it (uid N); replace it with a copy of your own, then install again`.
