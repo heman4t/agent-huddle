@@ -224,22 +224,32 @@ def _blocked(home, skills, *, directory_only=False):
     return None
 
 
-def _recorded(directory):
-    """The hash in a receipt this installer wrote; None when the receipt is missing or is not ours.
+class _ForeignReceipt(Exception):
+    """A file installation would overwrite is not a receipt written by this installer."""
+
+
+def _recorded(directory, *, for_install=False):
+    """The hash in a receipt this installer wrote. A missing receipt returns None. A foreign file returns None
+    to readers; install refuses it before writing anything at its name.
 
     One that cannot be read raises: it may be ours, so its location fails rather than being taken for one without.
     """
     try:
         with (directory / RECEIPT).open("rb") as stream:
-            data = stream.read(4096)
+            data = stream.read(4097)
     except (FileNotFoundError, NotADirectoryError):
         return None
     try:
-        value = json.loads(data.decode("utf-8"))
+        value = json.loads(data.decode("utf-8")) if len(data) <= 4096 else None
     except (ValueError, RecursionError):
-        return None
+        value = None
     digest = value.get("sha256") if isinstance(value, dict) else None
-    return digest if isinstance(digest, str) and value == {"package": NAME, "schema": 1, "sha256": digest} else None
+    if (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) and type(value.get("schema")) is int
+            and value == {"package": NAME, "schema": 1, "sha256": digest}):
+        return digest
+    if for_install:
+        raise _ForeignReceipt(f"unrecognized receipt at {directory / RECEIPT}; inspect it before installing")
+    return None
 
 
 def _head(file):
@@ -506,6 +516,7 @@ def _install_action(home, skills):
             return "refuse: " + blocked
         directory = home / skills / NAME
         file = directory / "SKILL.md"
+        recorded = _recorded(directory, for_install=True)
         if not _is(file):
             interrupted = _interrupted(directory, "refuse: ")
             if interrupted:
@@ -513,7 +524,7 @@ def _install_action(home, skills):
             others = _is(directory, stat.S_ISDIR) and any(entry.name != RECEIPT and not entry.name.startswith(STAGING)
                                                 for entry in directory.iterdir())
             return UNRELATED if others else "install"
-        data, recorded = _head(file), _recorded(directory)
+        data = _head(file)
         if data == SKILL:  # Ours already; without its receipt an earlier install was interrupted, or it was copied.
             if recorded == _digest(SKILL):
                 return "unchanged"
@@ -521,6 +532,8 @@ def _install_action(home, skills):
         if recorded is None:
             return UNRELATED
         return "update" if recorded == _digest(data) else "refuse: changed since it was installed"
+    except _ForeignReceipt as error:
+        return f"refuse: {error}"
     except OSError as error:  # A location that cannot be read is reported in its row; the others are still planned.
         return f"fail: {error}"
 
@@ -655,6 +668,7 @@ def _write(home, file, data, digests=None):
                 os.fsync(stream.fileno())
             if digests is not None:
                 return _swap(file, digests, staged)
+            _recorded(file.parent, for_install=True)  # The receipt may have changed since the skill was checked.
             os.replace(staged, file)
             return None
         finally:
@@ -718,9 +732,9 @@ def install(home: Path, names=None) -> dict:
         elif str(file) not in written:
             try:
                 # What is replaced must match the receipt now, or be our exact text, whatever the plan saw.
-                recorded = _recorded(file.parent)
-                # Our exact text (copied by hand, or a run killed before its receipt) needs only the receipt, our own
-                # file to replace: that takes no hard link, so a file system without them converges too. Otherwise
+                recorded = _recorded(file.parent, for_install=True)
+                # Our exact text (copied by hand, or a run killed before its receipt) needs only a recognized or
+                # missing receipt: that takes no hard link, so a file system without them converges too. Otherwise
                 # the skill goes first, so a run killed before its receipt leaves what a rerun completes this way.
                 refused = _adoption(file)
                 left = _write(home, file, SKILL, (_digest(SKILL), recorded)) if refused is None else None
@@ -728,6 +742,9 @@ def install(home: Path, names=None) -> dict:
                     receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
                     _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
                     _tidy(file)
+            except _ForeignReceipt as error:
+                row["action"] = outcome[str(file)] = f"refuse: {error}"
+                continue
             except OSError as error:  # Reported in its row; the other locations are still installed.
                 row["action"] = outcome[str(file)] = f"fail: {error}"
                 continue

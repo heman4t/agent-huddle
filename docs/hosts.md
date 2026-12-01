@@ -135,6 +135,9 @@ What the command promises, each pinned by a test:
   other location is still handled, and the command exits 2. A presence check that cannot read a host's
   directory gives that host `"present": "unknown"` and a `fail:` row. A receipt that cannot be read fails its
   location too: only a missing receipt counts as none, so such a copy is neither replaced nor called someone else's.
+- If the receipt has unrecognized contents, install reports `refuse: unrecognized receipt at PATH`
+  and leaves it in place. Install checks again immediately before publishing its receipt. A concurrent save
+  between that last check and the rename can still be overwritten.
 - `uninstall --host NAME` keeps a copy that another present host, not named, reads now, and its row names
   that host. When that cannot be checked, the copy is kept, the row says `fail: kept, ...` and the command
   exits 2. Each `agent-huddle` skill directory goes once it is empty; the directories above it stay.

@@ -234,6 +234,64 @@ class HostsTests(unittest.TestCase):
                     path.unlink()
                 directory.rmdir()
 
+    def test_install_refuses_a_foreign_receipt_before_placing_or_adopting_the_skill(self):
+        self.roots(".claude")
+        directory = self.home / CLAUDE
+        directory.mkdir(parents=True)
+        receipt = directory / hosts.RECEIPT
+        skill = directory / "SKILL.md"
+        valid = {"package": hosts.NAME, "schema": 1, "sha256": hashlib.sha256(hosts.SKILL).hexdigest()}
+        for placed in (False, True):
+            if placed:
+                skill.write_bytes(hosts.SKILL)
+                skill.chmod(0o600)
+            for data in (b"owner's notes\n", b'{"package":"other"}\n',
+                         json.dumps({**valid, "sha256": "incomplete"}).encode(),
+                         json.dumps({**valid, "schema": True}).encode(), json.dumps(valid).encode().ljust(4096) + b"x"):
+                with self.subTest(skill=placed, receipt=data[:100]):
+                    receipt.write_bytes(data)
+                    before = self.snapshot()
+                    for action in ("plan", "install"):
+                        result, error = hosts.run(self.home, action, ["claude-code"], True)
+                        row = result["hosts"][0]["action"]
+                        self.assertTrue(row.startswith("refuse: "), row)
+                        self.assertIn(str(receipt), row)
+                        if action == "install":
+                            self.assertEqual(result["written"], [])
+                            self.assertIn("refused for claude-code", error)
+                        self.assertEqual(self.snapshot(), before)
+
+    def test_a_foreign_receipt_saved_after_the_plan_or_while_the_receipt_is_staged_survives(self):
+        self.roots(".claude")
+        skill = self.home / CLAUDE / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(hosts.SKILL)
+        skill.chmod(0o600)
+        receipt = skill.with_name(hosts.RECEIPT)
+        data = b"An owner's file saved since the plan.\n"
+        for step in ("after plan", "before publication"):
+            with self.subTest(step=step):
+                receipt.unlink(missing_ok=True)
+                before = self.snapshot()
+                function = hosts.plan if step == "after plan" else os.fsync
+
+                def save(*args, **kwargs):
+                    result = function(*args, **kwargs)
+                    receipt.write_bytes(data)
+                    return result
+
+                changed = (mock.patch.object(hosts, "plan", save) if step == "after plan" else
+                           mock.patch.object(os, "fsync", save))
+                with changed:
+                    result, error = hosts.run(self.home, "install", ["claude-code"], True)
+                self.assertTrue(result["hosts"][0]["action"].startswith("refuse: "))
+                self.assertIn(str(receipt), result["hosts"][0]["action"])
+                self.assertIn("refused for claude-code", error)
+                self.assertEqual(receipt.read_bytes(), data)
+                after = self.snapshot()
+                del after[str(receipt.relative_to(self.home))]
+                self.assertEqual(after, before)
+
     def test_settings_and_mcp_files_are_never_created_or_modified(self):
         self.roots(".claude", ".codex", ".gemini/config", ".gemini/antigravity", ".cursor", ".copilot")
         for name in SETTINGS:
