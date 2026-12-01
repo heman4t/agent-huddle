@@ -321,7 +321,7 @@ Run from an unpacked release. It checks every file against `SHA256SUMS.txt`, ins
 private environment under `--install-dir` (offline), runs a self-test in a temporary mailbox, checks that the
 environment's `agent-huddle` program starts, and creates the mailbox only when `--root` is new. An existing
 mailbox is checked read-only and never migrated; a different roster is refused. Running it again reuses the
-environment after the same checks and changes nothing.
+environment after the same checks, leaves the runtime and mailbox as they are, and rewrites the context file.
 
 - `--install-dir` defaults to `.huddle-local` inside the unpacked release and `--root` to `INSTALL_DIR/mailbox`.
   Always pass both, outside the unpacked release, so an upgrade does not leave them behind. With
