@@ -23,7 +23,7 @@ for the work. It coordinates programs that run under your own OS account and tru
 
 ## Quickstart
 
-You need Python 3.10 or newer as `python3`, and `unzip`. Download `agent-huddle-0.5.0-release.zip` from the
+You need Python 3.10 or newer as `python3`, `unzip` and `git`. Download `agent-huddle-0.5.0-release.zip` from the
 [latest release](https://github.com/heman4t/agent-huddle/releases/latest) into `~/Downloads`. Then, with
 `~/code/demo` standing for your project:
 
@@ -31,7 +31,7 @@ You need Python 3.10 or newer as `python3`, and `unzip`. Download `agent-huddle-
 ```sh
 cd ~/Downloads
 unzip -q agent-huddle-0.5.0-release.zip -d agent-huddle-0.5.0
-mkdir -p ~/code/demo
+git init -q ~/code/demo
 python3 -I agent-huddle-0.5.0/bootstrap.py --install-dir ~/.local/share/agent-huddle --root ~/.agent-huddle \
   --project demo --agent claude --agents claude codex --bind-workspace ~/code/demo --default-channel general
 cd ~/code/demo
@@ -48,7 +48,8 @@ full command prefix.
 The two joins stand in for two chats: each prints a receipt such as
 `{"status": "joined", "selection": "default", "identity": "claude-general", ...}`. In real use you open a chat in
 the project and say **"Join the team"**; the project skill tells it to check the launcher, then run it with its
-own chat ID.
+own chat ID. That is why the demo folder is a Git checkout: outside one, nothing shows that Git does not track
+the launcher, so the chat first asks you to confirm it.
 Keep `.agent-huddle/` out of git: it names paths on this machine.
 
 Next: [the tutorial](docs/tutorial.md) continues from here with a full exchange between the two seats, and
