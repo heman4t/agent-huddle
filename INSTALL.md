@@ -144,8 +144,9 @@ It writes, inside the workspace only:
 - `.agents/skills/agent-huddle/SKILL.md` and `.claude/skills/agent-huddle/SKILL.md`, the project skill.
   Nothing is written through a symlink: when `.claude/skills` links to `.agents/skills` the one copy
   serves both. Any other link, anything else where the Claude Code copy belongs (such as a skill of
-  your own by that name), or any error reading or writing it skips that copy; the binding still
-  completes with exit 0, and `claude_skill_note` in the output gives the reason;
+  your own by that name), a file system without hard links, or any error reading or writing it skips
+  that copy; the binding still completes with exit 0, and `claude_skill_note` in the output gives the
+  reason;
 - with `--add-agent-guidance`, a marked pointer appended to `AGENTS.md` and `GEMINI.md`, and to an
   existing `CLAUDE.md`. A missing `CLAUDE.md` is created as the one line `@AGENTS.md`, so Claude Code
   keeps reading the project's `AGENTS.md`.

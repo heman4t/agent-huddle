@@ -136,9 +136,20 @@ bootstrap holds the installation lock`.** Another `bootstrap.py` is running for 
 one was killed. Wait for it; if no bootstrap is running, delete the lock file the message names.
 
 **`workspace binding collision: PATH has unrelated or conflicting content; ...`.** The project already has a
-file where bootstrap writes one: an edited launcher or project skill (an edited 0.4.0 skill counts), or an
-instructions file whose marked join block was changed. Compare it with what you want to keep, move your
-changes elsewhere, remove the file, and run bootstrap again.
+file where bootstrap writes one: an edited launcher or project skill (an edited 0.4.0 skill counts), an
+instructions file whose marked join block was changed, or a file another program saved there while bootstrap
+ran. Compare it with what you want to keep, move your changes elsewhere, remove the file, and run bootstrap again.
+
+**A run that was killed, or a file system without hard links.** Bootstrap writes each new file whole under a
+temporary name beside it, `NAME.<random>.tmp`, then links it to its name (on Windows, renames it), which never
+replaces a file and never leaves part of one. A run killed at that moment can leave the temporary file behind: it
+is bootstrap's own and safe to delete. A folder on a file system without hard links (some network shares, FAT and
+exFAT drives) cannot publish that way. There the optional Claude Code copy is not written, `claude_skill_note`
+says why, and the binding goes on; copy `.agents/skills/agent-huddle/SKILL.md` into
+`.claude/skills/agent-huddle/` yourself if you want it. The other files are created in place instead, which
+never replaces a file either, but a run killed while it writes one leaves it partial, and the next run stops with
+`workspace binding collision` for it: inspect and preserve any user content before removing a confirmed partial
+generated file, then run bootstrap again.
 
 **`a different team binding already exists here; refusing to overwrite it`.** The project is bound to another
 mailbox or project. To move it, delete `.agent-huddle/team.json` after every chat has left, then bind again.

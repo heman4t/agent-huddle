@@ -722,7 +722,7 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual(binding["guidance_files"], [str(repo.resolve() / file) for file in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")])
 
     def test_a_failed_claude_code_write_leaves_nothing_behind(self):
-        # Created in place: a failure removes the file this run created and every directory made for it.
+        # Staged beside its target: a failure removes the staged file and every directory made for it.
         bootstrap = self.module()
         skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
 
@@ -769,7 +769,7 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual(note, None if saved == bootstrap.BOUND_SKILL else
                                  f"not written: {target} exists and is not this binding's skill; it was left untouched")
 
-        # Nor does a failure remove a file another writer moved over the one this run created.
+        # Nor does a failure remove a file another writer saved at the public path while this run wrote its copy.
         repo = self.work / "full disk, replaced"
         target = repo / claude_skill
 
@@ -784,6 +784,162 @@ class BootstrapTests(unittest.TestCase):
             note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
         self.assertTrue(note.startswith("not written: [Errno 28] No space left on device; "), note)
         self.assertEqual(target.read_bytes(), theirs)
+
+    def publications(self, bootstrap):
+        """Each file a binding creates where none is: (name, its path in the workspace, its exact bytes, publish it)."""
+        skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+        launcher = bootstrap.launcher_bytes(self.work / "runtime" / "envs" / ("0.5.0-" + "5" * 64) / "bin" / "python")
+
+        def workspace_file(relative, value, guidance=False):
+            return lambda repo: bootstrap.publish_workspace_file(repo, relative, value, guidance=guidance)
+
+        return [("launcher", ".agent-huddle/join.py", launcher, workspace_file(".agent-huddle/join.py", launcher)),
+                ("project skill", skill, bootstrap.BOUND_SKILL, workspace_file(skill, bootstrap.BOUND_SKILL)),
+                ("AGENTS.md", "AGENTS.md", bootstrap.GUIDANCE, workspace_file("AGENTS.md", bootstrap.GUIDANCE, True)),
+                ("created CLAUDE.md", "CLAUDE.md", b"@AGENTS.md\n",
+                 workspace_file("CLAUDE.md", bootstrap.GUIDANCE, True)),
+                ("Claude Code copy", claude_skill, bootstrap.BOUND_SKILL,
+                 lambda repo: bootstrap.publish_claude_skill(repo, skill, claude_skill))]
+
+    def test_an_interrupted_publication_leaves_no_partial_file_and_a_rerun_completes_it(self):
+        # A run killed while it writes a new file, or just before the file gets its name, leaves nothing at that name:
+        # an empty or partial file there would be refused as someone else's by every later bind.
+        bootstrap = self.module()
+        publish = "rename" if os.name == "nt" else "link"
+
+        class Interrupted(io.BufferedWriter):
+            def write(self, data):
+                raise KeyboardInterrupt
+
+        interruptions = {"writing": lambda: patch.object(bootstrap.os, "fdopen",
+                                                         lambda fd, mode: Interrupted(io.FileIO(fd, "w"))),
+                         "publishing": lambda: patch.object(bootstrap.os, publish, side_effect=KeyboardInterrupt)}
+        for name, relative, data, publish_file in self.publications(bootstrap):
+            for moment, interrupt in interruptions.items():
+                with self.subTest(file=name, interrupted=moment):
+                    repo = self.work / f"interrupted {name} {moment}"
+                    repo.mkdir()
+                    target = repo / relative
+                    with interrupt(), self.assertRaises(KeyboardInterrupt):
+                        publish_file(repo)
+                    self.assertFalse(os.path.lexists(target))
+                    self.assertEqual([path for path in repo.rglob("*") if path.is_file()], [])  # Nor a staged copy.
+                    self.assertIsNone(publish_file(repo))
+                    self.assertEqual(target.read_bytes(), data)
+                    self.assertEqual([path.name for path in target.parent.iterdir() if path.is_file()], [target.name])
+
+    def test_a_file_saved_just_before_publication_is_never_replaced_and_only_its_exact_bytes_count(self):
+        # Another program saves the file between this run's check and its publication: it is kept byte for byte.
+        # Exactly the bytes this run would write count as written; anything else is a collision, or for the optional
+        # Claude Code copy a note.
+        bootstrap = self.module()
+        publish = "rename" if os.name == "nt" else "link"
+        real, theirs = getattr(os, publish), b"# saved by the owner a moment ago\n"
+        for name, relative, data, publish_file in self.publications(bootstrap):
+            for saved in (theirs, data):
+                with self.subTest(file=name, ours=saved == data):
+                    repo = self.work / f"saved {name} {saved == data}"
+                    repo.mkdir()
+                    target = repo / relative
+
+                    def save_first(source, destination, *args, saved=saved, target=target, **kwargs):
+                        if Path(destination) == target:
+                            target.write_bytes(saved)
+                        return real(source, destination, *args, **kwargs)
+
+                    with patch.object(bootstrap.os, publish, save_first):
+                        if saved == data:
+                            self.assertIsNone(publish_file(repo))
+                        elif name == "Claude Code copy":
+                            self.assertEqual(publish_file(repo), f"not written: {target} exists and is not this "
+                                                                 "binding's skill; it was left untouched")
+                        else:
+                            with self.assertRaises(bootstrap.SetupError) as raised:
+                                publish_file(repo)
+                            self.assertEqual(str(raised.exception), f"workspace binding collision: {target} has "
+                                             "unrelated or conflicting content; preserve it and resolve explicitly")
+                    self.assertEqual(target.read_bytes(), saved)
+                    self.assertEqual([path.name for path in target.parent.iterdir() if path.is_file()], [target.name])
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root writes anywhere")
+    def test_a_claude_code_skill_already_in_a_read_only_folder_is_only_read(self):
+        # Nothing is staged beside a file already there: this binding's skill counts as written, another is a note.
+        bootstrap = self.module()
+        skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+        for there in (bootstrap.BOUND_SKILL, b"# my own skill of the same name\n"):
+            with self.subTest(ours=there == bootstrap.BOUND_SKILL):
+                repo = self.work / f"read-only {len(there)}"
+                target = repo / claude_skill
+                target.parent.mkdir(parents=True)
+                target.write_bytes(there)
+                target.parent.chmod(0o555)
+                self.addCleanup(target.parent.chmod, 0o700)
+                self.assertEqual(bootstrap.publish_claude_skill(repo, skill, claude_skill), None
+                                 if there == bootstrap.BOUND_SKILL else
+                                 f"not written: {target} exists and is not this binding's skill; it was left untouched")
+                self.assertEqual(target.read_bytes(), there)
+
+    @unittest.skipIf(os.name == "nt", "Windows publishes by rename, which needs no hard link")
+    def test_without_hard_links_required_files_are_created_exclusively_and_the_claude_copy_is_skipped(self):
+        # Where the file system refuses os.link, a required file is created exclusively, never over a file. The
+        # optional Claude Code copy is not written, and says why; the bind still exits 0.
+        bootstrap = self.module()
+        theirs = b"# saved by the owner a moment ago\n"
+
+        def no_link_note(repo):
+            return (f"not written: {repo / '.claude/skills/agent-huddle'} is on a file system without hard links, "
+                    "where this optional copy cannot be published without risking an overwrite or a partial file; "
+                    f"copy {repo / '.agents/skills/agent-huddle/SKILL.md'} there to add it")
+
+        for name, relative, data, publish_file in self.publications(bootstrap):
+            for saved in (None, theirs, data):
+                with self.subTest(file=name, saved=saved and saved[:12]):
+                    repo = self.work / f"no links {name} {len(saved or b'')}"
+                    repo.mkdir()
+                    target = repo / relative
+
+                    def refused(source, destination, *args, saved=saved, target=target, **kwargs):
+                        if saved is not None:  # The owner saves the file just before publication.
+                            target.write_bytes(saved)
+                        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+
+                    with patch.object(bootstrap.os, "link", refused):
+                        if name == "Claude Code copy":
+                            self.assertEqual(publish_file(repo), no_link_note(repo))
+                        elif saved == theirs:
+                            with self.assertRaises(bootstrap.SetupError) as raised:
+                                publish_file(repo)
+                            self.assertIn("workspace binding collision", str(raised.exception))
+                        else:
+                            self.assertIsNone(publish_file(repo))
+                    if saved is not None:
+                        self.assertEqual(target.read_bytes(), saved)
+                    elif name == "Claude Code copy":
+                        self.assertFalse(os.path.lexists(repo / ".claude"))
+                    else:
+                        self.assertEqual(target.read_bytes(), data)
+                        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual([path for path in repo.rglob("*") if path.is_file() and path != target], [])
+
+        repo = self.work / "no links bound"
+        repo.mkdir()
+        self.git("init", "-q", str(repo))
+        argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail), "--project", "demo",
+                "--agent", "writer", "--agents", "writer", "reader",
+                "--bind-workspace", str(repo), "--add-agent-guidance"]
+        refuse = patch.object(bootstrap.os, "link", side_effect=OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP)))
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()) as err, refuse:
+            self.assertEqual(bootstrap.main(), 0, err.getvalue())
+        binding = json.loads(out.getvalue())["workspace_binding"]
+        self.assertIsNone(binding["claude_skill"])
+        self.assertEqual(binding["claude_skill_note"], no_link_note(repo.resolve()))
+        self.assertFalse(os.path.lexists(repo / ".claude"))
+        self.assertTrue(bootstrap.generated_launcher((repo / ".agent-huddle" / "join.py").read_bytes()))
+        for relative, data in ((".agents/skills/agent-huddle/SKILL.md", bootstrap.BOUND_SKILL),
+                               ("CLAUDE.md", b"@AGENTS.md\n"), ("AGENTS.md", bootstrap.GUIDANCE),
+                               ("GEMINI.md", bootstrap.GUIDANCE)):
+            self.assertEqual((repo / relative).read_bytes(), data, relative)
 
     def test_a_claude_code_path_that_cannot_be_examined_is_named_as_the_cause_on_every_python(self):
         # From Python 3.14 Path.exists() and is_*() answer False for any OSError, so an entry that cannot be examined

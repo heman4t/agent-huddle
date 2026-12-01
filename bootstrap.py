@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import ast
 from contextlib import contextmanager, suppress
+import errno
 import hashlib
 import json
 import os
@@ -435,7 +436,60 @@ def preflight(path, content, guidance=False):
     elif (current == content or generated_launcher(current) and generated_launcher(content)
           or content == BOUND_SKILL and hashlib.sha256(current).hexdigest() == SKILL_0_4):
         return current  # Ours: identical, or the launcher or skill an earlier version or install dir wrote.
-    raise SetupError(f"workspace binding collision: {path} has unrelated or conflicting content; preserve it and resolve explicitly")
+    raise collision(path)
+
+
+def collision(path):
+    return SetupError(f"workspace binding collision: {path} has unrelated or conflicting content; "
+                      "preserve it and resolve explicitly")
+
+
+# What os.link raises where the file system has no hard links, rather than a failed write: EPERM (Linux), ENOTSUP
+# (macOS), EOPNOTSUPP (network and FUSE mounts), EMLINK (one name per file), ENOSYS (no link operation). The source
+# is the staged file this run just made in the same folder, so here they cannot mean a directory, another owner's
+# file or another device. Windows publishes by rename and never needs this.
+NO_HARD_LINKS = frozenset(getattr(errno, name) for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EMLINK", "ENOSYS")
+                          if hasattr(errno, name))
+
+
+def _holds(path, data):
+    """True only for a regular file, not a symlink, holding exactly data."""
+    return stat.S_ISREG(_mode(path)) and path.read_bytes() == data
+
+
+def publish_new(path, data, required=True):
+    """Publish data at path, absent at preflight, never over a file and never in part: True once path holds exactly
+    data, False when another file is there now (left untouched), None for an optional file without hard links.
+
+    The complete bytes are written and closed in a staged file beside path (mkstemp: 0600, O_BINARY on Windows) that
+    os.link, or on Windows os.rename, then names path. Neither ever replaces a file, so a run killed at any moment
+    leaves no file at path. Never os.replace: it would discard a file the owner saved there in that instant. Without
+    hard links a required file is created exclusively, never over a file either, but a run killed while it writes
+    leaves a partial one that the next bind reports as a collision."""
+    fd, staged = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        try:
+            (os.rename if os.name == "nt" else os.link)(staged, path)
+            return True
+        except FileExistsError:
+            return _holds(path, data)
+        except OSError as error:
+            if os.name == "nt" or error.errno not in NO_HARD_LINKS:
+                raise
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(staged)
+    if not required:
+        return None
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    except FileExistsError:
+        return _holds(path, data)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+    return True
 
 
 def publish_workspace_file(workspace, relative, value, *, guidance=False):
@@ -449,9 +503,8 @@ def publish_workspace_file(workspace, relative, value, *, guidance=False):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     local_path(workspace, relative)
     if current is None:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(CLAUDE_IMPORT + b"\n" if imports else value)
+        if not publish_new(path, CLAUDE_IMPORT + b"\n" if imports else value):
+            raise collision(path)
     elif not guidance:
         # An earlier generated launcher: replace it whole and atomically, re-checked just before the replace.
         fd, staged = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
@@ -501,10 +554,9 @@ def publish_claude_skill(workspace, skill, claude_skill):
     """Write the Claude Code copy, best effort, after the rest of the binding: None, or why it was not written.
 
     It never stops or half-writes the binding. A symlink on its path is never written through, and anything else in its
-    place, even a file saved there while this runs, is left untouched: the copy is only ever created, never put over a
-    file. An operating-system error leaves nothing behind: a failure removes the file this run created, if it is still
-    the one there, and every directory made for it."""
-    created, made = [], None
+    place, even a file saved there while this runs, is left untouched: publish_new() never puts the copy over a file
+    or leaves part of one. When it is not written, every directory made for it is removed again."""
+    created = []
     try:
         path = workspace
         for part in Path(claude_skill).parts:
@@ -520,30 +572,27 @@ def publish_claude_skill(workspace, skill, claude_skill):
                 return f"not written: symlink in the path: {path}; bootstrap never writes through a symlink"
             if part != "SKILL.md" and mode and not stat.S_ISDIR(mode):  # Below it nothing exists: check each step.
                 return f"not written: {path} is not a directory; it was left untouched"
+        foreign = f"not written: {path} exists and is not this binding's skill; it was left untouched"
+        if mode:  # Only read: nothing is staged beside a file already there.
+            return None if _holds(path, BOUND_SKILL) else foreign
         directory = workspace
         for part in Path(claude_skill).parent.parts:
             directory = directory / part
             if not stat.S_ISDIR(_mode(directory)):
                 directory.mkdir(mode=0o700)
                 created.append(directory)
-        try:  # Exclusive: a file there now, seen above or saved since, is only read, never replaced.
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            if stat.S_ISREG(_mode(path)) and path.read_bytes() == BOUND_SKILL:
-                return None
-            return f"not written: {path} exists and is not this binding's skill; it was left untouched"
-        with os.fdopen(fd, "wb") as stream:
-            made = os.fstat(fd)
-            stream.write(BOUND_SKILL)
-        return None
+        published = publish_new(path, BOUND_SKILL, required=False)
+        if published:
+            return None
+        note = foreign if published is False else (
+            f"not written: {path.parent} is on a file system without hard links, where this optional copy cannot be "
+            f"published without risking an overwrite or a partial file; copy {workspace / skill} there to add it")
     except OSError as error:
-        with suppress(OSError):
-            if made is not None and os.path.samestat(made, os.lstat(path)):  # Only the file this run created.
-                os.unlink(path)
-        with suppress(OSError):
-            for directory in reversed(created):
-                directory.rmdir()
-        return f"not written: {error}; nothing was changed under {workspace / Path(claude_skill).parts[0]}"
+        note = f"not written: {error}; nothing was changed under {workspace / Path(claude_skill).parts[0]}"
+    with suppress(OSError):
+        for directory in reversed(created):
+            directory.rmdir()
+    return note
 
 
 def bind_workspace(prefix, options, args, workspace):
