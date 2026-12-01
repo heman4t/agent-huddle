@@ -279,24 +279,82 @@ class HostsTests(unittest.TestCase):
                              env={**os.environ, "PYTHONPATH": str(SRC)}, capture_output=True, text=True, timeout=20)
         self.assertEqual(run.returncode, 9, run.stdout + run.stderr)  # The step was reached.
 
+    def check_staged_note(self, action, expected, paths):
+        outcome, separator, note = action.partition("; possible staged files: ")
+        self.assertEqual(outcome, expected)
+        if not paths:
+            self.assertFalse(separator, action)
+            return
+        self.assertTrue(separator, action)
+        for path in paths:
+            self.assertIn(str(path), note)
+        self.assertIn("inspect", note.lower())
+        self.assertIn("hosts", note.lower())
+
+    def test_install_adoption_and_uninstall_preserve_possible_staged_files_and_name_them_for_each_host(self):
+        names = ["codex", "copilot-cli"]  # Both rows share this skill.
+        cases = (("fresh", "install", "install"), ("adopt", "install", "install"),
+                 ("installed", "uninstall", "remove"), ("alone", "uninstall", "absent"))
+        for case, command, expected in cases:
+            with self.subTest(case=case):
+                home = self.home / case
+                for root in (".codex", ".copilot"):
+                    (home / root).mkdir(parents=True)
+                skill = home / SHARED / "SKILL.md"
+                if case == "installed":
+                    hosts.install(home, names)
+                else:
+                    skill.parent.mkdir(parents=True)
+                if case == "adopt":
+                    skill.write_bytes(hosts.SKILL)
+                    skill.chmod(0o600)
+                note = skill.with_name(f"{hosts.STAGING}abcd1234")
+                note.write_bytes(b"My notes.\n")
+                mtime = note.stat().st_mtime_ns
+                possible = [note]
+                if case == "alone":
+                    folder = skill.with_name(f"{hosts.STAGING}directory")
+                    folder.mkdir()
+                    (folder / "notes").write_bytes(b"Keep this too.")
+                    possible.append(folder)
+                if case == "installed":
+                    alias = skill.with_name(f"{hosts.STAGING}old_link")
+                    os.link(skill, alias)
+                    possible.append(alias)
+                before = self.snapshot()
+                preview, _ = hosts.run(home, command, names, False)
+                self.assertEqual(self.snapshot(), before)
+                result, error = hosts.run(home, command, names, True)
+                self.assertTrue(note.is_file(), "the owner's notes were removed")
+                self.assertEqual((note.read_bytes(), note.stat().st_mtime_ns), (b"My notes.\n", mtime))
+                self.assertIsNone(error)
+                for output in (preview, result):
+                    actions = self.actions(output)
+                    self.assertEqual(set(actions), set(names))
+                    for action in actions.values():
+                        self.check_staged_note(action, expected, possible)
+                self.assertEqual(skill.exists(), command == "install")
+                if case == "alone":
+                    self.assertEqual(result["removed"], [])
+                    self.assertEqual((folder / "notes").read_bytes(), b"Keep this too.")
+                if case == "installed":
+                    self.assertEqual(alias.read_bytes(), hosts.SKILL)
+
     def test_a_killed_install_leaves_nothing_that_is_refused_later(self):
-        self.roots(".claude")
-        directory = self.home / CLAUDE
         for step in self.STEPS:
             with self.subTest(killed_at=step):
-                self.killed(self.home, step)
+                home = self.home / step
+                (home / ".claude").mkdir(parents=True)
+                directory = home / CLAUDE
+                self.killed(home, step)
                 self.assertEqual((directory / "SKILL.md").exists(), step == "receipt")  # Placed only by then.
-                self.assertEqual(len([path for path in directory.iterdir() if path.name not in ("SKILL.md", hosts.RECEIPT)]), 1)
-                self.assertEqual(self.actions(hosts.plan(self.home))["claude-code"], "install")
-                self.assertEqual(hosts.install(self.home)["written"], [str(directory / "SKILL.md")])
-                self.assertEqual(sorted(path.name for path in directory.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
-                self.assertEqual(hosts.uninstall(self.home, remove=True)["removed"], [str(directory / "SKILL.md")])
-                self.assertFalse(directory.exists())
-        # Killed before anything was installed, then uninstalled: the leftover goes and nothing is refused.
-        self.killed(self.home, self.STEPS[0])
-        self.assertEqual(self.actions(hosts.uninstall(self.home, remove=True))["claude-code"], "remove")
-        self.assertFalse(directory.exists())
-        self.assertEqual(self.actions(hosts.install(self.home))["claude-code"], "install")
+                staged, = directory.glob(hosts.STAGING + "*")  # No other name establishes whose file this is.
+                self.check_staged_note(self.actions(hosts.plan(home))["claude-code"], "install", [staged])
+                self.assertEqual(hosts.install(home)["written"], [str(directory / "SKILL.md")])
+                self.assertEqual(hosts.uninstall(home, remove=True)["removed"], [str(directory / "SKILL.md")])
+                self.assertEqual(list(directory.iterdir()), [staged])
+                absent = hosts.uninstall(home, remove=True)
+                self.check_staged_note(self.actions(absent)["claude-code"], "absent", [staged])
 
     def test_an_install_killed_before_its_staged_name_goes_is_completed_by_the_next(self):
         # Killed once SKILL.md is placed: where that is a hard link, the staged copy's name is still SKILL.md's second,
@@ -360,11 +418,17 @@ class HostsTests(unittest.TestCase):
                 names = "2 other names" if "owner's beside it, and one" in case else "another name"
                 expected = "install" if adopted else (f"refuse: {skill} holds this release's skill but it has {names};"
                                                       " replace it with a plain copy, then install again")
-                self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": expected})
+                planned = self.actions(hosts.plan(home, ["claude-code"]))["claude-code"]
                 self.assertEqual(self.snapshot(), before)  # plan discounts a name, and never deletes it.
                 result, error = hosts.run(home, "install", ["claude-code"], True)
-                self.assertEqual((self.actions(result), error), ({"claude-code": expected}, None if adopted else
-                                                                 "refused for claude-code; see each host's action"))
+                self.assertEqual(error, None if adopted else "refused for claude-code; see each host's action")
+                possible = [skill.parent / name for name, same in others if name.startswith(hosts.STAGING)
+                            and not (same and hosts.STAGED_NAME.fullmatch(name))]
+                for action in (planned, self.actions(result)["claude-code"]):
+                    if possible:
+                        self.check_staged_note(action, expected, possible)
+                    else:
+                        self.assertEqual(action.partition("; possible staged files: ")[0], expected)
                 if not adopted:
                     self.assertEqual(self.snapshot(), before)
                     continue
@@ -404,15 +468,18 @@ class HostsTests(unittest.TestCase):
         os.link(skill, ours)
         theirs.write_bytes(hosts.SKILL)  # Our text in another file: a concurrent run's staged copy.
         before = self.snapshot()
-        self.assertEqual(self.actions(hosts.plan(self.home, ["claude-code"])), {"claude-code": "unchanged"})
+        preview = hosts.plan(self.home, ["claude-code"])
+        self.check_staged_note(self.actions(preview)["claude-code"], "unchanged", [theirs])
         self.assertEqual(self.snapshot(), before)  # plan deletes nothing.
         with mock.patch.object(Path, "unlink", side_effect=PermissionError(errno.EACCES, "denied")):
             result, error = hosts.run(self.home, "install", ["claude-code"], True)
-        self.assertEqual((self.actions(result), error),
-                         ({"claude-code": "fail: [Errno 13] denied"}, "failed for claude-code; see each host's action"))
+        self.assertEqual(error, "failed for claude-code; see each host's action")
+        self.check_staged_note(self.actions(result)["claude-code"], "fail: [Errno 13] denied", [theirs])
         self.assertEqual(self.snapshot(), before)
         result, error = hosts.run(self.home, "install", ["claude-code"], True)
-        self.assertEqual((self.actions(result), result["written"], error), ({"claude-code": "unchanged"}, [], None))
+        self.assertEqual((result["written"], error), ([], None))
+        self.check_staged_note(self.actions(result)["claude-code"], "unchanged", [theirs])
+        self.assertNotIn(str(ours), self.actions(result)["claude-code"])
         self.assertEqual(sorted(path.name for path in skill.parent.iterdir()),
                          sorted(["SKILL.md", hosts.RECEIPT, theirs.name]))
         self.assertEqual((os.stat(skill).st_nlink, skill.read_bytes(), theirs.read_bytes()),
@@ -425,15 +492,17 @@ class HostsTests(unittest.TestCase):
         skill = self.home / CLAUDE / "SKILL.md"
         earlier = self.earlier(skill)
         self.killed(self.home, "receipt")
+        staged, = skill.parent.glob(hosts.STAGING + "*")
         self.assertEqual((skill.read_bytes(), hosts._recorded(skill.parent)),
                          (hosts.SKILL, hashlib.sha256(earlier).hexdigest()))
         before = self.snapshot()
-        self.assertEqual(self.actions(hosts.uninstall(self.home, ["claude-code"])), {"claude-code": "remove"})
+        preview = hosts.uninstall(self.home, ["claude-code"])
+        self.check_staged_note(self.actions(preview)["claude-code"], "remove", [staged])
         self.assertEqual(self.snapshot(), before)
         result, error = hosts.run(self.home, "uninstall", ["claude-code"], True)
-        self.assertEqual((self.actions(result), result["removed"], error),
-                         ({"claude-code": "remove"}, [str(skill)], None))
-        self.assertFalse(skill.parent.exists())
+        self.assertEqual((result["removed"], error), ([str(skill)], None))
+        self.check_staged_note(self.actions(result)["claude-code"], "remove", [staged])
+        self.assertEqual(list(skill.parent.iterdir()), [staged])
 
     def test_our_exact_text_without_a_receipt_is_kept_by_uninstall_until_install_adopts_it(self):
         # Copying SKILL.md by hand is a supported path, so without a receipt our exact text may be the owner's own copy:
@@ -452,16 +521,22 @@ class HostsTests(unittest.TestCase):
                     skill.chmod(0o600)  # No one else may write it, whatever the umask: install adopts it.
                 else:
                     self.killed(home, "receipt")
+                staged = list(skill.parent.glob(hosts.STAGING + "*"))
                 before = self.snapshot()
-                self.assertEqual(self.actions(hosts.uninstall(home, ["claude-code"])), {"claude-code": keep})
+                preview = hosts.uninstall(home, ["claude-code"])
+                self.check_staged_note(self.actions(preview)["claude-code"], keep, staged)
                 result, error = hosts.run(home, "uninstall", ["claude-code"], True)
-                self.assertEqual((self.actions(result), result["removed"], error), ({"claude-code": keep}, [], None))
+                self.assertEqual((result["removed"], error), ([], None))
+                self.check_staged_note(self.actions(result)["claude-code"], keep, staged)
                 self.assertEqual(self.snapshot(), before)
                 self.assertEqual(hosts.install(home, ["claude-code"])["written"], [str(skill)])
                 result, error = hosts.run(home, "uninstall", ["claude-code"], True)
-                self.assertEqual((self.actions(result), result["removed"], error),
-                                 ({"claude-code": "remove"}, [str(skill)], None))
-                self.assertFalse(skill.parent.exists())
+                self.assertEqual((result["removed"], error), ([str(skill)], None))
+                self.check_staged_note(self.actions(result)["claude-code"], "remove", staged)
+                if staged:
+                    self.assertEqual(list(skill.parent.iterdir()), staged)
+                else:
+                    self.assertFalse(skill.parent.exists())
 
     def test_uninstall_removes_only_files_that_still_match_what_was_installed(self):
         self.roots(".claude", ".codex", ".gemini/antigravity")
@@ -1411,10 +1486,12 @@ class HostsTests(unittest.TestCase):
         self.assertEqual((self.actions(result), error),
                          ({"codex": "keep: it also serves copilot-cli; name each with --host to remove it"}, None))
         self.assertEqual((homes["another host keeps it"] / SHARED / "SKILL.md").read_bytes(), hosts.SKILL)
-        # No copy of ours is there for Gemini CLI to read, so the leftover goes.
+        # No skill is there for Gemini CLI to read. The possible staging file stays for the owner.
         result, error = hosts.run(homes["only a leftover"], "uninstall", ["codex"], True)
-        self.assertEqual((self.actions(result), error), ({"codex": "remove"}, None))
-        self.assertFalse((homes["only a leftover"] / SHARED).exists())
+        self.assertEqual((result["removed"], error), ([], None))
+        staged = homes["only a leftover"] / SHARED / (hosts.STAGING + "abc123")
+        self.check_staged_note(self.actions(result)["codex"], "absent", [staged])
+        self.assertEqual(staged.read_bytes(), hosts.SKILL[:10])
         # Cursor reads ~/.agents/skills before ~/.claude/skills, so Claude Code's copy is not the one it reads.
         result, error = hosts.run(homes["it reads an earlier copy"], "uninstall", ["claude-code"], True)
         self.assertEqual((self.actions(result), error), ({"claude-code": "remove"}, None))

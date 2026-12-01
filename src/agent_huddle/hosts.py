@@ -20,15 +20,13 @@ from .channels import ProtocolError
 NAME = "agent-huddle"
 # Written beside SKILL.md: the hash this installer wrote, so it replaces and removes nothing else.
 RECEIPT = ".agent-huddle-receipt.json"
-# Prefix of the file each write stages beside its target. One that a killed run left behind is ours: classification
-# ignores it, and the next install that writes, or uninstall, deletes it.
+# Prefix of a file a run stages beside its target. Other runs and the owner can use the same prefix.
 STAGING = ".agent-huddle-staging-"
-# The whole name tempfile.mkstemp gives a copy _write stages: until its run deletes that name, a SKILL.md placed from it
-# has two. Only this name, beside SKILL.md and for the same file, is not counted against adopting it, and an applied
-# install deletes it even where SKILL.md is unchanged.
+# A staged or kept name for the same SKILL.md is discounted on adoption. An install can remove the staged link
+# while keeping SKILL.md in place, even when the skill is unchanged.
 STAGED_NAME = re.compile(re.escape(STAGING) + r"[a-z0-9_]{8}")
 # Prefix of the name a SKILL.md is taken aside under while its bytes are checked. A changed copy that cannot go back
-# stays under it. Never STAGING: leftovers are deleted, and this may be the owner's edit.
+# stays under it. Kept copies have their own recovery rules.
 KEPT = ".agent-huddle-kept-"
 # The whole name _swap gives a copy it takes aside. Only that is one: a backup the owner named, even with the prefix,
 # is never put back, deleted or listed.
@@ -207,7 +205,7 @@ def _served(home, presence, named=()):
     return chosen
 
 
-def _blocked(home, skills):
+def _blocked(home, skills, *, directory_only=False):
     """Why nothing below this location may be touched, or None: every step is a real directory or a plain file."""
     path = home
     for part in (*Path(skills).parts, NAME):
@@ -216,6 +214,8 @@ def _blocked(home, skills):
             return f"symlink in the path: {path}"
         if _is(path) and not _is(path, stat.S_ISDIR):
             return f"not a directory: {path}"
+    if directory_only:
+        return None
     for file in (path / "SKILL.md", path / RECEIPT):
         if _is(file, stat.S_ISLNK, follow=False):
             return f"symlink in the path: {file}"
@@ -249,8 +249,7 @@ def _head(file):
 
 
 def _left_by_us(file, found):
-    """The other names of the file `found` describes that a killed run left beside it: the staged copy it placed, or a
-    copy it put back, under the exact name it gave. Each is the same plain file, and the next applied run deletes it."""
+    """Staged or kept names beside the skill that also name the regular file described by `found`."""
     left = []
     for name in os.listdir(file.parent):
         if STAGED_NAME.fullmatch(name) or KEPT_NAME.fullmatch(name):
@@ -263,16 +262,18 @@ def _left_by_us(file, found):
     return left
 
 
-def _tidy(file):
-    """Delete each staged name a killed run left as another name of SKILL.md: it holds the very bytes in place, so
-    nothing is lost. A staged file that is not SKILL.md may be a concurrent run's, and stays."""
+def _staged_links(file):
+    """Exact staging names that refer to the same regular file as SKILL.md."""
     try:
         found = os.lstat(file)
     except FileNotFoundError:
-        return
-    for path in _left_by_us(file, found):
-        if STAGED_NAME.fullmatch(path.name):
-            path.unlink(missing_ok=True)
+        return []
+    return [path for path in _left_by_us(file, found) if STAGED_NAME.fullmatch(path.name)]
+
+
+def _tidy(file):
+    for path in _staged_links(file):
+        path.unlink(missing_ok=True)
 
 
 def _adoption(file):
@@ -359,8 +360,33 @@ def _kept(home, skills, names):
 
 
 def _leftovers(directory):
-    """Files staged by a run that was killed before it could rename or delete them."""
-    return [entry for entry in directory.iterdir() if entry.name.startswith(STAGING)] if _is(directory, stat.S_ISDIR) else []
+    """Entries with a staging prefix, including directories and names chosen by the owner."""
+    try:
+        return sorted(directory / name for name in os.listdir(directory) if name.startswith(STAGING))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def _name_staged(home, rows, preview_install=False):
+    """Name files for the owner to inspect. An install preview excludes links that install will clean up."""
+    for row in rows:
+        if row["action"].startswith("skip: "):
+            continue
+        file = Path(row["skill_file"])
+        try:
+            if _blocked(home, file.parent.parent.relative_to(home), directory_only=True):
+                continue
+            staged = _leftovers(file.parent)
+            if staged and preview_install and row["action"].split("; ", 1)[0] in ("install", "unchanged"):
+                staged = sorted(set(staged).difference(_staged_links(file)))
+        except OSError as error:
+            if _acts(row):  # A row that already failed keeps its original diagnostic.
+                row["action"] += f"; possible staged files could not be listed: {error}"
+            continue
+        if staged:
+            names = ", ".join(map(str, staged))
+            row["action"] += (f"; possible staged files: {names}; inspect them once no hosts run is active "
+                              "and remove only confirmed leftovers")
 
 
 def _aside(directory):
@@ -513,7 +539,7 @@ def _uninstall_action(home, skills):
         if recorded is None:
             if _is(file):  # Copying SKILL.md by hand is supported: our exact text alone does not make it ours.
                 return UNRECORDED if _head(file) == SKILL else "keep: not installed by agent-huddle"
-            return "remove" if _leftovers(directory) else "absent"
+            return "absent"
         # The receipt shows it installed here, so this release's text is ours too: an update killed before replacing
         # the receipt leaves that.
         if _is(file) and _digest(_head(file)) not in (recorded, _digest(SKILL)):
@@ -550,7 +576,7 @@ def _restore(aside, file):
 
 def _linkable(file, staged):
     """Raise, before the file is touched, where its file system makes no hard links (NO_LINKS): found by giving the
-    staged copy a second name, a leftover that the next run deletes if this one is killed."""
+    staged copy a second name. An interrupted probe can leave a name for the owner to inspect."""
     probe = file.with_name(f"{STAGING}{secrets.token_hex(8)}")
     try:
         os.link(staged, probe)
@@ -641,7 +667,7 @@ def _write(home, file, data, digests=None):
         raise
 
 
-def plan(home: Path, names=None, command: str = "plan") -> dict:
+def plan(home: Path, names=None, command: str = "plan", report_staged=True) -> dict:
     """What install would do for each host; writes nothing."""
     selected, presence = _selected(names), {}
     for host in selected:
@@ -662,14 +688,16 @@ def plan(home: Path, names=None, command: str = "plan") -> dict:
             "skill_file": str(home / skills / NAME / "SKILL.md"),
             "location_serves": _readers(skills), "mcp_registration": MCP[host]})
     _named(home, rows)
+    if report_staged:
+        _name_staged(home, rows, preview_install=True)
     return {"command": command, "applied": False, "hosts": rows, "mcp_note": MCP_NOTE}
 
 
 def install(home: Path, names=None) -> dict:
-    result = plan(home, names, "install")
+    result = plan(home, names, "install", False)  # Report the staged names still there after the run.
     changed, failed = _settle(home, result["hosts"])
     if changed:  # What an interrupted run left is settled: each location is decided as usual.
-        result = plan(home, names, "install")
+        result = plan(home, names, "install", False)
     written, outcome = [], {}
     for row in result["hosts"]:
         file = Path(row["skill_file"])
@@ -698,8 +726,7 @@ def install(home: Path, names=None) -> dict:
                 if not refused and left is None:
                     receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
                     _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
-                    for leftover in _leftovers(file.parent):
-                        leftover.unlink(missing_ok=True)
+                    _tidy(file)
             except OSError as error:  # Reported in its row; the other locations are still installed.
                 row["action"] = outcome[str(file)] = f"fail: {error}"
                 continue
@@ -712,6 +739,7 @@ def install(home: Path, names=None) -> dict:
                 continue
             written.append(str(file))
     _named(home, result["hosts"], applied=True)  # A row the run rewrote names them again.
+    _name_staged(home, result["hosts"])
     return {**result, "applied": True, "written": written}
 
 
@@ -752,8 +780,7 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
                 recorded = _recorded(file.parent)  # What is removed must match the receipt now, or be SKILL beside it.
                 left = _swap(file, (recorded, _digest(SKILL)) if recorded else ())
                 if left is None:
-                    for path in (file.with_name(RECEIPT), *_leftovers(file.parent)):
-                        path.unlink(missing_ok=True)
+                    file.with_name(RECEIPT).unlink(missing_ok=True)
             except OSError as error:  # Reported in its row; the other locations are still removed.
                 row["action"] = outcome[str(file)] = f"fail: {error}"
                 continue
@@ -767,6 +794,7 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
                 pass  # The owner's other files stay, and so does their directory.
             removed.append(str(file))
     _named(home, rows, applied=remove)
+    _name_staged(home, rows)
     return {"command": "uninstall", "applied": remove, "hosts": rows, "removed": removed}
 
 

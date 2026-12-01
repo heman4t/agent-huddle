@@ -239,6 +239,8 @@ Remove only what the owner names.
   its row says `fail: kept, ...` and the command exits 2. Each `agent-huddle` skill
   directory goes once nothing else is left in it; the directories above it, such as
   `~/.agents/skills`, stay.
+  Each row lists possible staged files left in that directory. If only those files remain, uninstall reports
+  `absent`. Inspect them when all `hosts` commands have finished and remove only confirmed leftovers.
 - A plugin: the Remove column above.
 - A workspace binding: delete `.agent-huddle/join.py`, `.agents/skills/agent-huddle/` and
   `.claude/skills/agent-huddle/`; delete the lines from `<!-- agent-huddle:workspace-join:start -->`

@@ -125,6 +125,10 @@ What the command promises, each pinned by a test:
   uninstall); beside one, `; a copy of SKILL.md kept aside is at PATH` after the row's action. Once a run has acted,
   its rows name the copies still there: one that another run drops meanwhile is not named, and if they cannot be
   listed, the row keeps what it did and adds `; copies of SKILL.md kept aside could not be listed: ERROR`.
+- An entry starting with `.agent-huddle-staging-` may belong to you or another run. Each host row lists the
+  possible staged files it leaves in place. If these are the only entries, uninstall reports `absent`. Inspect
+  them once no `hosts` command is running and remove only confirmed leftovers. An install can clean up an exact
+  staging name that is another hard link to the `SKILL.md` it adopts or finds unchanged.
 - A location that is refused, cannot be read or cannot be written gets a `fail:` or `refuse:` row; every
   other location is still handled, and the command exits 2. A presence check that cannot read a host's
   directory gives that host `"present": "unknown"` and a `fail:` row. A receipt that cannot be read fails its
