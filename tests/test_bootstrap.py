@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 import sqlite3
 import subprocess
 import sys
@@ -865,6 +865,83 @@ class BootstrapTests(unittest.TestCase):
                     else:  # The refused link, then the file created in place, fsynced while still open.
                         self.assertEqual(calls[-1], ("fsync", published, len(data)))
                         self.assertEqual((calls[-2][0], calls[-2][2]), (publish, target))
+
+    def test_a_run_stages_under_a_hidden_name_and_removes_only_its_own(self):
+        # A run killed before its finally block leaves its staged file beside the target, after the link a second name
+        # for the public file. So it is named .NAME.agent-huddle-XXXXXXXX.tmp, which a later bind can recognise. A run
+        # removes the staged name it created, after success and after a failed publication, and no other: another
+        # bind may be writing its own beside the same target at that moment.
+        bootstrap = self.module()
+        old = self.work / "old runtime" / "envs" / ("0.4.0-" + "0" * 64) / ("Scripts/python.exe" if os.name == "nt"
+                                                                             else "bin/python")
+        mkstemp, earlier = tempfile.mkstemp, launcher_0_4_0(old)
+        publish = "rename" if os.name == "nt" else "link"
+        cases = [(*publication, publish, None) for publication in self.publications(bootstrap)]
+        launcher = self.publications(bootstrap)[0][1:]  # Its path, bytes and publication, over an earlier launcher.
+        cases.append(("launcher over an earlier one", *launcher, "replace", earlier))
+        for name, relative, data, publish_file, publication, before in cases:
+            for fails in (False, True):
+                with self.subTest(file=name, fails=fails):
+                    repo = self.work / f"staged {name} {fails}"
+                    target, staged = repo / relative, []
+                    target.parent.mkdir(parents=True)
+                    if before is not None:
+                        target.write_bytes(before)
+                    theirs = target.with_name(f".{target.name}.agent-huddle-another1.tmp")  # Another bind's, mid-write.
+                    theirs.write_bytes(b"part of another bind's file")
+
+                    def recorded(*args, staged=staged, **kwargs):
+                        fd, path = mkstemp(*args, **kwargs)
+                        staged.append(Path(path))
+                        return fd, path
+
+                    failure = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                    with patch.object(bootstrap.tempfile, "mkstemp", recorded), \
+                            patch.object(bootstrap.os, publication, side_effect=failure) if fails else nullcontext():
+                        try:
+                            publish_file(repo)
+                        except OSError as error:
+                            self.assertIs(error, failure)
+                    self.assertEqual(len(staged), 1)
+                    self.assertEqual(staged[0].parent, target.parent)
+                    hidden = rf"\A\.{re.escape(target.name)}\.agent-huddle-[a-z0-9_]{{8}}\.tmp\Z"
+                    self.assertRegex(staged[0].name, hidden)
+                    self.assertFalse(os.path.lexists(staged[0]))
+                    self.assertEqual(theirs.read_bytes(), b"part of another bind's file")
+                    if fails and before is None:
+                        self.assertFalse(os.path.lexists(target))
+                    else:
+                        self.assertEqual(target.read_bytes(), before if fails else data)
+
+    def test_a_bind_lists_the_staged_files_an_interrupted_bind_left_and_removes_none(self):
+        # Each regular file named .NAME.agent-huddle-XXXXXXXX.tmp beside a file the bind publishes is listed in its
+        # output, to delete once no bind is running. The bind removes none: another may be writing it right now.
+        repo = self.work / "left behind"
+        repo.mkdir()
+        self.git("init", "-q", str(repo))
+        left = [".agent-huddle/.join.py.agent-huddle-k1l2m3n4.tmp",
+                ".agents/skills/agent-huddle/.SKILL.md.agent-huddle-a_b_c_d_.tmp",
+                ".AGENTS.md.agent-huddle-0123abcd.tmp",
+                ".claude/skills/agent-huddle/.SKILL.md.agent-huddle-zzzzzzzz.tmp"]
+        lookalikes = [".AGENTS.md.agent-huddle-0123abcd.tmp.orig", ".AGENTS.md.agent-huddle-0123abc.tmp",
+                      "AGENTS.md.0123abcd.tmp", ".README.md.agent-huddle-0123abcd.tmp", ".AGENTS.md.agent-huddle-.tmp"]
+        for relative in left + lookalikes:
+            (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+            (repo / relative).write_bytes(b"staged\n")
+        (repo / ".GEMINI.md.agent-huddle-folder00.tmp").mkdir()  # Not a regular file.
+        if os.name != "nt":  # Creating a symlink needs a privilege on Windows.
+            (repo / ".CLAUDE.md.agent-huddle-symlink0.tmp").symlink_to(repo / ".AGENTS.md.agent-huddle-0123abcd.tmp")
+        args = ("--bind-workspace", str(repo), "--add-agent-guidance")
+        binding = self.call(*args)["workspace_binding"]
+        self.assertEqual(binding["leftover_files"], [str(repo.resolve() / relative) for relative in left])
+        self.assertEqual(binding["leftover_note"], "left by an interrupted bind; delete them once no bind is running")
+        for relative in left + lookalikes:
+            self.assertEqual((repo / relative).read_bytes(), b"staged\n", relative)
+        for relative in left:
+            os.unlink(repo / relative)
+        binding = self.call(*args)["workspace_binding"]
+        self.assertNotIn("leftover_files", binding)
+        self.assertNotIn("leftover_note", binding)
 
     def test_a_file_saved_just_before_publication_is_never_replaced_and_only_its_exact_bytes_count(self):
         # Another program saves the file between this run's check and its publication: it is kept byte for byte.

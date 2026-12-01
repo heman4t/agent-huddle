@@ -145,9 +145,12 @@ name of a folder bootstrap writes into: `.agent-huddle`, `.agents`, `.agents/ski
 `.agents/skills/agent-huddle`. Nothing was bound. Move it elsewhere and run bootstrap again.
 
 **A run that was killed, or a file system without hard links.** Bootstrap writes each new file whole under a
-temporary name beside it, `NAME.<random>.tmp`, then links it to its name (on Windows, renames it), which never
-replaces a file and never leaves part of one. A run killed at that moment can leave the temporary file behind: it
-is bootstrap's own and safe to delete. A folder on a file system without hard links (some network shares, FAT and
+hidden temporary name beside it, `.NAME.agent-huddle-<random>.tmp`, then links it to its name (on Windows, renames
+it), which never replaces a file and never leaves part of one. A run killed at that moment can leave the temporary
+file behind, after the link a second name for the same file that `git add -A` would pick up. Bootstrap removes only
+the temporary file its own run made, since another bind may be writing one beside the same file. Instead, the next
+bind lists each one it finds in `leftover_files`, with a `leftover_note`: delete them once no bind is running.
+A folder on a file system without hard links (some network shares, FAT and
 exFAT drives) cannot publish that way. There the optional Claude Code copy is not written, `claude_skill_note`
 says why, and the binding goes on; copy `.agents/skills/agent-huddle/SKILL.md` into
 `.claude/skills/agent-huddle/` yourself if you want it. The other files are created in place instead, which

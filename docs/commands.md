@@ -325,7 +325,9 @@ roster is refused. Running it again reuses the environment and changes nothing.
 It prints the context (also saved as `context_file`): `python`, `command_prefix`, `commands` and `templates`
 (argument arrays to run without a shell), `self_test_passed` and, with a binding, `workspace_binding`. When the
 Claude Code copy of the skill cannot be written, `claude_skill` is `null` and `claude_skill_note` gives the
-reason; the binding still succeeds. A failure prints `{"ready": false, "error"}` on stderr and exits 2.
+reason; the binding still succeeds. Temporary files an interrupted bind left beside these files are listed in
+`leftover_files`, never removed: delete them once no bind is running. A failure prints `{"ready": false, "error"}`
+on stderr and exits 2.
 
 ### `.agent-huddle/join.py`
 

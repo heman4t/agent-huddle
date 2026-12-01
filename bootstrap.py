@@ -463,6 +463,29 @@ def _holds(path, data):
     return stat.S_ISREG(_mode(path)) and path.read_bytes() == data
 
 
+# A staged file is named .NAME.agent-huddle-XXXXXXXX.tmp (XXXXXXXX: mkstemp's eight random characters), hidden and
+# recognisable. A run removes only the one it created: another bind may be writing its own beside the same file.
+STAGED = ".agent-huddle-"
+
+
+def stage(path):
+    """A new staged file beside path, made by mkstemp (0600, O_BINARY on Windows): its descriptor and name."""
+    return tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}{STAGED}", suffix=".tmp")
+
+
+def leftovers(paths):
+    """Each regular file named as a staged file of one of paths and beside it: left by an interrupted bind, or being
+    written by a running one. Listed, never removed, as the name cannot tell which. A folder that cannot be listed
+    adds nothing: by then the binding is complete."""
+    found = []
+    for path in paths:
+        staged = re.compile(re.escape(f".{path.name}{STAGED}") + r"[a-z0-9_]{8}\.tmp\Z")
+        with suppress(OSError), os.scandir(path.parent) as entries:
+            found += sorted(entry.path for entry in entries
+                            if staged.match(entry.name) and stat.S_ISREG(_mode(Path(entry.path))))
+    return found
+
+
 def publish_new(path, data, required=True):
     """Publish data at path, absent at preflight, never over a file and never in part: True once path holds exactly
     data, False when another file is there now (left untouched), None for an optional file without hard links.
@@ -472,7 +495,7 @@ def publish_new(path, data, required=True):
     leaves no file at path. Never os.replace: it would discard a file the owner saved there in that instant. Without
     hard links a required file is created exclusively, never over a file either, but a run killed while it writes
     leaves a partial one that the next bind reports as a collision."""
-    fd, staged = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    fd, staged = stage(path)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -519,7 +542,7 @@ def publish_workspace_file(workspace, relative, value, *, guidance=False):
             raise collision(path)
     elif not guidance:
         # An earlier generated launcher: replace it whole and atomically, re-checked just before the replace.
-        fd, staged = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+        fd, staged = stage(path)
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(value)
@@ -630,11 +653,17 @@ def bind_workspace(prefix, options, args, workspace):
         publish_workspace_file(workspace, name, data, guidance=managed)
     claude_note = publish_claude_skill(workspace, skill, claude_skill)  # Last: it can never fail the binding.
     served = claude_note is None or claude_note.startswith("served ")
+    # The Claude Code copy only when it is there with no symlink on its path; a served one is the skill's own folder.
+    published = [workspace / name for name, _, _ in files] + ([workspace / claude_skill] if claude_note is None else [])
+    left = leftovers(published)
     binding = {"workspace": str(workspace), "team_file": str(expected), "launcher": str(workspace / launcher),
                "skill": str(workspace / skill), "claude_skill": str(workspace / claude_skill) if served else None,
                "guidance_files": [str(workspace / path) for path in guidance]}
     if claude_note is not None:
         binding["claude_skill_note"] = claude_note
+    if left:
+        binding["leftover_files"] = left
+        binding["leftover_note"] = "left by an interrupted bind; delete them once no bind is running"
     return binding
 
 
