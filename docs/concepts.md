@@ -11,7 +11,7 @@ network, and nothing in a message is ever executed.
 | Mailbox root | `--root`, by default `~/.agent-huddle` | `config.json` (projects and their rosters) and `mailbox.sqlite3` (messages, acknowledgements, seats). Shared by every chat of the team. |
 | Install directory | `bootstrap.py --install-dir` | `envs/VERSION-HASH/`, a private Python environment per release, and `contexts/`, the JSON each setup run prints. No messages. |
 | Bound project | the folder you pass to `--bind-workspace` | `.agent-huddle/team.json` (which mailbox and project), `.agent-huddle/join.py` (the launcher), the project skill in `.agents/skills/agent-huddle/` and `.claude/skills/agent-huddle/`, and optionally the brief `.agents/huddle/brief.json`. |
-| Cooldown state | `$XDG_STATE_HOME/agent-huddle/notices/` (default `~/.local/state/...`) | What `notices --cooldown` last said, per seat. Never under the mailbox root. |
+| Cooldown state | `$XDG_STATE_HOME/agent-huddle/notices/` (default `~/.local/state/...`) | What `notices --cooldown` last said, per seat, and a lock file beside it so overlapping hooks take turns. Never under the mailbox root. |
 
 `.agent-huddle/` belongs to this machine: `team.json` names an absolute mailbox path and `join.py` an
 absolute interpreter path. Keep it out of git. The brief has no machine paths and is meant to be committed,
@@ -63,7 +63,7 @@ The walk stops at the first folder that holds `.git` (a repository or worktree b
 stops below a folder that another account owns or that others may write, and it refuses a binding, a marker
 folder or a mailbox owned by another account. A symlink anywhere in the path is refused (the macOS `/tmp` and
 `/var` aliases are allowed). It never looks in other repositories or searches the disk for mailboxes. The home
-folder and the filesystem root cannot be bound.
+folder, however its name is spelled, and the filesystem root cannot be bound.
 
 **Linked git worktrees.** A worktree made with `git worktree add` has no `.agent-huddle/` of its own, since
 that folder is untracked. When the worktree has no binding, discovery reads its `.git` file and the main
@@ -79,9 +79,12 @@ worktree binds that worktree.
 
 A worktree has no launcher of its own either. From inside the worktree, run the main checkout's
 `.agent-huddle/join.py` by its path: it joins the main checkout's team, and because the current directory lies
-in a linked worktree of that checkout, it routes by the worktree's brief. The back
-link is compared as the operating system spells the path, so a worktree reached under another spelling (letter
-case on a case-insensitive disk, say) is refused until `git worktree repair` is run from that spelling.
+in a linked worktree of that checkout, it routes by the worktree's brief. Each link is compared by the folder it
+names, not by its text, so a checkout or worktree reached under another spelling (letter case on a
+case-insensitive disk, say) is the same one; only the `.git` name git writes must match exactly. A place
+whose `.git` file names this checkout's `.git/worktrees/` must pass every check above, also when its entry
+there was pruned or moved: the join then stops with `invalid linked worktree binding` instead of taking the
+main checkout's default channel.
 
 ## The brief and routes
 

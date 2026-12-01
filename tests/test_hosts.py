@@ -1,4 +1,6 @@
 """User-level host skill: a temporary HOME only; never a mailbox, a settings file or an MCP config."""
+import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -250,26 +252,36 @@ class HostsTests(unittest.TestCase):
         hosts.install(self.home)
         self.assertEqual(first, self.snapshot())
 
-    def killed(self, home, at):
-        """Run install in a child that dies like SIGKILL at the at-th os.replace: its staged file stays behind."""
+    # Where an install can be killed, in order: the hard-link check, placing SKILL.md, then replacing its receipt.
+    # Windows makes no check: it places with os.rename, which never replaces there.
+    STEPS = ("skill", "receipt") if os.name == "nt" else ("check", "skill", "receipt")
+
+    def killed(self, home, step):
+        """Run install in a child that dies like SIGKILL just before the call that makes this step, whichever of
+        os.link, os.rename and os.replace this platform makes it with: its staged file stays behind."""
         code = ("import os, sys; from pathlib import Path; from agent_huddle import hosts\n"
-                "calls = []\n"
-                "def replace(*args):\n"
-                "    calls.append(args)\n"
-                "    if len(calls) == int(sys.argv[2]): os._exit(9)\n"
-                "    real(*args)\n"
-                "real, os.replace = os.replace, replace\n"
+                "def step(source, target):\n"
+                "    source, target = Path(source).name, Path(target).name\n"
+                "    if target == hosts.RECEIPT: return 'receipt'\n"
+                "    if source.startswith(hosts.STAGING): return 'skill' if target == 'SKILL.md' else 'check'\n"
+                "def dying(real):\n"
+                "    def place(source, target, *args, **kwargs):\n"
+                "        if step(source, target) == sys.argv[2]: os._exit(9)\n"
+                "        return real(source, target, *args, **kwargs)\n"
+                "    return place\n"
+                "os.link, os.rename, os.replace = dying(os.link), dying(os.rename), dying(os.replace)\n"
                 "hosts.install(Path(sys.argv[1]))\n")
-        run = subprocess.run([sys.executable, "-B", "-c", code, str(home), str(at)], env={**os.environ, "PYTHONPATH": str(SRC)},
-                             capture_output=True, text=True, timeout=20)
-        self.assertEqual(run.returncode, 9, run.stdout + run.stderr)
+        run = subprocess.run([sys.executable, "-B", "-c", code, str(home), step],
+                             env={**os.environ, "PYTHONPATH": str(SRC)}, capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, 9, run.stdout + run.stderr)  # The step was reached.
 
     def test_a_killed_install_leaves_nothing_that_is_refused_later(self):
         self.roots(".claude")
         directory = self.home / CLAUDE
-        for at in (1, 2):  # Killed while replacing SKILL.md, then while replacing its receipt.
-            with self.subTest(killed_at=at):
-                self.killed(self.home, at)
+        for step in self.STEPS:
+            with self.subTest(killed_at=step):
+                self.killed(self.home, step)
+                self.assertEqual((directory / "SKILL.md").exists(), step == "receipt")  # Placed only by then.
                 self.assertEqual(len([path for path in directory.iterdir() if path.name not in ("SKILL.md", hosts.RECEIPT)]), 1)
                 self.assertEqual(self.actions(hosts.plan(self.home))["claude-code"], "install")
                 self.assertEqual(hosts.install(self.home)["written"], [str(directory / "SKILL.md")])
@@ -277,10 +289,54 @@ class HostsTests(unittest.TestCase):
                 self.assertEqual(hosts.uninstall(self.home, remove=True)["removed"], [str(directory / "SKILL.md")])
                 self.assertFalse(directory.exists())
         # Killed before anything was installed, then uninstalled: the leftover goes and nothing is refused.
-        self.killed(self.home, 1)
+        self.killed(self.home, self.STEPS[0])
         self.assertEqual(self.actions(hosts.uninstall(self.home, remove=True))["claude-code"], "remove")
         self.assertFalse(directory.exists())
         self.assertEqual(self.actions(hosts.install(self.home))["claude-code"], "install")
+
+    def test_an_update_killed_after_placing_skill_md_is_removed_by_uninstall(self):
+        # Killed before the receipt is replaced: the receipt still records the earlier text, and SKILL.md holds this
+        # release's. The receipt shows agent-huddle installed here, so our exact text is ours to remove.
+        self.roots(".claude")
+        skill = self.home / CLAUDE / "SKILL.md"
+        earlier = self.earlier(skill)
+        self.killed(self.home, "receipt")
+        self.assertEqual((skill.read_bytes(), hosts._recorded(skill.parent)),
+                         (hosts.SKILL, hashlib.sha256(earlier).hexdigest()))
+        before = self.snapshot()
+        self.assertEqual(self.actions(hosts.uninstall(self.home, ["claude-code"])), {"claude-code": "remove"})
+        self.assertEqual(self.snapshot(), before)
+        result, error = hosts.run(self.home, "uninstall", ["claude-code"], True)
+        self.assertEqual((self.actions(result), result["removed"], error),
+                         ({"claude-code": "remove"}, [str(skill)], None))
+        self.assertFalse(skill.parent.exists())
+
+    def test_our_exact_text_without_a_receipt_is_kept_by_uninstall_until_install_adopts_it(self):
+        # Copying SKILL.md by hand is a supported path, so without a receipt our exact text may be the owner's own copy:
+        # uninstall keeps it and says how to have it removed. install writes the receipt, and then it is ours.
+        keep = ("keep: SKILL.md holds this release's exact text, but no receipt records that agent-huddle placed it (a"
+                " copy made by hand, or an install interrupted before its receipt); run install to adopt it, or delete"
+                " it yourself")
+        for case in ("copied by hand", "an install killed before its receipt"):
+            with self.subTest(case=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                if case == "copied by hand":
+                    skill.parent.mkdir(parents=True)
+                    skill.write_bytes(hosts.SKILL)
+                else:
+                    self.killed(home, "receipt")
+                before = self.snapshot()
+                self.assertEqual(self.actions(hosts.uninstall(home, ["claude-code"])), {"claude-code": keep})
+                result, error = hosts.run(home, "uninstall", ["claude-code"], True)
+                self.assertEqual((self.actions(result), result["removed"], error), ({"claude-code": keep}, [], None))
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(hosts.install(home, ["claude-code"])["written"], [str(skill)])
+                result, error = hosts.run(home, "uninstall", ["claude-code"], True)
+                self.assertEqual((self.actions(result), result["removed"], error),
+                                 ({"claude-code": "remove"}, [str(skill)], None))
+                self.assertFalse(skill.parent.exists())
 
     def test_uninstall_removes_only_files_that_still_match_what_was_installed(self):
         self.roots(".claude", ".codex", ".gemini/antigravity")
@@ -303,6 +359,398 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in (self.home / ANTIGRAVITY).iterdir()), ["notes.md"])
         self.assertEqual(shared.read_bytes(), installed[str(SHARED / "SKILL.md")][2])
         self.assertEqual(self.actions(hosts.uninstall(self.home, ["claude-code"], remove=True)), {"claude-code": "absent"})
+
+    def test_an_edit_saved_after_uninstall_checked_the_copy_is_put_back_never_deleted(self):
+        self.roots(".codex")
+        hosts.install(self.home)
+        skill, edit = self.home / SHARED / "SKILL.md", b"An editor saved this change.\n"
+        decided = hosts._kept
+
+        def edit_after_check(*args):  # The owner saves an edit once the copy was found unchanged, before it goes.
+            action = decided(*args)
+            skill.write_bytes(edit)
+            return action
+        with mock.patch.object(hosts, "_kept", edit_after_check):
+            result, error = hosts.run(self.home, "uninstall", ["codex"], True)
+        self.assertEqual((self.actions(result), result["removed"], error),
+                         ({"codex": "keep: changed since it was installed"}, [], None))
+        self.assertEqual(skill.read_bytes(), edit)
+        self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
+
+    def earlier(self, skill):
+        """An earlier release's copy at this SKILL.md, exactly as its receipt recorded it."""
+        text = b"---\nname: agent-huddle\ndescription: earlier release\n---\nOld text.\n"
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_bytes(text)
+        skill.with_name(hosts.RECEIPT).write_text(json.dumps(
+            {"package": "agent-huddle", "schema": 1, "sha256": hashlib.sha256(text).hexdigest()}))
+        return text
+
+    def test_install_never_replaces_a_skill_file_saved_after_its_plan(self):
+        # Saved once the plan was made, or once install took the old copy aside (or found none) and before it links
+        # its own in: either way theirs stays.
+        planned, rename = hosts.plan, os.rename
+        for found, when in [(found, when) for found in ("our earlier copy", "nothing") for when in ("plan", "rename")]:
+            with self.subTest(found=found, saved_after=when):
+                home = self.home / found / when
+                skill = home / CLAUDE / "SKILL.md"
+                skill.parent.mkdir(parents=True)
+                if found == "nothing":
+                    other, action = b"# someone else's skill\n", hosts.UNRELATED
+                else:
+                    other, action = self.earlier(skill) + b"My own note.\n", "refuse: changed since it was installed"
+                before = {path.name: path.read_bytes() for path in skill.parent.iterdir()}
+                self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])),
+                                 {"claude-code": "install" if found == "nothing" else "update"})
+
+                def save_after_plan(*args):
+                    result = planned(*args)
+                    skill.write_bytes(other)
+                    return result
+
+                def save_after_rename(source, target):
+                    try:
+                        return rename(source, target)
+                    finally:
+                        if Path(source) == skill:
+                            skill.write_bytes(other)
+                hook = (hosts, "plan", save_after_plan) if when == "plan" else (os, "rename", save_after_rename)
+                with mock.patch.object(*hook):
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                self.assertEqual((self.actions(result), result["written"], error),
+                                 ({"claude-code": action}, [], "refused for claude-code; see each host's action"))
+                self.assertEqual({path.name: path.read_bytes() for path in skill.parent.iterdir()},
+                                 {**before, "SKILL.md": other})
+
+    def test_a_changed_copy_that_cannot_go_back_stays_beside_the_new_file_and_its_row_names_it(self):
+        # An edit is saved after the check, and another file is saved in its place before the edited copy can go back.
+        edit, new = b"An edit saved after the check.\n", b"A file saved in its place.\n"
+        for command, check, prefix in (("uninstall", "_kept", "keep: "), ("install", "plan", "refuse: ")):
+            with self.subTest(command=command):
+                skill = self.home / command / CLAUDE / "SKILL.md"
+                self.earlier(skill)
+                decided, rename = getattr(hosts, check), os.rename
+
+                def edit_after_check(*args):
+                    result = decided(*args)
+                    skill.write_bytes(edit)
+                    return result
+
+                def save_in_its_place(source, target):
+                    rename(source, target)
+                    if Path(source) == skill:
+                        skill.write_bytes(new)
+                with (mock.patch.object(hosts, check, edit_after_check),
+                      mock.patch.object(os, "rename", save_in_its_place)):
+                    result, _ = hosts.run(self.home / command, command, ["claude-code"], True)
+                left = [path for path in skill.parent.glob("*") if path.name not in ("SKILL.md", hosts.RECEIPT)]
+                self.assertEqual(len(left), 1, self.actions(result))
+                (kept,) = left
+                row = f"{prefix}changed since it was installed; that copy is kept as {kept}: a new SKILL.md was saved"
+                self.assertEqual(self.actions(result), {"claude-code": row + " in its place"})
+                self.assertEqual((skill.read_bytes(), kept.read_bytes()), (new, edit))
+                self.assertFalse(kept.name.startswith(hosts.STAGING))  # Never deleted as a leftover.
+                self.assertEqual(hosts._leftovers(skill.parent), [])
+
+    @unittest.skipIf(os.name == "nt", "Windows places with os.rename, which never replaces, not os.link")
+    def test_a_placement_that_fails_leaves_the_previous_skill_in_place(self):
+        # The new copy is linked in before the old one goes. A link that fails puts the old copy back; one that cannot
+        # go back either is named in the row; a SKILL.md saved meanwhile is never replaced.
+        link, saved, full = os.link, b"Saved there meanwhile.\n", f"[Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}"
+        for case in ("put back", "cannot go back", "saved meanwhile"):
+            with self.subTest(case=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                earlier = self.earlier(skill)
+                before = {path.name: path.read_bytes() for path in skill.parent.iterdir()}
+
+                def failing(source, target, *args, **kwargs):
+                    name = Path(source).name
+                    if Path(target) == skill and (name.startswith(hosts.STAGING) or
+                                                  case == "cannot go back" and name.startswith(hosts.KEPT)):
+                        if case == "saved meanwhile":
+                            skill.write_bytes(saved)
+                        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                    return link(source, target, *args, **kwargs)
+                with mock.patch.object(os, "link", failing):
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                self.assertEqual((result["written"], error), ([], "failed for claude-code; see each host's action"))
+                after = {path.name: path.read_bytes() for path in skill.parent.iterdir()}
+                if case == "cannot go back":
+                    (kept,) = [path for path in skill.parent.iterdir() if path.name.startswith(hosts.KEPT)]
+                    self.assertEqual(self.actions(result), {"claude-code": f"fail: {full}; SKILL.md is kept as {kept}:"
+                                                                           f" it could not be put back ({full})"})
+                    self.assertEqual(after, {hosts.RECEIPT: before[hosts.RECEIPT], kept.name: earlier})
+                else:
+                    self.assertEqual(self.actions(result), {"claude-code": f"fail: {full}"})
+                    self.assertEqual(after, {**before, "SKILL.md": saved} if case == "saved meanwhile" else before)
+
+    @unittest.skipIf(os.name == "nt", "Windows places with os.rename, which never replaces, not os.link")
+    def test_a_file_system_without_hard_links_is_refused_before_anything_is_changed(self):
+        # There a placement could only replace, and might discard a SKILL.md saved meanwhile. The check links the staged
+        # copy to a second name before SKILL.md is touched; the row says what to do instead.
+        planned, other = hosts.plan, b"# a skill its owner saved after the plan\n"
+        for code in sorted({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK}):  # One errno on Linux.
+            for found in ("nothing", "our earlier copy", "a file saved after the plan"):
+                with self.subTest(errno=errno.errorcode[code], found=found):
+                    home = self.home / errno.errorcode[code] / found
+                    skill = home / CLAUDE / "SKILL.md"
+                    (home / ".claude").mkdir(parents=True)
+                    if found == "our earlier copy":
+                        self.earlier(skill)
+                    expected = [self.snapshot()]
+
+                    def save_after_plan(*args):
+                        result = planned(*args)
+                        skill.parent.mkdir(parents=True)
+                        skill.write_bytes(other)
+                        expected[0] = self.snapshot()
+                        return result
+
+                    def refused(*args, **kwargs):
+                        raise OSError(code, os.strerror(code))
+                    with (mock.patch.object(hosts, "plan", save_after_plan if found.startswith("a file") else planned),
+                          mock.patch.object(os, "link", refused)):
+                        result, error = hosts.run(home, "install", ["claude-code"], True)
+                    message = (f"fail: {skill.parent} is on a file system that makes no hard links ([Errno {code}]"
+                               f" {os.strerror(code)}), so the skill cannot be placed without risking an overwrite;"
+                               " nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the"
+                               " release there yourself")
+                    self.assertEqual((self.actions(result), result["written"], error),
+                                     ({"claude-code": message}, [], "failed for claude-code; see each host's action"))
+                    self.assertEqual(self.snapshot(), expected[0])  # No aside, staged or probe file; no new directory.
+
+    def test_our_exact_text_copied_by_hand_is_adopted_without_a_hard_link(self):
+        # The remedy where hard links are refused is to copy SKILL.md by hand. That copy, with no receipt or one an
+        # earlier release left, needs only the receipt, which is our own file to replace and takes no hard link.
+        digest = hashlib.sha256(hosts.SKILL).hexdigest()
+        receipt = (json.dumps({"package": "agent-huddle", "schema": 1, "sha256": digest}, indent=2) + "\n").encode()
+
+        def refused(*args, **kwargs):
+            raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+        for case in ("no receipt", "an earlier release's receipt"):
+            with self.subTest(case=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                if case != "no receipt":
+                    self.earlier(skill)
+                skill.parent.mkdir(parents=True, exist_ok=True)
+                skill.write_bytes(hosts.SKILL)  # Copied by hand.
+                before, copied = self.snapshot(), os.stat(skill)
+                self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": "install"})
+                with mock.patch.object(os, "link", refused):
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                    self.assertEqual((self.actions(result), result["written"], error),
+                                     ({"claude-code": "install"}, [str(skill)], None))
+                    self.assertEqual(skill.with_name(hosts.RECEIPT).read_bytes(), receipt)
+                    self.assertTrue(os.path.samestat(os.stat(skill), copied))  # The owner's copy itself is kept.
+                    after = self.snapshot()
+                    self.assertEqual({key: after[key] for key in after if not key.endswith(hosts.RECEIPT)},
+                                     {key: before[key] for key in before if not key.endswith(hosts.RECEIPT)})
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                    self.assertEqual((self.actions(result), result["written"], error),
+                                     ({"claude-code": "unchanged"}, [], None))
+                    self.assertEqual(self.snapshot(), after)
+
+    # What a plan to put a copy back adds: that takes a hard link, except on Windows, where it is a rename.
+    by_hand = "move it back as SKILL.md yourself, or delete it"
+    links = "" if os.name == "nt" else f"; putting it back needs hard links: on a file system without them, {by_hand}"
+
+    def interrupted(self, skill, name="0123456789abcdef"):
+        """What a run killed right after taking SKILL.md aside leaves: no SKILL.md, the copy under a kept name."""
+        kept = skill.with_name(f"{hosts.KEPT}{name}-SKILL.md")
+        skill.rename(kept)
+        return kept
+
+    def test_an_interrupted_run_is_completed_by_the_next_install_or_uninstall(self):
+        # Killed after its rename, an update leaves the earlier release's copy aside and an uninstall leaves ours. The
+        # next applied run puts the copy back, never over a file, then decides as usual; plan only says it would.
+        for case in ("an update", "an uninstall"):
+            for command in ("install", "uninstall"):
+                with self.subTest(interrupted=case, then=command):
+                    home = self.home / case / command
+                    skill = home / CLAUDE / "SKILL.md"
+                    (home / ".claude").mkdir(parents=True)
+                    if case == "an update":
+                        self.earlier(skill)
+                    else:
+                        hosts.install(home)
+                    kept = self.interrupted(skill)
+                    before = self.snapshot()
+                    restore = (f"restore: a copy of SKILL.md kept aside is at {kept}; it goes back as SKILL.md first,"
+                               " then this location is decided as usual" + self.links)
+                    previews = (hosts.plan(home, ["claude-code"]), hosts.run(home, command, ["claude-code"], False)[0])
+                    self.assertEqual([self.actions(result) for result in previews], [{"claude-code": restore}] * 2)
+                    self.assertEqual(self.snapshot(), before)
+                    result, error = hosts.run(home, command, ["claude-code"], True)
+                    if command == "uninstall":
+                        self.assertEqual((self.actions(result), result["removed"], error),
+                                         ({"claude-code": "remove"}, [str(skill)], None))
+                        self.assertFalse(skill.parent.exists())
+                        continue
+                    self.assertEqual((self.actions(result), error),
+                                     ({"claude-code": "update" if case == "an update" else "unchanged"}, None))
+                    self.assertEqual({path.name: path.read_bytes() for path in skill.parent.iterdir()},
+                                     {"SKILL.md": hosts.SKILL, hosts.RECEIPT: (json.dumps(
+                                         {"package": "agent-huddle", "schema": 1, "sha256": hashlib.sha256(
+                                             hosts.SKILL).hexdigest()}, indent=2) + "\n").encode()})
+
+    def test_a_name_a_killed_run_left_beside_skill_md_is_dropped(self):
+        # A second name for SKILL.md (killed between putting a copy back and deleting its kept name), or a copy of ours
+        # beside the SKILL.md that replaced it (killed before the copy taken aside went): applied runs drop only that.
+        for case in ("a second name", "a copy of ours"):
+            for command in ("install", "uninstall"):
+                with self.subTest(left=case, then=command):
+                    home = self.home / case / command
+                    skill = home / CLAUDE / "SKILL.md"
+                    (home / ".claude").mkdir(parents=True)
+                    kept = skill.with_name(f"{hosts.KEPT}0123456789abcdef-SKILL.md")
+                    if case == "a second name":
+                        hosts.install(home)
+                        os.link(skill, kept)
+                    else:
+                        kept.parent.mkdir(parents=True)
+                        kept.write_bytes(self.earlier(skill))
+                        skill.unlink()
+                        skill.write_bytes(hosts.SKILL)
+                    planned = "unchanged" if case == "a second name" else "install"
+                    before = self.snapshot()
+                    self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": planned})
+                    self.assertEqual(self.snapshot(), before)
+                    result, error = hosts.run(home, command, ["claude-code"], True)
+                    self.assertEqual((self.actions(result), error),
+                                     ({"claude-code": planned if command == "install" else "remove"}, None))
+                    if command == "uninstall":
+                        self.assertFalse(skill.parent.exists())
+                    else:
+                        self.assertEqual(sorted(path.name for path in skill.parent.iterdir()),
+                                         sorted(["SKILL.md", hosts.RECEIPT]))
+                        self.assertEqual(skill.read_bytes(), hosts.SKILL)
+
+    def test_copies_kept_aside_that_cannot_be_told_ours_are_left_alone_and_named(self):
+        # With SKILL.md gone, only one unedited copy of ours, a plain file of this user's, goes back. Any other copy
+        # might be the owner's: nothing is written, and the row says where each is and what to do.
+        cases = ["edited", "several", "a directory"] + ([] if os.name == "nt" else ["a symlink", "another user's"])
+        for case in cases:
+            with self.subTest(kept=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                text = self.earlier(skill)
+                kept = [self.interrupted(skill)]
+                if case == "edited":
+                    kept[0].write_bytes(text + b"My own note.\n")
+                elif case == "several":
+                    kept.append(kept[0].with_name(f"{hosts.KEPT}fedcba9876543210-SKILL.md"))
+                    kept[1].write_bytes(text)
+                elif case == "a directory":
+                    kept[0].unlink()
+                    kept[0].mkdir()
+                elif case == "a symlink":
+                    elsewhere = home / "elsewhere.md"
+                    kept[0].rename(elsewhere)
+                    kept[0].symlink_to(elsewhere)
+                kept.sort()
+                if len(kept) == 1:
+                    note = (f"a copy of SKILL.md kept aside is at {kept[0]}; inspect it, then move it back as SKILL.md"
+                            " or delete it")
+                else:
+                    note = (f"copies of SKILL.md kept aside are at {kept[0]}, {kept[1]}; inspect them, then move one"
+                            " back as SKILL.md and delete the others")
+                before = self.snapshot()
+                owner = (mock.patch.object(os, "getuid", return_value=os.getuid() + 1) if case == "another user's"
+                         else contextlib.nullcontext())
+                with owner:
+                    refused = {"claude-code": "refuse: " + note}
+                    self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), refused)
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                    self.assertEqual((self.actions(result), error),
+                                     (refused, "refused for claude-code; see each host's action"))
+                    result, error = hosts.run(home, "uninstall", ["claude-code"], True)
+                    self.assertEqual((self.actions(result), result["removed"], error),
+                                     ({"claude-code": "keep: " + note}, [], None))
+                self.assertEqual(self.snapshot(), before)
+
+    def test_an_edited_copy_kept_aside_beside_skill_md_is_named_in_every_row_and_kept(self):
+        # However it came there, an edited copy under the name a run gives one it takes aside is the owner's: every row
+        # for its location names it, in the plan and once applied, whatever the row says, and its bytes stay.
+        self.roots(".codex")
+        hosts.install(self.home)
+        skill, edit = self.home / SHARED / "SKILL.md", b"A saved edit of the earlier copy.\n"
+        kept = skill.with_name(f"{hosts.KEPT}0123456789abcdef-SKILL.md")
+        kept.write_bytes(edit)
+        note, link = f"; a copy of SKILL.md kept aside is at {kept}", os.link
+        full = f"[Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}"
+
+        def failing(source, target, *args, **kwargs):
+            if Path(source).name.startswith(hosts.STAGING) and Path(target) == skill:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return link(source, target, *args, **kwargs)
+        for command, earlier, placement, actions in (  # The action in plan, in the preview, once applied.
+                ("install", False, link, ("unchanged", "unchanged", "unchanged")),
+                ("install", True, failing, ("update", "update", f"fail: {full}")),
+                ("install", True, link, ("update", "update", "update")),
+                ("uninstall", False, link, ("unchanged", "remove", "remove"))):
+            with self.subTest(command=command, earlier=earlier, applied=actions[2]):
+                if earlier:
+                    self.earlier(skill)
+                results = [hosts.plan(self.home, ["codex"]), hosts.run(self.home, command, ["codex"], False)[0]]
+                with mock.patch.object(os, "link", placement):
+                    results.append(hosts.run(self.home, command, ["codex"], True)[0])
+                self.assertEqual([self.actions(result) for result in results],
+                                 [{"codex": action + note} for action in actions])
+                self.assertEqual(kept.read_bytes(), edit)
+        self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), [kept.name])
+
+    def test_a_backup_its_owner_named_is_never_taken_for_a_copy_kept_aside(self):
+        # Only the name a run gives a copy it takes aside (the prefix, 16 lowercase hex digits, -SKILL.md) is one. Any
+        # other, even with that prefix and our exact text, is the owner's: never put back, dropped or named.
+        for name in ("SKILL.md.bak", f"{hosts.KEPT}mine-SKILL.md", f"{hosts.KEPT}0123456789ABCDEF-SKILL.md"):
+            for found in ("beside SKILL.md", "SKILL.md gone"):
+                with self.subTest(backup=name, found=found):
+                    home = self.home / name / found
+                    (home / ".claude").mkdir(parents=True)
+                    hosts.install(home, ["claude-code"])
+                    skill = home / CLAUDE / "SKILL.md"
+                    backup = skill.with_name(name)
+                    if found == "SKILL.md gone":
+                        skill.rename(backup)
+                    else:
+                        backup.write_bytes(hosts.SKILL)
+                    installed = "unchanged" if found == "beside SKILL.md" else hosts.UNRELATED
+                    rows = [(hosts.plan(home, ["claude-code"]), installed),
+                            (hosts.run(home, "install", ["claude-code"], True)[0], installed),
+                            (hosts.uninstall(home, ["claude-code"]), "remove"),
+                            (hosts.run(home, "uninstall", ["claude-code"], True)[0], "remove")]
+                    self.assertEqual([self.actions(result) for result, _ in rows],
+                                     [{"claude-code": action} for _, action in rows])
+                    self.assertEqual({path.name: path.read_bytes() for path in skill.parent.iterdir()},
+                                     {name: hosts.SKILL})
+
+    @unittest.skipIf(os.name == "nt", "Windows puts a copy back with os.rename, which takes no hard link")
+    def test_without_hard_links_a_copy_to_put_back_is_named_with_what_to_do_and_nothing_is_written(self):
+        # plan cannot know whether the file system makes hard links and must not try one, so its row says what putting
+        # the copy back takes; an applied run that cannot fails the location with the same remedy.
+        self.roots(".claude")
+        hosts.install(self.home)
+        kept = self.interrupted(self.home / CLAUDE / "SKILL.md")
+        code, before = errno.ENOTSUP, self.snapshot()
+        restore = (f"restore: a copy of SKILL.md kept aside is at {kept}; it goes back as SKILL.md first, then this"
+                   " location is decided as usual" + self.links)
+        failed = (f"fail: a copy of SKILL.md kept aside is at {kept}; putting it back needs hard links, which this file"
+                  f" system does not make ([Errno {code}] {os.strerror(code)}): {self.by_hand}")
+
+        def refused(*args, **kwargs):
+            raise OSError(code, os.strerror(code))
+        with mock.patch.object(os, "link", refused):
+            self.assertEqual(self.actions(hosts.plan(self.home, ["claude-code"])), {"claude-code": restore})
+            self.assertEqual(self.snapshot(), before)
+            for command in ("install", "uninstall"):
+                result, error = hosts.run(self.home, command, ["claude-code"], True)
+                self.assertEqual((self.actions(result), error),
+                                 ({"claude-code": failed}, "failed for claude-code; see each host's action"))
+                self.assertEqual(self.snapshot(), before)
 
     def test_uninstall_keeps_the_copy_an_unnamed_present_host_reads_now_wherever_the_plan_would_install_it(self):
         # Claude Code and Cursor: one copy, in ~/.claude/skills, serves both.
@@ -521,6 +969,30 @@ class HostsTests(unittest.TestCase):
                 self.assertEqual(json.loads(run.stderr)["error"], "failed for claude-code; see each host's action")
                 self.assertEqual(result.get("written", result.get("removed")), None if args[0] == "plan" else [str(self.home / SHARED / "SKILL.md")])
         self.assertFalse((self.home / SHARED).exists())
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads anywhere")
+    def test_a_receipt_that_cannot_be_read_fails_its_location_and_is_left_as_it_is(self):
+        # Only a missing receipt means there is none: one that cannot be read is neither taken for absent nor replaced.
+        self.roots(".claude", ".codex", ".cursor")
+        hosts.install(self.home)
+        receipt = self.home / SHARED / hosts.RECEIPT
+        before = receipt.read_bytes()
+        receipt.chmod(0)
+        self.addCleanup(receipt.chmod, 0o600)
+        denied = f"[Errno 13] Permission denied: '{receipt}'"
+        for args in (("plan",), ("uninstall", "--yes"), ("install", "--yes")):
+            with self.subTest(command=args):
+                run = self.cli(*args, "--host", "codex", code=2)
+                self.assertEqual(self.actions(json.loads(run.stdout)), {"codex": "fail: " + denied})
+                self.assertEqual(json.loads(run.stderr)["error"], "failed for codex; see each host's action")
+                self.assertEqual(receipt.stat().st_mode & 0o777, 0)
+        # Cursor reads the shared copy first if it is ours, and that cannot be told: Claude Code's copy stays for it.
+        run = self.cli("uninstall", "--yes", "--host", "claude-code", code=2)
+        self.assertEqual(self.actions(json.loads(run.stdout)),
+                         {"claude-code": "fail: kept, since it cannot be checked whether cursor reads it: " + denied})
+        receipt.chmod(0o600)
+        skills = [(self.home / location / "SKILL.md").read_bytes() for location in (SHARED, CLAUDE)]
+        self.assertEqual([receipt.read_bytes(), *skills], [before, hosts.SKILL, hosts.SKILL])
 
     @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root reads anywhere")
     def test_a_presence_check_that_cannot_read_a_root_is_reported_in_its_row_and_the_other_hosts_still_run(self):

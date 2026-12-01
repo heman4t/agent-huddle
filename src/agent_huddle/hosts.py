@@ -5,10 +5,13 @@ Host settings, MCP configuration and mailboxes are never opened; registration is
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import stat
 import tempfile
 
@@ -20,7 +23,22 @@ RECEIPT = ".agent-huddle-receipt.json"
 # Prefix of the file each write stages beside its target. One that a killed run left behind is ours: classification
 # ignores it, and the next install or uninstall deletes it.
 STAGING = ".agent-huddle-staging-"
+# Prefix of the name a SKILL.md is taken aside under while its bytes are checked. A changed copy that cannot go back
+# stays under it. Never STAGING: leftovers are deleted, and this may be the owner's edit.
+KEPT = ".agent-huddle-kept-"
+# The whole name _swap gives a copy it takes aside. Only that is one: a backup the owner named, even with the prefix,
+# is never put back, deleted or listed.
+KEPT_NAME = re.compile(re.escape(KEPT) + r"[0-9a-f]{16}-SKILL\.md")
+# What to do with a copy kept aside that cannot go back by itself: putting it back takes a hard link (but on Windows).
+BY_HAND = "move it back as SKILL.md yourself, or delete it"
 UNRELATED = "refuse: an unrelated skill of the same name is there"
+UNRECORDED = ("keep: SKILL.md holds this release's exact text, but no receipt records that agent-huddle placed it (a"
+              " copy made by hand, or an install interrupted before its receipt); run install to adopt it, or delete"
+              " it yourself")
+# What link(2) says where the file system makes no hard links: EPERM on Linux (FAT, for one), ENOTSUP on macOS (FAT,
+# exFAT, SMB), EOPNOTSUPP from some network file systems, EMLINK where a file may have only one name. A placement
+# there could only rename over SKILL.md, which may discard a file saved meanwhile, so the location is refused instead.
+NO_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK}
 
 # The single source of the skill text; plugins/agent-huddle/skills/agent-huddle/SKILL.md is a byte-identical copy.
 SKILL = b"""---
@@ -202,11 +220,18 @@ def _blocked(home, skills):
 
 
 def _recorded(directory):
-    """The hash in a receipt this installer wrote; None when the receipt is missing or is not ours."""
+    """The hash in a receipt this installer wrote; None when the receipt is missing or is not ours.
+
+    One that cannot be read raises: it may be ours, so its location fails rather than being taken for one without.
+    """
     try:
         with (directory / RECEIPT).open("rb") as stream:
-            value = json.loads(stream.read(4096).decode("utf-8"))
-    except (OSError, ValueError, RecursionError):
+            data = stream.read(4096)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
         return None
     digest = value.get("sha256") if isinstance(value, dict) else None
     return digest if isinstance(digest, str) and value == {"package": NAME, "schema": 1, "sha256": digest} else None
@@ -254,6 +279,102 @@ def _leftovers(directory):
     return [entry for entry in directory.iterdir() if entry.name.startswith(STAGING)] if _is(directory, stat.S_ISDIR) else []
 
 
+def _aside(directory):
+    """The copies of SKILL.md that runs took aside and left here: (the one to put back, names to drop, copies to leave).
+
+    A run killed after its rename leaves one, and so does a copy that could not go back. A copy is ours unedited when
+    it is a plain file of this user's whose bytes hash to its receipt's or to SKILL. With SKILL.md gone, a lone such
+    copy goes back. Beside SKILL.md, a second name for it or a copy of ours goes: what it held is in place, or a newer
+    file took its place. Any other copy is the owner's to judge.
+    """
+    kept = sorted(entry for entry in directory.iterdir()
+                  if KEPT_NAME.fullmatch(entry.name)) if _is(directory, stat.S_ISDIR) else []
+    if not kept:
+        return None, [], []
+    try:
+        current = os.lstat(directory / "SKILL.md")
+    except FileNotFoundError:
+        current = None
+    known, user = {_digest(SKILL), _recorded(directory)}, getattr(os, "getuid", None)  # No owner to check on Windows.
+    ours = []
+    for path in kept:
+        found = os.lstat(path)
+        mine = stat.S_ISREG(found.st_mode) and (user is None or found.st_uid == user())
+        if current is not None and os.path.samestat(found, current) or mine and _digest(_head(path)) in known:
+            ours.append(path)
+    if current is not None:
+        return None, ours, [path for path in kept if path not in ours]
+    return (kept[0], [], []) if ours == kept and len(kept) == 1 else (None, [], kept)
+
+
+def _at(paths):
+    """Where copies of SKILL.md kept aside are, in words that do not guess how they came there."""
+    if len(paths) == 1:
+        return f"a copy of SKILL.md kept aside is at {paths[0]}"
+    return f"copies of SKILL.md kept aside are at {', '.join(map(str, paths))}"
+
+
+def _interrupted(directory, prefix):
+    """The row for a SKILL.md gone with copies kept aside in its place, or None; `prefix` refuses or keeps."""
+    back, _, left = _aside(directory)
+    if back is not None:  # plan cannot tell whether the file system makes hard links, and must write nothing to learn.
+        links = "" if os.name == "nt" else (  # There it is a rename.
+            f"; putting it back needs hard links: on a file system without them, {BY_HAND}")
+        return f"restore: {_at([back])}; it goes back as SKILL.md first, then this location is decided as usual{links}"
+    if len(left) == 1:
+        return f"{prefix}{_at(left)}; inspect it, then move it back as SKILL.md or delete it"
+    return f"{prefix}{_at(left)}; inspect them, then move one back as SKILL.md and delete the others" if left else None
+
+
+def _named(home, rows, applied=False):
+    """Add to each row the copies kept aside at its location that the run leaves there, unless it names them already.
+
+    Before a row's run acts, that is every copy it would not put back or drop. A location whose copies cannot be listed
+    fails a row that acts, as the run would.
+    """
+    for row in rows:
+        if row["action"].startswith("skip: "):
+            continue
+        file = Path(row["skill_file"])
+        try:
+            if _blocked(home, file.parent.parent.relative_to(home)):
+                continue
+            back, drop, left = _aside(file.parent)
+        except OSError as error:
+            if _acts(row):
+                row["action"] = f"fail: {error}"
+            continue
+        if applied or not _acts(row):
+            left = [*([back] if back else []), *drop, *left]
+        left = [path for path in left if str(path) not in row["action"]]
+        if left:
+            row["action"] += f"; {_at(left)}"
+
+
+def _acts(row):
+    """Whether a row's host is served at its location: one not present, or that could not be checked, is not."""
+    return not row["action"].startswith(("skip: ", "fail: "))
+
+
+def _settle(home, rows):
+    """What install and uninstall do first where a row acts: put back the copy an interrupted run kept aside, and drop
+    the names it left beside SKILL.md. Whether anything changed, and the fail: row of each location where it failed."""
+    changed, failed = False, {}
+    for file in dict.fromkeys(Path(row["skill_file"]) for row in rows if _acts(row)):
+        try:
+            if _blocked(home, file.parent.parent.relative_to(home)):
+                continue
+            back, drop, _ = _aside(file.parent)
+            changed = changed or back is not None or bool(drop)
+            for path in drop:
+                os.unlink(path)
+            if back is not None:
+                _restore(back, file)  # A file saved there meanwhile stays; so does the copy, for the next run.
+        except OSError as error:
+            failed[str(file)] = f"fail: {error}"
+    return changed, failed
+
+
 def _install_action(home, skills):
     try:
         blocked = _blocked(home, skills)
@@ -262,6 +383,9 @@ def _install_action(home, skills):
         directory = home / skills / NAME
         file = directory / "SKILL.md"
         if not _is(file):
+            interrupted = _interrupted(directory, "refuse: ")
+            if interrupted:
+                return interrupted
             others = _is(directory, stat.S_ISDIR) and any(entry.name != RECEIPT and not entry.name.startswith(STAGING)
                                                 for entry in directory.iterdir())
             return UNRELATED if others else "install"
@@ -282,28 +406,138 @@ def _uninstall_action(home, skills):
             return "keep: " + blocked
         directory = home / skills / NAME
         file, recorded = directory / "SKILL.md", _recorded(directory)
+        interrupted = None if _is(file) else _interrupted(directory, "keep: ")
+        if interrupted:
+            return interrupted
         if recorded is None:
-            return "keep: not installed by agent-huddle" if _is(file) else "remove" if _leftovers(directory) else "absent"
-        if _is(file) and _digest(_head(file)) != recorded:
+            if _is(file):  # Copying SKILL.md by hand is supported: our exact text alone does not make it ours.
+                return UNRECORDED if _head(file) == SKILL else "keep: not installed by agent-huddle"
+            return "remove" if _leftovers(directory) else "absent"
+        # The receipt shows it installed here, so this release's text is ours too: an update killed before replacing
+        # the receipt leaves that.
+        if _is(file) and _digest(_head(file)) not in (recorded, _digest(SKILL)):
             return "keep: changed since it was installed"
         return "remove"
     except OSError as error:
         return f"fail: {error}"
 
 
-def _write(home, file, data):
-    directory = home
+def _place(source, target):
+    """Give the file at `source` the name `target`, never over a file there: FileExistsError if one is. A hard link
+    keeps the source name; Windows has os.rename, which never replaces there, and the source name goes."""
+    if os.name == "nt":
+        os.rename(source, target)
+    else:
+        os.link(source, target)
+
+
+def _restore(aside, file):
+    """Put a copy taken aside back, never over a file saved there meanwhile; where the copy is now. One that cannot go
+    back stays aside, and the error names it."""
+    try:
+        _place(aside, file)
+    except FileExistsError:
+        return aside
+    except OSError as error:
+        if error.errno in NO_LINKS and os.name != "nt":
+            raise OSError(f"{_at([aside])}; putting it back needs hard links, which this file system does not make"
+                          f" ({error}): {BY_HAND}") from error
+        raise OSError(f"{file.name} is kept as {aside}: it could not be put back ({error})") from error
+    Path(aside).unlink(missing_ok=True)  # On Windows it moved.
+    return file
+
+
+def _linkable(file, staged):
+    """Raise, before the file is touched, where its file system makes no hard links (NO_LINKS): found by giving the
+    staged copy a second name, a leftover that the next run deletes if this one is killed."""
+    probe = file.with_name(f"{STAGING}{secrets.token_hex(8)}")
+    try:
+        os.link(staged, probe)
+    except OSError as error:
+        if error.errno not in NO_LINKS:
+            raise
+        raise OSError(f"{file.parent} is on a file system that makes no hard links ([Errno {error.errno}]"
+                      f" {error.strerror}), so the skill cannot be placed without risking an overwrite; nothing was"
+                      " changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there yourself"
+                      ) from error
+    os.unlink(probe)
+
+
+def _swap(file, digests, staged=None):
+    """Remove the file, or with `staged` link that in its place, only while its bytes hash to one of `digests`.
+
+    The bytes checked are the ones a single rename took aside, so an edit saved after any earlier check goes back, and
+    a file saved in the place meanwhile is never overwritten. The copy taken aside goes only once the new one is in
+    place; a placement that fails puts it back, or names where it stays. None when done; otherwise where the copy found
+    there is now: the file, or the name it stays under when a new file took its place first.
+    """
+    if staged is not None and os.name != "nt":
+        _linkable(file, staged)
+    aside = file.with_name(f"{KEPT}{secrets.token_hex(8)}-{file.name}")
+    try:
+        os.rename(file, aside)
+    except FileNotFoundError:  # Nothing there to check.
+        aside = None
+    if aside is not None:
+        try:
+            ours = _digest(_head(aside)) in digests
+        except OSError:
+            _restore(aside, file)
+            raise
+        if not ours:
+            return _restore(aside, file)
+    left = None
+    if staged is not None:
+        try:
+            _place(staged, file)
+        except FileExistsError:  # Saved there meanwhile: theirs stays.
+            left = file
+        except OSError as error:
+            if aside is not None:
+                try:
+                    back = _restore(aside, file)
+                except OSError as kept:
+                    raise OSError(f"{error}; {kept}") from error
+                if back == aside:  # Saved there meanwhile: theirs stays, and ours, checked unchanged, goes.
+                    os.unlink(aside)
+            raise
+    if aside is not None:  # Checked unchanged, and no longer needed.
+        os.unlink(aside)
+    return left
+
+
+def _left(action, file, left):
+    """The row for a copy found changed and left: where it stays, when a new file took its place."""
+    return action if left == file else f"{action}; that copy is kept as {left}: a new SKILL.md was saved in its place"
+
+
+def _write(home, file, data, digests=None):
+    """Write through a copy staged beside the file: over whatever is there, or with `digests` only as _swap allows.
+    Directories made for it go again when it fails, so a refused location is left as it was."""
+    directory, made = home, []
     for part in file.parent.relative_to(home).parts:
         directory = directory / part
         if not _is(directory, stat.S_ISDIR):
             directory.mkdir(mode=0o700)
-    fd, staged = tempfile.mkstemp(dir=directory, prefix=STAGING)  # Created 0600.
+            made.append(directory)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        os.replace(staged, file)
-    finally:
-        Path(staged).unlink(missing_ok=True)
+        fd, staged = tempfile.mkstemp(dir=directory, prefix=STAGING)  # Created 0600.
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            if digests is not None:
+                return _swap(file, digests, staged)
+            os.replace(staged, file)
+            return None
+        finally:
+            Path(staged).unlink(missing_ok=True)
+    except OSError:
+        for directory in reversed(made):  # Only while empty: anything saved there meanwhile keeps its directory.
+            try:
+                directory.rmdir()
+            except OSError:
+                break
+        raise
 
 
 def plan(home: Path, names=None, command: str = "plan") -> dict:
@@ -326,39 +560,53 @@ def plan(home: Path, names=None, command: str = "plan") -> dict:
                       _unknown(host) if found == "unknown" else "skip: host not present",
             "skill_file": str(home / skills / NAME / "SKILL.md"),
             "location_serves": _readers(skills), "mcp_registration": MCP[host]})
+    _named(home, rows)
     return {"command": command, "applied": False, "hosts": rows, "mcp_note": MCP_NOTE}
 
 
 def install(home: Path, names=None) -> dict:
     result = plan(home, names, "install")
-    written, failed = [], {}
+    changed, failed = _settle(home, result["hosts"])
+    if changed:  # What an interrupted run left is settled: each location is decided as usual.
+        result = plan(home, names, "install")
+    written, outcome = [], {}
     for row in result["hosts"]:
         file = Path(row["skill_file"])
-        if row["action"] not in ("install", "update"):  # Absent, unknown, refused or unreadable: nothing to write.
-            continue
-        if str(file) in failed:  # Another host's row for this location already failed.
+        if str(file) in failed and _acts(row):
             row["action"] = failed[str(file)]
+        # Absent, unknown, refused or unreadable: nothing to write. What follows "; " names copies kept aside.
+        if row["action"].split("; ", 1)[0] not in ("install", "update"):
+            continue
+        if str(file) in outcome:  # Another host's row for this location was already refused or failed.
+            row["action"] = outcome[str(file)]
         elif str(file) not in written:
             try:
-                _write(home, file, SKILL)  # The skill first: our exact text without a receipt is completed by a rerun.
-                receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
-                _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
-                for leftover in _leftovers(file.parent):
-                    leftover.unlink(missing_ok=True)
+                # What is replaced must match the receipt now, or be our exact text, whatever the plan saw.
+                recorded = _recorded(file.parent)
+                # Our exact text (copied by hand, or a run killed before its receipt) needs only the receipt, our own
+                # file to replace: that takes no hard link, so a file system without them converges too. Otherwise
+                # the skill goes first, so a run killed before its receipt leaves what a rerun completes this way.
+                adopt = _is(file, stat.S_ISREG, follow=False) and _head(file) == SKILL
+                left = None if adopt else _write(home, file, SKILL, (_digest(SKILL), recorded))
+                if left is None:
+                    receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
+                    _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
+                    for leftover in _leftovers(file.parent):
+                        leftover.unlink(missing_ok=True)
             except OSError as error:  # Reported in its row; the other locations are still installed.
-                row["action"] = failed[str(file)] = f"fail: {error}"
+                row["action"] = outcome[str(file)] = f"fail: {error}"
+                continue
+            if left is not None:  # Saved there after the plan was made: it stays.
+                action = "refuse: changed since it was installed" if recorded else UNRELATED
+                row["action"] = outcome[str(file)] = _left(action, file, left)
                 continue
             written.append(str(file))
+    _named(home, result["hosts"], applied=True)  # A row the run rewrote names them again.
     return {**result, "applied": True, "written": written}
 
 
-def uninstall(home: Path, names=None, remove: bool = False) -> dict:
-    """Remove only a skill whose bytes still match its receipt; everything else is reported and kept.
-
-    A copy is kept while a present host left out of `names` reads it now: where install would put that host's copy
-    does not matter, only which copy of ours comes first in its read order.
-    """
-    selected = _selected(names)
+def _removals(home, selected):
+    """Each selected host's uninstall row."""
     rows = []
     for host in selected:
         skills = HOSTS[host][1][0]
@@ -367,23 +615,48 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
             action = _kept(home, skills, selected)
         rows.append({"host": host, "action": action, "skill_file": str(home / skills / NAME / "SKILL.md"),
                      "location_serves": _readers(skills)})
-    removed, failed = [], {}
+    return rows
+
+
+def uninstall(home: Path, names=None, remove: bool = False) -> dict:
+    """Remove only a skill whose bytes still match its receipt, or this release's text; everything else is reported
+    and kept. Without a receipt nothing is removed: a copy made by hand has none until install adopts it.
+
+    A copy is kept while a present host left out of `names` reads it now: where install would put that host's copy
+    does not matter, only which copy of ours comes first in its read order.
+    """
+    selected = _selected(names)
+    rows = _removals(home, selected)
+    changed, failed = _settle(home, rows) if remove else (False, {})
+    if changed:  # What an interrupted run left is settled: each location is decided as usual.
+        rows = _removals(home, selected)
+    removed, outcome = [], {}
     for row in rows if remove else ():
         file = Path(row["skill_file"])
-        if row["action"] == "remove" and str(file) in failed:  # Another host's row for this location already failed.
+        if str(file) in failed and _acts(row):
             row["action"] = failed[str(file)]
+        if row["action"] == "remove" and str(file) in outcome:  # Another host's row for it was kept or failed.
+            row["action"] = outcome[str(file)]
         elif row["action"] == "remove" and str(file) not in removed:
             try:
-                for path in (file, file.with_name(RECEIPT), *_leftovers(file.parent)):
-                    path.unlink(missing_ok=True)
+                recorded = _recorded(file.parent)  # What is removed must match the receipt now, or be SKILL beside it.
+                left = _swap(file, (recorded, _digest(SKILL)) if recorded else ())
+                if left is None:
+                    for path in (file.with_name(RECEIPT), *_leftovers(file.parent)):
+                        path.unlink(missing_ok=True)
             except OSError as error:  # Reported in its row; the other locations are still removed.
-                row["action"] = failed[str(file)] = f"fail: {error}"
+                row["action"] = outcome[str(file)] = f"fail: {error}"
+                continue
+            if left is not None:  # Saved there after it was checked: it stays.
+                action = "keep: changed since it was installed" if recorded else "keep: not installed by agent-huddle"
+                row["action"] = outcome[str(file)] = _left(action, file, left)
                 continue
             try:
                 file.parent.rmdir()
             except OSError:
                 pass  # The owner's other files stay, and so does their directory.
             removed.append(str(file))
+    _named(home, rows, applied=remove)
     return {"command": "uninstall", "applied": remove, "hosts": rows, "removed": removed}
 
 

@@ -70,6 +70,13 @@ class DiscoveryTests(unittest.TestCase):
                 patch.multiple(Path, stat=failing(Path.stat), lstat=failing(Path.lstat)):
             yield
 
+    def other_spelling(self, path):
+        """path with its last name in upper case; skips unless the file system opens that as the same folder."""
+        alias = path.with_name(path.name.upper())
+        if not os.path.exists(alias) or not os.path.samefile(alias, path):
+            self.skipTest('needs a case-insensitive file system')
+        return alias
+
     def test_relocation_aliases_and_bind_are_nonmutating(self):
         db = self.mail / 'mailbox.sqlite3'
         before = db.read_bytes()
@@ -151,6 +158,17 @@ class DiscoveryTests(unittest.TestCase):
         with patch('pathlib.Path.home', return_value=self.project):
             with self.assertRaisesRegex(ValueError, 'bind'):
                 self.discover()
+
+    def test_home_spelled_in_another_letter_case_is_still_home(self):
+        # A case-insensitive disk opens home under any spelling: no child inherits its binding, and bind refuses it.
+        self.bind()
+        (self.project / '.git').rmdir()
+        home = self.other_spelling(self.project)
+        with patch('pathlib.Path.home', return_value=self.project):
+            with self.assertRaisesRegex(ValueError, 'no workspace team binding'):
+                self.discover(home / 'src' / 'nest')
+            with self.assertRaisesRegex(ValueError, 'not a home'):
+                self.bind(workspace=home)
 
     @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
     def test_walk_stops_below_shared_ancestor_and_foreign_entries_are_refused(self):
@@ -455,6 +473,23 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         self.assertIsNone(linked_worktree(self.project))  # .git is a directory
         self.assertIsNone(linked_worktree(self.sub))  # no .git at all
+
+    def test_linked_worktree_compares_places_by_identity_and_names_exactly(self):
+        # A case-insensitive disk opens one folder under many spellings: git's records may differ from the path typed.
+        from agent_huddle.discovery import linked_worktree
+        lane, entry = self.worktree()
+        main, other = self.other_spelling(self.project), self.other_spelling(lane)
+        self.assertEqual(linked_worktree(other), (other, self.project, self.project / '.git'))
+        (entry / 'commondir').write_bytes(f'{main / ".git"}\n'.encode())  # absolute, and spelled unlike the gitfile
+        self.assertEqual(linked_worktree(lane), (lane, self.project, self.project / '.git'))
+        # The same file under another name is not what git writes there: .git is named exactly.
+        for name, text in (('commondir', f'{main / ".GIT"}\n'), ('gitdir', f'{other / ".GIT"}\n')):
+            saved = (entry / name).read_bytes()
+            (entry / name).write_bytes(text.encode())
+            with self.subTest(name=name), \
+                    self.assertRaisesRegex(ValueError, f'invalid linked worktree binding.*{name}'):
+                linked_worktree(lane)
+            (entry / name).write_bytes(saved)
 
     def test_linked_worktree_refuses_every_broken_or_redirected_pointer(self):
         from agent_huddle.discovery import linked_worktree
@@ -797,6 +832,27 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding.*backlink'):
             team_join(self.project, 'reviewer', 'broken', None, path=lane / 'manual')
 
+    def test_a_checkout_or_worktree_spelled_in_another_letter_case_routes_by_the_worktree(self):
+        # The main checkout's launcher may be reached as MAIN/ while git recorded main/, and --path may spell the
+        # worktree unlike its back link: either way it is the same worktree, and its own brief routes.
+        from agent_huddle.foundation import brief_directory
+        from agent_huddle.team import team_join
+        result = self.bind()
+        lane, _ = self.worktree()
+        main, other = self.other_spelling(self.project), self.other_spelling(lane)
+        for checkout, channel in ((self.project, 'main'), (lane, 'feature')):
+            (checkout / '.agents' / 'huddle').mkdir(parents=True)
+            (checkout / '.agents' / 'huddle' / 'brief.json').write_text(json.dumps({'version': 1, 'purpose': channel,
+                'channels': [{'name': channel, 'purpose': channel, 'paths': ['src']}]}))
+        self.assertEqual(brief_directory({**self.discover(main), 'via_worktree': str(lane)}), lane)
+        self.assertEqual(self.discover(other / 'src'), {**result, 'via_worktree': str(other)})
+        for role, workspace, place in (('codex', main, lane), ('reviewer', self.project, other)):
+            with self.subTest(workspace=workspace, place=place):
+                joined = team_join(workspace, role, role + '-spelled', None, path=place / 'src')
+                self.assertEqual([joined[key] for key in ('selection', 'channel', 'route_path')],
+                                 ['route', 'feature', 'src'])
+                self.assertEqual(joined['foundation']['purpose'], 'feature')
+
     def test_a_worktree_inside_the_main_checkout_routes_by_its_own_brief(self):
         # Claude Code keeps worktrees in <checkout>/.claude/worktrees/: below the main checkout by path, yet its own tree.
         from agent_huddle.team import team_join
@@ -844,6 +900,73 @@ class DiscoveryTests(unittest.TestCase):
                                  (*expected, 'Main.'))
 
     @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
+    def test_a_stale_worktree_registration_is_refused_not_routed_by_the_main_checkout(self):
+        # The worktree's entry in <main>/.git/worktrees is gone (pruned or moved): its .git file still names this
+        # checkout, so the join stops with the reason instead of quietly taking the main checkout's default channel.
+        from agent_huddle.discovery import worktree_holding
+        from agent_huddle.team import team_join
+        self.bind()
+        self.assertEqual(self.git('init', '-q').returncode, 0)
+        self.assertEqual(self.git('commit', '-q', '--allow-empty', '-m', 'init').returncode, 0)
+        lane = self.base / 'git-lane'
+        added = self.git('worktree', 'add', '-q', '--detach', str(lane))
+        self.assertEqual(added.returncode, 0, added.stderr)
+        (lane / 'src').mkdir()
+        self.assertEqual(worktree_holding(self.project, lane / 'src'), lane)  # control: registered, it routes there
+        metadata = self.project / '.git' / 'worktrees'
+        metadata.rename(metadata.with_name('saved-worktrees'))
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+            worktree_holding(self.project, lane / 'src')
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+            team_join(self.project, 'codex', 'stale-lane', None, path=lane / 'src')
+
+    def test_a_stale_registration_is_refused_however_the_main_checkout_is_spelled(self):
+        # The launcher may name the main checkout MAIN/ while git recorded main/: still this checkout's worktree.
+        from agent_huddle.discovery import worktree_holding
+        from agent_huddle.team import team_join
+        self.bind()
+        lane, _ = self.worktree()
+        main = self.other_spelling(self.project)
+        self.assertEqual(worktree_holding(main, lane / 'src'), lane)  # control: registered, it routes there
+        metadata = self.project / '.git' / 'worktrees'
+        metadata.rename(metadata.with_name('saved-worktrees'))
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+            worktree_holding(main, lane / 'src')
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+            team_join(main, 'codex', 'stale-spelled', None, path=lane / 'src')
+
+    def test_only_a_pointer_into_this_checkouts_worktrees_is_a_worktree_of_it(self):
+        from agent_huddle.discovery import worktree_holding
+        for name, relative, inside in (('absolute', False, False), ('relative', True, False), ('inside', False, True)):
+            lane, _ = self.worktree(relative, name, inside)
+            with self.subTest(worktree=name):
+                self.assertEqual(worktree_holding(self.project, lane / 'src'), lane)
+        other, pruned = self.base / 'other', self.base / 'pruned'
+        (other / '.git' / 'worktrees' / 'x').mkdir(parents=True)
+        (pruned / '.git').mkdir(parents=True)  # another checkout whose worktree entries are gone
+        (self.project / '.git' / 'modules' / 'sub' / 'worktrees' / 'x').mkdir(parents=True)
+        places = {
+            "another checkout's worktree": f'{other}/.git/worktrees/x',
+            "another checkout's pruned worktree": f'{pruned}/.git/worktrees/x',
+            'a missing checkout': f'{self.base}/foreign/.git/worktrees/x',
+            "a submodule of this checkout": f'{self.project}/.git/modules/sub',
+            "a worktree of this checkout's submodule": f'{self.project}/.git/modules/sub/worktrees/x',
+        }
+        for index, (case, pointer) in enumerate(places.items()):
+            place = self.base / f'place{index}'
+            (place / 'src').mkdir(parents=True)
+            (place / '.git').write_text(f'gitdir: {pointer}\n')
+            with self.subTest(case=case):
+                self.assertIsNone(worktree_holding(self.project, place / 'src'))
+        # A place whose pointer cannot be examined proves no worktree: routing never refuses a join.
+        place = self.base / 'unexaminable'
+        (place / 'src').mkdir(parents=True)
+        (place / '.git').write_text(f'gitdir: {other}/.git/worktrees/x\n')
+        for broken in (other / '.git', other / '.git' / 'worktrees'):
+            with self.subTest(broken=broken.name), self.unexaminable(broken):
+                self.assertIsNone(worktree_holding(self.project, place / 'src'))
+
+    @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
     def test_real_git_worktrees_reach_the_main_team(self):
         # A hook or `git rebase --exec` exports GIT_DIR and GIT_INDEX_FILE; git must still act only on this repository.
         outer = self.base / 'outer'
@@ -851,15 +974,18 @@ class DiscoveryTests(unittest.TestCase):
             self.real_git_worktrees()
         self.assertFalse(outer.exists())
 
-    def real_git_worktrees(self):
-        result = self.bind()
+    def git(self, *args):
+        """Run git in the project with no user or system configuration and none of the caller's GIT_ variables."""
         home = self.base / 'git-home'
-        home.mkdir()
+        home.mkdir(exist_ok=True)
         env = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
         env.update(HOME=str(home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
-        def git(*args):
-            return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
-                                  cwd=self.project, env=env, capture_output=True, text=True)
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                              cwd=self.project, env=env, capture_output=True, text=True)
+
+    def real_git_worktrees(self):
+        result = self.bind()
+        git = self.git
         self.assertEqual(git('init', '-q').returncode, 0)
         self.assertEqual(git('commit', '-q', '--allow-empty', '-m', 'init').returncode, 0)
         for options in ((), ('--relative-paths',)):

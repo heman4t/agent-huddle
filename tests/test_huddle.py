@@ -413,8 +413,8 @@ class HuddleTests(unittest.TestCase):
         return result.returncode, result.stdout, result.stderr
 
     def notice_state(self):
-        files = list((self.state_home / "agent-huddle" / "notices").iterdir())
-        self.assertEqual(len(files), 1)
+        files = sorted((self.state_home / "agent-huddle" / "notices").iterdir())
+        self.assertEqual([path.suffix for path in files], [".json", ".lock"])  # one seat: its state and its lock
         return files[0]
 
     def test_notices_cooldown_repeats_only_for_new_mail_or_after_the_window(self):

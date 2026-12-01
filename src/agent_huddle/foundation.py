@@ -25,6 +25,7 @@ _MAX_CHANNELS = 64
 _MAX_ITEMS = 32
 _MAX_TEXT = 2000
 _MAX_NAME = 200
+_ABSENT = object()  # _load's answer for no brief file: None is what a file holding the JSON null parses to
 
 
 def brief_directory(registration: dict) -> Path | None:
@@ -40,9 +41,11 @@ def brief_directory(registration: dict) -> Path | None:
     if "via_worktree" not in registration:
         return directory
     linked = linked_worktree(Path(registration["via_worktree"]))  # the pointer discover() followed, read again
-    if linked is None or not directory.is_relative_to(linked[1]):
+    # By identity: the bound directory may be spelled unlike git's record of the main checkout (MAIN/ for main/).
+    parts = None if linked is None else _stored_below(linked[1], directory)
+    if parts is None:
         raise ProtocolError(f"linked worktree changed since discovery: {registration['via_worktree']}")
-    return linked[0] / directory.relative_to(linked[1])
+    return linked[0].joinpath(*parts)
 
 
 def _fields(value, name, required, optional=()) -> dict:
@@ -95,7 +98,7 @@ def _relative(value, name) -> tuple[str, ...]:
 
 
 def _load(directory: Path):
-    """The brief's parsed JSON, or None when this workspace has none."""
+    """The brief's parsed JSON, or _ABSENT when this workspace has none."""
     path = directory / BRIEF
     chain = (path.parent.parent, path.parent, path)
     for part in chain:  # _mode, not Path.exists/is_*: from Python 3.14 they answer False to every OSError
@@ -103,7 +106,7 @@ def _load(directory: Path):
         if stat.S_ISLNK(mode):
             raise ProtocolError("symlink in the brief path: " + part.relative_to(directory).as_posix())
     if not mode:
-        return None
+        return _ABSENT
     # The rule discovery applies to team.json: another account must not be able to plant or edit it.
     for part in chain:
         if not _private(part):
@@ -188,7 +191,7 @@ def foundation(directory: Path | None, agents, allowed=None) -> dict:
         return found
     try:
         obj = _load(directory)
-        if obj is None:
+        if obj is _ABSENT:
             return found
         brief = _validate(obj, directory, agents)
         brief["channels"] = [c for c in brief["channels"] if allowed is None or c["name"] in allowed]
@@ -229,7 +232,13 @@ def _stored(parent: Path, typed: str) -> str:
 
 
 def below(directory: Path, location: Path) -> tuple[str, ...] | None:
-    """location's segments below directory, each as its folder stores it, in Unicode NFC; None when not inside.
+    """location's segments below directory, each as its folder stores it, in Unicode NFC; None when not inside."""
+    parts = _stored_below(directory, location)
+    return None if parts is None else tuple(unicodedata.normalize("NFC", part) for part in parts)
+
+
+def _stored_below(directory: Path, location: Path) -> list[str] | None:
+    """location's segments below directory, each exactly as its folder stores it; None when not inside.
 
     macOS and Windows open a name in any letter case, and macOS in any Unicode form, so neither path's text says
     where it is: directory is found among location's parents by identity, and each name below by its entry.
@@ -248,7 +257,7 @@ def below(directory: Path, location: Path) -> tuple[str, ...] | None:
     for typed in where.parts[len(where.parts) - depth:]:
         parts.append(_stored(above, typed))
         above = above / parts[-1]
-    return tuple(unicodedata.normalize("NFC", part) for part in parts)
+    return parts
 
 
 def routed(found: dict, directory: Path | None, location: Path | None) -> list[tuple[str, str]]:
@@ -294,7 +303,10 @@ def seated(found: dict, agents, held) -> dict:
 
 
 def held_seats(root: Path, project: str) -> set[str] | None:
-    """Seat identities held now, over a read-only connection; None when the mailbox cannot be read."""
+    """Seat identities held now, over a read-only connection; None when the mailbox cannot be read.
+
+    As for doctor, on a WAL-mode store SQLite itself creates any missing -wal/-shm sidecar files, which a read-only
+    connection cannot remove (docs/security.md)."""
     try:
         uri = (root / "mailbox.sqlite3").as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:

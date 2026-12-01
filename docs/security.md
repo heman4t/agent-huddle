@@ -19,7 +19,7 @@ SQLite file. This page says what it protects, what it does not, and why.
   agents that a message is a request between peers: it grants no permission and is authorized only by the
   owner, never by the message itself.
 - **Leaking a seat's session.** A seat's session is its only credential. No listing, notice, diagnostic, send
-  or acknowledgement receipt, cooldown state file or MCP result prints one; the only place it appears is the
+  or acknowledgement receipt, cooldown state or lock file or MCP result prints one; the only place it appears is the
   holder's own `join` or `team-join` receipt. `tests/test_session_privacy.py` checks every one of these outputs.
 - **Accidents between honest chats.** A seat has at most one holder and a session holds at most one seat per
   project, taken in one write transaction. A message ID cannot be reused for different content, an expired
@@ -74,7 +74,7 @@ outside the paths below. It starts no background process and opens no network co
 | Command | Writes |
 | --- | --- |
 | `bootstrap.py` | The install directory, the mailbox root, and in the bound workspace `.agent-huddle/` and the project skill in `.agents/skills/agent-huddle/` and `.claude/skills/agent-huddle/`. With `--add-agent-guidance` it also appends a marked block to `AGENTS.md`, `GEMINI.md` and an existing `CLAUDE.md` (one that does not already import `@AGENTS.md`); a project without `CLAUDE.md` gets one holding only `@AGENTS.md`. It never rewrites what is already there. |
-| Mailbox commands | The mailbox root only (and `$XDG_STATE_HOME/agent-huddle/notices/` for `notices --cooldown`). `doctor`, `team-info`, `capabilities` and `prompt` without `--out` write nothing; `doctor` may cause SQLite to create its `-wal`/`-shm` files. |
+| Mailbox commands | The mailbox root only (and `$XDG_STATE_HOME/agent-huddle/notices/` for `notices --cooldown`). `doctor`, `team-info`, `capabilities` and `prompt` without `--out` write nothing; on a WAL-mode mailbox `doctor` and `team-info` may cause SQLite to create its `-wal`/`-shm` files. |
 | `team-bind` | `.agent-huddle/team.json` in the workspace it binds, once; it never overwrites a binding. |
 | `prompt --out`, `backup --out` | The file or new snapshot folder you name. |
 | `hosts install` / `uninstall` | Only the `agent-huddle` skill folder in the user-level skill folders it lists, and only when you run it. `hosts plan` writes nothing. |
@@ -94,6 +94,9 @@ The adapter is an extra (`pip install 'agent_huddle-…whl[mcp]'`), not part of 
   loopback address and refuses any request with an `Origin` header, so requests from a browser page are refused. Its token is
   one per process, not a multi-user authorization service. Do not expose it beyond the machine; for remote
   access put an authenticating gateway in front, as [PROVIDERS.md](../PROVIDERS.md) describes.
+- `huddle_info`, `huddle_doctor`, `huddle_inbox` and `huddle_read` are marked read-only (`readOnlyHint`) and open
+  the mailbox over a read-only connection. As for `doctor`, on a WAL-mode mailbox each of them may cause SQLite to
+  create its `-wal`/`-shm` files, which that connection cannot remove. The other tools write the mailbox.
 
 A static MCP registration is a static identity: a host that reuses one server for every chat gives them all the
 same session. See [PROVIDERS.md](../PROVIDERS.md).

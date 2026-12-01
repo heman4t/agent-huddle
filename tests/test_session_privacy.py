@@ -83,9 +83,10 @@ class SessionPrivacyTests(unittest.TestCase):
         # Inside the cooldown the command prints nothing; that silence is checked too.
         outputs["notices --text --cooldown, quiet"] = self.cli("notices", *seat, "--text", "--cooldown", "300")
         self.assertEqual(outputs["notices --text --cooldown, quiet"], "")
-        state = [path for path in self.state.rglob("*") if path.is_file()]
-        self.assertEqual(len(state), 1)
+        state = sorted(path for path in self.state.rglob("*") if path.is_file())
+        self.assertEqual([path.suffix for path in state], [".json", ".lock"])
         outputs["cooldown state file"] = str(state[0]) + "\n" + state[0].read_text()
+        outputs["cooldown lock file"] = str(state[1]) + "\n" + state[1].read_text()
         self.assertEqual(json.loads(outputs["capabilities"])["seat_ownership"], "cooperative")
         for name, output in outputs.items():
             self.assertPrivate(name, output)

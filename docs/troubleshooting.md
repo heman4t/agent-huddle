@@ -51,9 +51,21 @@ root and project: the launcher left in `.agent-huddle/` makes that bind land on 
 enclosing binding or repository.
 
 **`invalid linked worktree binding at PATH: ...`.** A linked worktree without its own binding points at a main
-checkout, and a pointer did not check out: a stale back link, a moved repository, a bare repository, a symlink
-or a file another account may write. `git worktree repair`, run in the worktree, rewrites stale links. Discovery
-never falls back to another binding. See [concepts.md](concepts.md#binding-and-discovery).
+checkout, and a pointer did not check out: a stale back link, a worktree entry that was pruned or moved, a
+moved repository, a bare repository, a symlink or a file another account may write. The main checkout's
+launcher, run in such a worktree, stops the same way. Discovery never falls back to another binding. See
+[concepts.md](concepts.md#binding-and-discovery).
+
+`git worktree repair` fixes moved paths: run it in a worktree you moved, or, for a main checkout you moved, in
+the main checkout as `git worktree repair PATH`, naming the worktree. It cannot recreate a worktree's entry, the
+main checkout's `.git/worktrees/NAME`, once that is gone: run in the worktree, it then fails with
+`not a git repository`. If you moved the entry and still have it, move it back. If it was pruned
+(`git worktree prune` drops the entry of a worktree folder it cannot find), make a replacement and lose nothing.
+Move the old worktree folder to a safe place: it keeps your uncommitted and untracked files. In the main
+checkout, run `git worktree add PATH BRANCH` with the old folder's path and the branch it had checked out; that
+branch's commits are kept in the main repository, so the replacement has them. Check the replacement
+(`git status` there, then join again), copy over what you need from the old folder, but not its `.git` file, and
+only then delete the old folder.
 
 **`linked worktree changed since discovery: PATH`.** The worktree's link changed while the join ran. Run it
 again.
@@ -114,7 +126,8 @@ write to each other. Join the channel of the message you answer.
 ## Notices and hooks
 
 **The hook prints nothing.** That is normal when the seat has no open mail, and with `--cooldown` when nothing
-arrived since the last line and the cooldown has not passed. Run the hook's command by hand in a terminal to
+arrived since the last line and the cooldown has not passed, or while another hook of the same seat is saying
+the line (it waits about 2 seconds for its turn, then stays quiet). Run the hook's command by hand in a terminal to
 see the line, or the error the hook discards with `2>/dev/null`.
 
 **The line repeats on every prompt.** The cooldown state could not be saved, for example because a sandboxed

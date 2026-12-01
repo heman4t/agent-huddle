@@ -76,10 +76,42 @@ What the command promises, each pinned by a test:
 - A symlink anywhere on the way is refused. A skill of the same name that it did not install is refused and
   left byte for byte. Its own copy that you edited is refused as "changed since it was installed".
 - `install` is idempotent and replaces only a file whose bytes still match its receipt, which is how a later
-  release replaces this one's text. `uninstall` removes a file only while it still matches its receipt.
+  release replaces this one's text. `uninstall` removes a file only while it still matches its receipt, or holds
+  this release's text beside a receipt, which an update killed before replacing the receipt leaves. Without a
+  receipt, this release's exact text may be a copy you made by hand, so `uninstall` keeps it: `keep: SKILL.md holds
+  this release's exact text, but no receipt records that agent-huddle placed it (a copy made by hand, or an install
+  interrupted before its receipt); run install to adopt it, or delete it yourself`. `install` adopts it by writing
+  the receipt, and `uninstall` then removes it. Both check the copy they have just taken aside with one rename, so
+  an edit saved after the plan was made goes back in place and its row says "changed since it was installed"; a
+  file saved there meanwhile is never overwritten. If a new `SKILL.md` was saved before an edited copy could go
+  back, the edited copy stays beside it as `.agent-huddle-kept-...-SKILL.md`, and the row names it.
+- The new copy is placed with a hard link (on Windows, a rename), which never replaces a file, and the old copy is
+  deleted only after that: a write that fails puts the old copy back, and if that fails too, its `fail:` row names
+  where the old copy is kept. A skills folder on a file system without hard links (FAT, exFAT, some network drives)
+  is refused before `SKILL.md` is touched, since a rename that replaces could discard a file saved at that moment:
+  `fail: FOLDER is on a file system that makes no hard links (...), so the skill cannot be placed without risking
+  an overwrite; nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there
+  yourself`. Do that (over an earlier release's copy too), then run `install --yes` again: a `SKILL.md` that holds
+  exactly this release's text, with no receipt or an earlier one, needs only the receipt, which takes no hard link,
+  so it is written and the row says `install`; the next run says `unchanged`.
+- A run killed after taking `SKILL.md` aside, or a copy that could not go back, leaves it as
+  `.agent-huddle-kept-` + 16 lowercase hex digits + `-SKILL.md`. Only that exact name counts: a backup you named
+  yourself, even with that prefix, is never put back, deleted or listed. When `SKILL.md` is gone and such a copy is
+  the only one, a plain file of yours, unedited (it matches the receipt, or this release's text), `install --yes`
+  and `uninstall --yes` first put it back, never over a file, and then decide as usual; `plan` says
+  `restore: a copy of SKILL.md kept aside is at PATH; it goes back as SKILL.md first, ...` and writes nothing.
+  Putting it back takes a hard link, and `plan` cannot tell whether the file system makes them, so its row adds
+  `putting it back needs hard links: on a file system without them, move it back as SKILL.md yourself, or delete
+  it`; there the applied run fails the location with `fail: a copy of SKILL.md kept aside is at PATH; putting it
+  back needs hard links, which this file system does not make (...): move it back as SKILL.md yourself, or delete
+  it`. Beside a `SKILL.md`, a second name for it or an unedited copy of ours is deleted. Every other copy is left
+  alone, and every row for its location names it, in `plan` and when applied: with `SKILL.md` gone, `refuse: a copy
+  of SKILL.md kept aside is at PATH; inspect it, then move it back as SKILL.md or delete it` (`keep: ...` for
+  uninstall); beside one, `; a copy of SKILL.md kept aside is at PATH` after the row's action.
 - A location that is refused, cannot be read or cannot be written gets a `fail:` or `refuse:` row; every
   other location is still handled, and the command exits 2. A presence check that cannot read a host's
-  directory gives that host `"present": "unknown"` and a `fail:` row.
+  directory gives that host `"present": "unknown"` and a `fail:` row. A receipt that cannot be read fails its
+  location too: only a missing receipt counts as none, so such a copy is neither replaced nor called someone else's.
 - `uninstall --host NAME` keeps a copy that another present host, not named, reads now, and its row names
   that host. When that cannot be checked, the copy is kept, the row says `fail: kept, ...` and the command
   exits 2. Each `agent-huddle` skill directory goes once it is empty; the directories above it stay.
@@ -120,6 +152,8 @@ Rules every recipe follows:
 - **Cooldown.** 900 seconds is suggested for prompt and tool hooks. Antigravity's `PreInvocation` runs before
   every model call and keeps what it injects in the history, so its recipe uses 1800. All hooks for one seat
   on one machine share one cooldown state file, so a line the prompt hook said is not repeated by the tool hook.
+  Hooks that fire at once take turns on a lock file beside it; one kept waiting more than about 2 seconds says
+  nothing, since the other is saying the line.
 - **Timeout.** Each recipe gives the hook 10 seconds, so a busy mailbox cannot stall a turn.
 - **POSIX sh.** The commands use `sh` syntax. On Windows, adapt them or run them under Git Bash.
 

@@ -104,9 +104,13 @@ def _scope(start: Path):
     here = _plain(start)
     if not stat.S_ISDIR(_mode(here)):
         raise ProtocolError("workspace must be an existing directory")
-    home = Path.home().resolve()
+    try:  # by identity, as home may be spelled in another letter case on a case-insensitive disk
+        home = os.stat(Path.home())
+    except OSError:  # no home folder, so none to stop at
+        home = None
     for index, directory in enumerate((here, *here.parents)):
-        if directory == home or directory == directory.parent or index == _MAX_ANCESTORS:
+        if directory == directory.parent or index == _MAX_ANCESTORS or (
+                home is not None and os.path.samestat(os.stat(directory), home)):
             break
         # Never climb into a shared ancestor such as /tmp, where anyone may plant a descriptor.
         if index and not _private(directory):
@@ -138,6 +142,17 @@ def _follow(base: Path, raw: str) -> Path:
     if Path(os.path.realpath(joined)) != target:
         raise ProtocolError(f"a symlink redirects {raw!r} from {base}")
     return target
+
+
+def _names(path: Path, expected: Path) -> bool:
+    """Whether a followed pointer names expected: its last name exactly, in the same folder by identity.
+
+    A case-insensitive disk opens one folder under many spellings, so the folder's text cannot say it; the last name
+    is what git writes (.git), and another spelling of it is no record git made."""
+    try:
+        return path.name == expected.name and os.path.samestat(os.stat(path.parent), os.stat(expected.parent))
+    except (FileNotFoundError, NotADirectoryError):  # a folder that is not there is not expected's
+        return False
 
 
 def _not_bare(common: Path) -> None:
@@ -206,10 +221,10 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
             raise ProtocolError(f"{entry} is not <main>/.git/worktrees/<name>, such as a submodule's")
         main = _owned(common.parent, "main checkout")
         _owned(entry, "worktree entry")
-        if _follow(entry, _line(entry / "commondir", "commondir")) != common:
+        if not _names(_follow(entry, _line(entry / "commondir", "commondir")), common):
             raise ProtocolError(f"commondir does not name {common}")
         _not_bare(common)  # a bare repository stored at <dir>/.git has no main checkout at <dir>
-        if _follow(entry, _line(entry / "gitdir", "gitdir backlink")) != git:
+        if not _names(_follow(entry, _line(entry / "gitdir", "gitdir backlink")), git):
             raise ProtocolError(f"gitdir backlink does not name {git}")
     except (OSError, ValueError) as error:
         raise ProtocolError(f"invalid linked worktree binding at {root}: {error}") from error
@@ -219,10 +234,11 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
 def worktree_holding(directory: Path, location: Path) -> Path | None:
     """The linked worktree of directory's own checkout that location lies in; None when it lies in no such worktree.
 
-    Only a .git file that names this checkout's .git/worktrees/ counts, and that worktree must then pass every check
-    of linked_worktree(), or this raises. A place in another repository, or in none, is in no worktree of this one.
-    A place that cannot be examined (a symlink loop, a folder that cannot be searched, an unreadable .git file) proves
-    no worktree either: this only routes, and routing never refuses a join.
+    Only a .git file naming <dir>/worktrees/<name>, where <dir> is this checkout's .git by identity, counts; that
+    worktree must then pass every check of linked_worktree(), or this raises: also when its entry, or .git/worktrees/
+    itself, is gone (pruned or moved). A place in another repository, or in none, is in no worktree of this one.
+    A place that cannot be examined (a symlink loop, a folder that cannot be searched, an unreadable .git file or
+    pointer) proves no worktree either: this only routes, and routing never refuses a join.
     """
     checkout = next((part for part in (directory, *directory.parents) if _mode(part / ".git")), None)
     where = Path(os.path.realpath(location.expanduser()))
@@ -233,10 +249,15 @@ def worktree_holding(directory: Path, location: Path) -> Path | None:
             return None
         with (holder / ".git").open("rb") as inp:
             pointer = re.fullmatch("gitdir: ([^\x00\r\n]+)\n?", os.fsdecode(inp.read(_MAX_POINTER + 1)))
+        if pointer is None:
+            return None
+        entry = Path(os.path.normpath(holder / pointer.group(1)))  # read as linked_worktree() reads it
+        # By identity, as a case-insensitive disk opens one folder under many spellings, git's and the caller's among
+        # them; and by the .git, which a stale registration keeps when its worktrees/ is gone.
+        if entry.parent.name != "worktrees" or not os.path.samestat(os.stat(entry.parent.parent),
+                                                                    os.stat(checkout / ".git")):
+            return None
     except OSError:
-        return None
-    worktrees = Path(os.path.realpath(checkout / ".git" / "worktrees"))
-    if pointer is None or Path(os.path.realpath(holder / pointer.group(1))).parent != worktrees:
         return None
     return linked_worktree(holder)[0]
 

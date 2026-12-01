@@ -341,6 +341,32 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(seat.returncode, 0, seat.stderr)
         self.assertEqual([json.loads(seat.stdout)[key] for key in ("identity", "selection")], ["writer-web", "route"])
 
+    def test_a_launcher_spelled_unlike_gits_record_routes_by_the_worktree_it_runs_in(self):
+        # A case-insensitive disk opens main/ as MAIN/ too: the launcher reached that way is the same checkout's.
+        project, lane = self.work / "main", self.work / "lane"
+        project.mkdir()
+        alternate = project.with_name("MAIN")
+        if not os.path.exists(alternate) or not os.path.samefile(alternate, project):
+            self.skipTest("needs a case-insensitive file system")
+        self.git("init", "-q", str(project))
+        self.git("-C", str(project), "commit", "--allow-empty", "-q", "-m", "fixture")
+        self.git("-C", str(project), "worktree", "add", "--detach", "-q", str(lane))
+        self.call("--bind-workspace", str(project), "--default-channel", "build")
+        for directory, channel in ((project, "main"), (lane, "feature")):
+            (directory / ".agents" / "huddle").mkdir(parents=True)
+            (directory / ".agents" / "huddle" / "brief.json").write_text(json.dumps({"version": 1, "purpose": channel,
+                "channels": [{"name": channel, "purpose": channel, "paths": ["src"]}]}))
+        (lane / "src").mkdir()
+        for checkout, role in ((project, "writer"), (alternate, "reader")):
+            with self.subTest(launcher=checkout.name):
+                run = subprocess.run([sys.executable, "-I", str(checkout / ".agent-huddle" / "join.py"), "--agent",
+                                      role, "--session", "chat-" + role, "--path", "src"],
+                                     cwd=lane, capture_output=True, text=True, timeout=15)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                seat = json.loads(run.stdout)
+                self.assertEqual((seat["selection"], seat["channel"], seat["foundation"]["purpose"]),
+                                 ("route", "feature", "feature"))
+
     def test_the_launcher_joins_its_own_workspace_wherever_inside_it_the_task_is(self):
         # Discovery stops at any .git, below a folder others may write and at the nearest descriptor, even a tracked
         # one that came with the repository. The launcher names its own workspace and routes by --path alone.
