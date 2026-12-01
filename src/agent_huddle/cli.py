@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -605,25 +605,29 @@ def main() -> int:
         elif args.command == "inbox":
             emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])
         elif args.command == "notices":
-            from .notice_state import due, record
+            from .notice_state import due, record, turn
             # Marker first: a message arriving before the listing is counted now and announced again next time.
             marker = None
             if args.cooldown is not None:  # The file's identity too: a store restored at the same path is new.
                 store = os.stat(args.root / "mailbox.sqlite3")
                 marker = [store.st_dev, store.st_ino, mailbox.newest_arrival(args.project, args.agent)]
             notices = mailbox.inbox_notices(args.project, args.agent)
-            now = time.time()
             if not args.text:
                 emit({"project": args.project, "agent": args.agent, "count": len(notices), "notices": notices})
-            elif notices and (marker is None or due(args.state, marker, args.cooldown, now)):
-                # Only our own words and validated identifiers: no sender-supplied text.
-                counts = Counter(notice["state"] for notice in notices)
-                states = ", ".join(f"{counts[state]} {state}" for state in TRANSITIONS if counts[state])
-                one = len(notices) == 1
-                print(f"agent-huddle: {len(notices)} open message{'' if one else 's'} for {args.agent} ({states});"
-                      f" read {'it' if one else 'them'} with the inbox command", flush=True)
-                if marker is not None:  # After printing: if remembering fails, the line was still said.
-                    record(args.state, marker, now)
+            elif notices:
+                # Check, print and record in one turn per seat, so an overlapping hook reads this one's record.
+                # Not given the turn in time: another hook is announcing for this seat, so say nothing.
+                with (nullcontext(True) if marker is None else turn(args.state)) as mine:
+                    now = time.time()  # after any wait: an earlier time would read the record as a clock gone back
+                    if mine and (marker is None or due(args.state, marker, args.cooldown, now)):
+                        # Only our own words and validated identifiers: no sender-supplied text.
+                        counts = Counter(notice["state"] for notice in notices)
+                        states = ", ".join(f"{counts[state]} {state}" for state in TRANSITIONS if counts[state])
+                        one = len(notices) == 1
+                        print(f"agent-huddle: {len(notices)} open message{'' if one else 's'} for {args.agent}"
+                              f" ({states}); read {'it' if one else 'them'} with the inbox command", flush=True)
+                        if marker is not None:  # After printing: if remembering fails, the line was still said.
+                            record(args.state, marker, now)
         elif args.command == "show":
             emit(mailbox.show(args.project, args.agent, args.id).payload())
         elif args.command == "ack":

@@ -125,6 +125,8 @@ Rules every recipe follows:
 - **Cooldown.** 900 seconds is suggested for prompt and tool hooks. Antigravity's `PreInvocation` runs before
   every model call and keeps what it injects in the history, so its recipe uses 1800. All hooks for one seat
   on one machine share one cooldown state file, so a line the prompt hook said is not repeated by the tool hook.
+  Hooks that fire at once take turns on a lock file beside it; one kept waiting more than about 2 seconds says
+  nothing, since the other is saying the line.
 - **Timeout.** Each recipe gives the hook 10 seconds, so a busy mailbox cannot stall a turn.
 - **POSIX sh.** The commands use `sh` syntax. On Windows, adapt them or run them under Git Bash.
 

@@ -107,7 +107,8 @@ write to each other. Join the channel of the message you answer.
 ## Notices and hooks
 
 **The hook prints nothing.** That is normal when the seat has no open mail, and with `--cooldown` when nothing
-arrived since the last line and the cooldown has not passed. Run the hook's command by hand in a terminal to
+arrived since the last line and the cooldown has not passed, or while another hook of the same seat is saying
+the line (it waits about 2 seconds for its turn, then stays quiet). Run the hook's command by hand in a terminal to
 see the line, or the error the hook discards with `2>/dev/null`.
 
 **The line repeats on every prompt.** The cooldown state could not be saved, for example because a sandboxed

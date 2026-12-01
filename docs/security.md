@@ -19,7 +19,7 @@ SQLite file. This page says what it protects, what it does not, and why.
   agents that a message is a request between peers: it grants no permission and is authorized only by the
   owner, never by the message itself.
 - **Leaking a seat's session.** A seat's session is its only credential. No listing, notice, diagnostic, send
-  or acknowledgement receipt, cooldown state file or MCP result prints one; the only place it appears is the
+  or acknowledgement receipt, cooldown state or lock file or MCP result prints one; the only place it appears is the
   holder's own `join` or `team-join` receipt. `tests/test_session_privacy.py` checks every one of these outputs.
 - **Accidents between honest chats.** A seat has at most one holder and a session holds at most one seat per
   project, taken in one write transaction. A message ID cannot be reused for different content, an expired

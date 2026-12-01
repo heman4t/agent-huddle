@@ -6,14 +6,55 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
+from agent_huddle import notice_state
 from agent_huddle.channels import ProtocolError
 from agent_huddle.cli import entrypoint
-from agent_huddle.notice_state import due, record, state_file
+from agent_huddle.notice_state import due, record, state_file, turn
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+LINE = "agent-huddle: 1 open message for reviewer (1 queued); read it with the inbox command\n"
+# A hook paused inside its turn: after its cooldown check, until the test writes "go". It also says when a lock
+# attempt is refused, which means it is waiting for another hook (POSIX: the attempt is fcntl.flock).
+PAUSED = """
+import os, sys, time
+from pathlib import Path
+from agent_huddle import cli, notice_state
+signals, name, *argv = sys.argv[1:]
+signals, checked = Path(signals), notice_state.due
+
+def due(*args):
+    answer = checked(*args)
+    (signals / (name + "-checked")).touch()
+    end = time.monotonic() + 20
+    while not (signals / "go").exists():
+        if time.monotonic() > end:
+            raise SystemExit("never released")
+        time.sleep(0.01)
+    return answer
+
+notice_state.due = due
+if os.name != "nt":
+    import fcntl
+    flock = fcntl.flock
+
+    def watched(fd, operation):
+        try:
+            return flock(fd, operation)
+        except BlockingIOError:
+            (signals / (name + "-waiting")).touch()
+            raise
+    fcntl.flock = watched
+sys.argv = ["agent-huddle", *argv]
+sys.exit(cli.entrypoint())
+"""
 
 
 def cli(*argv):
@@ -239,6 +280,108 @@ class NoticeStateTests(unittest.TestCase):
                         call()
                 files = [target] if name == "file" else [p for p in target.rglob("*") if p.is_file()]
                 self.assertEqual([json.loads(p.read_text())["marker"] for p in files], [1])  # untouched, nothing added
+
+    def mail(self):
+        """One open message for the reviewer seat; returns the hook's command for that seat."""
+        root = ("--root", str(self.root))
+        self.assertEqual(cli(*root, "init", "--project", "demo", "--agents", "builder", "reviewer")[0], 0)
+        self.assertEqual(cli(*root, "send", "--project", "demo", "--sender", "builder", "--recipient", "reviewer",
+                             "--id", "one", "--body", "hello")[0], 0)
+        return (*root, "notices", "--project", "demo", "--agent", "reviewer", "--text", "--cooldown", "900")
+
+    def hook(self, *argv, paused=None):
+        """The hook as its own process; paused=(signals, name) stops it inside its turn until the test says go."""
+        script = ["-c", PAUSED, str(paused[0]), paused[1]] if paused else ["-c", "from agent_huddle.cli import "
+                                                                           "entrypoint; raise SystemExit(entrypoint())"]
+        process = subprocess.Popen([sys.executable, "-B", *script, *argv], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": str(SRC)})
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def until(self, *signals):
+        end = time.monotonic() + 15
+        while not any(os.path.exists(signal) for signal in signals):
+            self.assertLess(time.monotonic(), end, f"none of {[signal.name for signal in signals]} came")
+            time.sleep(0.01)
+
+    @unittest.skipIf(os.name == "nt", "the paused hook watches fcntl.flock to know the other one waits")
+    def test_overlapping_hooks_for_one_seat_print_the_line_once(self):
+        argv, signals = self.mail(), self.top / "signals"
+        signals.mkdir()
+        first = self.hook(*argv, paused=(signals, "1"))
+        self.until(signals / "1-checked")  # inside its turn, about to print and record
+        second = self.hook(*argv, paused=(signals, "2"))
+        self.until(signals / "2-waiting", signals / "2-checked")  # refused the lock, or (with none) checked too
+        (signals / "go").touch()
+        outputs = [process.communicate(timeout=20) for process in (first, second)]
+        self.assertEqual((first.returncode, second.returncode), (0, 0), outputs)
+        self.assertEqual([out for out, _ in outputs], [LINE, ""])  # the second waited, then read the first's record
+        self.assertTrue((signals / "2-checked").exists())  # it did check once its turn came: it did not give up
+
+    def test_a_hook_that_waits_past_the_bound_prints_nothing_and_exits_0(self):
+        argv, signals = self.mail(), self.top / "signals"
+        signals.mkdir()
+        first = self.hook(*argv, paused=(signals, "1"))
+        self.until(signals / "1-checked")  # holds the turn until told to go
+        start = time.monotonic()
+        second = self.hook(*argv)
+        out, err = second.communicate(timeout=20)
+        waited = time.monotonic() - start
+        self.assertEqual((second.returncode, out, err), (0, "", ""))  # another hook is announcing for this seat
+        self.assertTrue(1.5 < waited < 10, waited)  # about 2 seconds
+        (signals / "go").touch()
+        self.assertEqual(first.communicate(timeout=20), (LINE, ""))
+
+    def test_a_hook_reads_the_clock_once_its_turn_comes(self):
+        # Read before the wait, the other hook's record would be later than this hook's time: a clock gone back, due.
+        argv = self.mail()
+        path = state_file(self.root, "demo", "reviewer")
+        self.assertEqual(cli(*argv), (0, LINE, ""))
+        marker = json.loads(path.read_text())["marker"]
+        path.unlink()  # due again
+        refused, tried, said = threading.Event(), notice_state._try_lock, []
+
+        def watched(fd):
+            held = tried(fd)
+            if not held:
+                refused.set()
+            return held
+        with mock.patch.object(notice_state, "_try_lock", watched), turn(path) as held:
+            self.assertTrue(held)
+            hook = threading.Thread(target=lambda: said.append(cli(*argv)))
+            hook.start()
+            self.assertTrue(refused.wait(10))  # it has listed the mail and waits for this turn
+            record(path, marker, time.time())  # meanwhile this one printed and remembered it
+        hook.join(10)
+        self.assertEqual(said, [(0, "", "")])
+
+    @unittest.skipIf(os.name == "nt", "symlinks, FIFOs and POSIX modes")
+    def test_the_lock_beside_the_state_is_private_and_never_a_symlink_or_a_special_file(self):
+        argv = self.mail()
+        path = state_file(self.root, "demo", "reviewer")
+        lock = path.with_suffix(".lock")
+        self.assertEqual(cli(*argv), (0, LINE, ""))
+        status = os.lstat(lock)
+        self.assertTrue(stat.S_ISREG(status.st_mode))
+        self.assertEqual((stat.S_IMODE(status.st_mode), status.st_size), (0o600, 0))  # private, and holds nothing
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [path.name, lock.name])
+        elsewhere = self.top / "elsewhere"
+        elsewhere.write_text("")
+        for name, make, error in (("symlink", lambda: lock.symlink_to(elsewhere), "symlink"),
+                                  ("directory", lock.mkdir, "non-regular"),
+                                  ("fifo", lambda: os.mkfifo(lock, 0o600), "non-regular")):
+            with self.subTest(lock=name):
+                path.unlink()  # so the line would be due again
+                lock.unlink()
+                make()
+                code, out, err = cli(*argv)
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertIn(error, json.loads(err)["error"])
+                self.assertFalse(os.path.lexists(path))  # refused before anything was printed or remembered
+                (lock.rmdir if name == "directory" else lock.unlink)()
+                self.assertEqual(cli(*argv), (0, LINE, ""))
+        self.assertEqual(elsewhere.read_text(), "")  # never opened through the link
 
 
 if __name__ == "__main__":

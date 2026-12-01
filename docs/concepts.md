@@ -11,7 +11,7 @@ network, and nothing in a message is ever executed.
 | Mailbox root | `--root`, by default `~/.agent-huddle` | `config.json` (projects and their rosters) and `mailbox.sqlite3` (messages, acknowledgements, seats). Shared by every chat of the team. |
 | Install directory | `bootstrap.py --install-dir` | `envs/VERSION-HASH/`, a private Python environment per release, and `contexts/`, the JSON each setup run prints. No messages. |
 | Bound project | the folder you pass to `--bind-workspace` | `.agent-huddle/team.json` (which mailbox and project), `.agent-huddle/join.py` (the launcher), the project skill in `.agents/skills/agent-huddle/` and `.claude/skills/agent-huddle/`, and optionally the brief `.agents/huddle/brief.json`. |
-| Cooldown state | `$XDG_STATE_HOME/agent-huddle/notices/` (default `~/.local/state/...`) | What `notices --cooldown` last said, per seat. Never under the mailbox root. |
+| Cooldown state | `$XDG_STATE_HOME/agent-huddle/notices/` (default `~/.local/state/...`) | What `notices --cooldown` last said, per seat, and a lock file beside it so overlapping hooks take turns. Never under the mailbox root. |
 
 `.agent-huddle/` belongs to this machine: `team.json` names an absolute mailbox path and `join.py` an
 absolute interpreter path. Keep it out of git. The brief has no machine paths and is meant to be committed,
