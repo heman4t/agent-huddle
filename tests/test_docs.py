@@ -1,0 +1,154 @@
+"""The documents are part of the product: their commands run and their references match the code."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+from agent_huddle import __version__
+
+ROOT = Path(__file__).resolve().parents[1]
+WHEEL = f"agent_huddle-{__version__}-py3-none-any.whl"
+# Spelled so that this file does not match itself.
+MACHINE_PATH = re.compile(r"/Use[r]s/\w|/hom[e]/\w|/privat[e]/(?:tmp|var)/|/va[r]/folders/|[A-Za-z]:\\Use[r]s\\")
+LINK = re.compile(r"\]\(([^)\s]+)\)")
+
+
+def blocks(path, name):
+    """The sh blocks of a document between its <!-- test: NAME start --> and <!-- test: NAME end --> markers."""
+    text = path.read_text(encoding="utf-8")
+    found = re.findall(rf"<!-- test: {name} start -->(.*?)<!-- test: {name} end -->", text, re.S)
+    return [block for section in found for block in re.findall(r"```sh\n(.*?)```", section, re.S)]
+
+
+def help_options(*argv):
+    """Every --option the real --help output of this command shows, without --help itself."""
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}  # for -m agent_huddle.mcp_server, as in the test run
+    shown = subprocess.run([sys.executable, "-B", *map(str, argv), "--help"], capture_output=True, text=True,
+                           timeout=30, check=True, env=env).stdout
+    return sorted(set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", shown)) - {"--help"})
+
+
+class DocumentTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "the documented commands are POSIX sh")
+    @unittest.skipUnless(shutil.which("unzip") and shutil.which("sh") and shutil.which("git"),
+                         "needs sh, unzip and git, as the quickstart does")
+    def test_the_readme_quickstart_and_the_tutorial_run_as_written(self):
+        temporary = tempfile.TemporaryDirectory(prefix="agent-huddle docs ")
+        self.addCleanup(temporary.cleanup)
+        work = Path(temporary.name)
+        home, bin_dir = work / "home", work / "bin"
+        for directory in (home / "Downloads", home / "code" / "demo", bin_dir):
+            directory.mkdir(parents=True)
+        # A release ZIP laid out as bundle.py lays it out, with the files the documented commands use.
+        files = {f"dist/{WHEEL}": (ROOT / "dist" / WHEEL).read_bytes()}
+        for name in ("bootstrap.py", "huddle.py", *(f"src/agent_huddle/{p.name}" for p in (ROOT / "src" / "agent_huddle").glob("*.py"))):
+            files[name] = (ROOT / name).read_bytes()
+        files["SHA256SUMS.txt"] = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                                          for name, data in sorted(files.items())).encode()
+        with zipfile.ZipFile(home / "Downloads" / f"agent-huddle-{__version__}-release.zip", "w") as release:
+            for name, data in files.items():
+                release.writestr(name, data)
+        # The documents say python3; here it is the interpreter running the tests.
+        (bin_dir / "python3").write_text(f"#!/bin/sh\nexec '{sys.executable}' \"$@\"\n", encoding="utf-8")
+        (bin_dir / "python3").chmod(0o700)
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("HUDDLE_", "AGENT_HUDDLE_", "XDG_", "GIT_")) and key != "CODEX_THREAD_ID"}
+        env.update(HOME=str(home), PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""),
+                   XDG_STATE_HOME=str(home / ".local" / "state"), LOCALAPPDATA=str(home / ".local" / "state"))
+        quickstart, tutorial = blocks(ROOT / "README.md", "quickstart"), blocks(ROOT / "docs" / "tutorial.md", "tutorial")
+        self.assertTrue(quickstart and tutorial)
+        script = "set -e\n" + "\n".join(quickstart + tutorial)
+        run = subprocess.run(["sh", "-c", script], cwd=home, env=env, capture_output=True, text=True, timeout=300)
+        self.assertEqual(run.returncode, 0, run.stdout[-4000:] + run.stderr[-4000:])
+        receipts = [json.loads(line) for line in run.stdout.splitlines() if line.startswith('{"status"')]
+        self.assertEqual([(r["identity"], r["selection"]) for r in receipts],
+                         [("claude-general", "default"), ("codex-general", "default"), ("codex-website", "route")])
+        self.assertNotIn(str(home), (home / "code" / "demo" / ".agents" / "huddle" / "brief.json").read_text())
+        # The project skill runs a launcher only where Git shows it untracked; anywhere else the chat stops and asks the
+        # owner, so the demo where the owner only says "Join the team" must pass that check.
+        skill = (home / "code" / "demo" / ".agents" / "skills" / "agent-huddle" / "SKILL.md").read_text(encoding="utf-8")
+        (tracked,) = re.findall(r"`(git ls-files [^`]+)`", skill)
+        check = subprocess.run(tracked.split(), cwd=home / "code" / "demo", env=env, capture_output=True, text=True,
+                               timeout=30)
+        self.assertEqual((check.returncode, check.stdout), (0, ""), check.stderr)
+        # A notice line the tutorial shows is the line the command printed, word for word.
+        shown = re.findall(r"```text\n(agent-huddle: [^\n]*)\n```", (ROOT / "docs" / "tutorial.md").read_text(encoding="utf-8"))
+        self.assertTrue(shown)
+        for line in shown:
+            self.assertIn(line, run.stdout.splitlines())
+
+    def test_the_quickstart_makes_a_git_repository_only_of_its_own_throwaway_folder(self):
+        # Pasted for a real project that is not under Git, `git init` would make it a repository: the demo folder is
+        # a throwaway one, and both documents say what happens in a real project instead.
+        (quickstart,) = blocks(ROOT / "README.md", "quickstart")
+        self.assertEqual([line for line in quickstart.splitlines() if "git init" in line], ["git init -q ~/code/demo"])
+        needed = ("A real project is usually a Git checkout already",
+                  "asks you to confirm the launcher before running it")
+        for document in (ROOT / "README.md", ROOT / "docs" / "tutorial.md"):
+            text = " ".join(document.read_text(encoding="utf-8").split())
+            with self.subTest(document=document.name):
+                self.assertEqual([phrase for phrase in needed if phrase not in text], [])
+                self.assertEqual(re.findall(r"(?i)\bstand(?:s|ing)? (?:in )?for your project", text), [])
+        intro = (ROOT / "README.md").read_text(encoding="utf-8").split("<!-- test: quickstart start -->")[0]
+        self.assertTrue("throwaway demo folder, `~/code/demo`" in " ".join(intro.split()),
+                        "the quickstart does not introduce its folder as a throwaway demo folder")
+
+    def test_the_command_reference_shows_every_command_and_option_of_the_real_help(self):
+        from agent_huddle.cli import parser
+        reference = (ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+        sections = {match[1]: match[2] for match in re.finditer(r"(?ms)^### `([^`]+)`\n(.*?)(?=^#{2,3} |\Z)", reference)}
+        commands = sorted(parser().parse_args(["capabilities"]).command_names)
+        expected = {f"agent-huddle {name}": help_options(ROOT / "huddle.py", name) for name in commands}
+        expected["agent-huddle"] = help_options(ROOT / "huddle.py")
+        expected["bootstrap.py"] = help_options(ROOT / "bootstrap.py")
+        expected["agent-huddle-mcp"] = help_options("-m", "agent_huddle.mcp_server")  # argparse answers without the extra
+        bootstrap = (ROOT / "bootstrap.py").read_text(encoding="utf-8")
+        launcher = bootstrap.split('LAUNCHER = """', 1)[1].split('"""', 1)[0]
+        expected[".agent-huddle/join.py"] = sorted(set(re.findall(r'add_argument\("(--[a-z-]+)"', launcher)))
+        self.assertEqual(sorted(sections), sorted(expected))
+        for title, options in expected.items():
+            with self.subTest(command=title):
+                self.assertEqual([option for option in options if option not in sections[title]], [])
+
+    def test_the_brief_concepts_shows_is_the_shipped_example(self):
+        concepts = (ROOT / "docs" / "concepts.md").read_text(encoding="utf-8")
+        (shown,) = re.findall(r"`examples/brief\.json` is a complete example.*?:\n\n```json\n(.*?)```", concepts, re.S)
+        self.assertEqual(json.loads(shown), json.loads((ROOT / "examples" / "brief.json").read_text(encoding="utf-8")))
+
+    def test_the_changelog_starts_with_this_version(self):
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertEqual(re.search(r"(?m)^## \[?([0-9][^\]\s]*)", changelog)[1], __version__)
+
+    def test_every_relative_link_in_a_document_names_an_existing_file(self):
+        documents = sorted([*ROOT.glob("*.md"), *(ROOT / "docs").glob("*.md")])
+        self.assertIn(ROOT / "docs" / "tutorial.md", documents)
+        for document in documents:
+            for target in LINK.findall(document.read_text(encoding="utf-8")):
+                if re.match(r"[a-z]+:", target) or target.startswith("#"):
+                    continue
+                with self.subTest(document=document.name, link=target):
+                    self.assertTrue((document.parent / target.split("#")[0]).exists())
+
+    @unittest.skipUnless(os.path.lexists(ROOT / ".git"), "an sdist or release bundle has no git index to read")
+    def test_no_tracked_text_file_names_a_machine_path(self):
+        tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, check=True,
+                                 timeout=30).stdout.decode("utf-8").split("\0")
+        found = []
+        for name in filter(None, tracked):
+            try:
+                text = (ROOT / name).read_text(encoding="utf-8")
+            except (UnicodeDecodeError, FileNotFoundError):
+                continue
+            found += [f"{name}:{number}" for number, line in enumerate(text.splitlines(), 1) if MACHINE_PATH.search(line)]
+        self.assertEqual(found, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

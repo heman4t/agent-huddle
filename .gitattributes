@@ -1,0 +1,3 @@
+# LF in every checkout, whatever core.autocrlf says: the plugin skill must stay byte-identical to the one
+# `hosts install` writes, and a release ZIP built on any system must ship the same bytes.
+* text=auto eol=lf

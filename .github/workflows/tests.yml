@@ -20,6 +20,7 @@ jobs:
           - { os: ubuntu-latest, python: "3.10", mcp: false }
           - { os: ubuntu-latest, python: "3.12", mcp: true, bundle: true }
           - { os: ubuntu-latest, python: "3.13", mcp: true }
+          - { os: ubuntu-latest, python: "3.14", mcp: true }
           - { os: macos-latest, python: "3.12", mcp: true }
     steps:
       - uses: actions/checkout@v4

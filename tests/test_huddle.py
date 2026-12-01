@@ -1,9 +1,12 @@
 """Behavioral tests: real processes and a temporary durable store, no app mocks."""
+import argparse
 import concurrent.futures
 import json
 import os
 import pathlib
 from contextlib import closing
+import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -13,6 +16,7 @@ import time
 import unittest
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "huddle.py"
+NOTES = SCRIPT.parent / "docs" / "hosts.md"  # the published hook recipes
 
 
 def close_standard_input():
@@ -30,11 +34,14 @@ class HuddleTests(unittest.TestCase):
         self.root = pathlib.Path(self.tmp.name) / "store"
         self.root.mkdir()
         (self.root / "config.json").write_text(json.dumps({"version": 1, "projects": {"demo": ["codex", "claude", "gemini"]}}))
+        # notices --cooldown keeps per-user state; never let a test reach the real one.
+        self.state_home = pathlib.Path(self.tmp.name) / "state"
+        self.env = {**os.environ, "XDG_STATE_HOME": str(self.state_home), "LOCALAPPDATA": str(self.state_home)}
 
     def run_cli(self, *args, ok=True, stdin=None):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--root", str(self.root), *args],
-            capture_output=True, text=True, timeout=10, input=stdin,
+            capture_output=True, text=True, timeout=10, input=stdin, env=self.env,
         )
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -46,8 +53,7 @@ class HuddleTests(unittest.TestCase):
         return result
 
     def send(self, ident="one", **overrides):
-        fields = dict(project="demo", sender="codex", recipient="claude",
-                      id=ident, body="hello", ttl="3600")
+        fields = dict(project="demo", sender="codex", recipient="claude", id=ident, body="hello")
         fields.update(overrides)
         args = [item for key, value in fields.items() for item in ("--" + key, value)]
         return self.run_cli("send", *args)
@@ -212,6 +218,30 @@ class HuddleTests(unittest.TestCase):
         self.run_cli("send", "--project", "demo", "--id", "badreply", "--reply-to", "one",
                      "--sender", "gemini", "--recipient", "codex", "--body", "echo", ok=False)
 
+    def test_send_defaults_to_24_hours_from_the_store_and_keeps_explicit_bounds(self):
+        # A reader's next turn can come hours later, so an omitted lifetime is the maximum.
+        def lifetime(row):
+            return row["expires_at"] - row["created_at"]
+        self.assertAlmostEqual(lifetime(self.send("default")), 86400, places=3)
+        self.assertAlmostEqual(lifetime(self.send("max", ttl="86400")), 86400, places=3)
+        self.assertAlmostEqual(lifetime(self.send("short", ttl="60")), 60, places=3)
+        for ttl in ("0", "-1", "nan", "inf", "86401"):
+            with self.subTest(ttl=ttl):
+                result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                                      "--id", "bad", "--body", "hello", "--ttl", ttl, ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], "ttl must be greater than zero and at most 86400")
+        # The store itself applies the default, so every client that omits it (CLI, MCP, later remote) agrees.
+        from agent_huddle.cli import Mailbox, load_configuration
+        box = Mailbox(self.root, load_configuration(self.root))
+        try:
+            message = box.send(argparse.Namespace(project="demo", sender="codex", recipient="claude", id="direct",
+                                                  body="hello", reply_to=None, ttl=None, session=None))
+        finally:
+            box.close()
+        self.assertAlmostEqual(message.expires_at - message.created_at, 86400, places=3)
+        self.assertIn("86400", subprocess.run([sys.executable, str(SCRIPT), "send", "--help"],
+                                              capture_output=True, text=True, timeout=10).stdout)
+
     def test_expired_message_is_visible_but_cannot_be_claimed(self):
         self.send(ttl="1")
         time.sleep(1.1)
@@ -222,7 +252,7 @@ class HuddleTests(unittest.TestCase):
 
     def test_queued_message_can_be_rejected_and_expired_unclaimed_body_retires(self):
         for ident in ("fresh", "reject", "recent", "ignored"):
-            self.send(ident, ttl="3600" if ident == "fresh" else "1")
+            self.send(ident, **({} if ident == "fresh" else {"ttl": "1"}))
         time.sleep(1.1)
         for ident in ("fresh", "reject"):  # Rejection needs no claim, expired or not.
             self.assertEqual(self.run_cli("ack", "--project", "demo", "--agent", "claude",
@@ -291,6 +321,24 @@ class HuddleTests(unittest.TestCase):
                                      [("messages",), ("sqlite_autoindex_messages_1",)])
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone(), (0,))
 
+    def test_a_refused_store_leaves_no_connection_open(self):
+        # In one process (the MCP server, an in-process caller) a leaked connection lingers, and from Python 3.13 it
+        # warns when collected, into whatever stderr is current then.
+        from unittest import mock
+        from agent_huddle import cli
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("CREATE TABLE messages (project TEXT NOT NULL, message_id TEXT NOT NULL, priority INTEGER)")
+        real, opened = sqlite3.connect, []
+        def connect(*args, **kwargs):
+            opened.append(real(*args, **kwargs))
+            return opened[-1]
+        with mock.patch.object(cli.sqlite3, "connect", connect):
+            with self.assertRaisesRegex(ValueError, "incompatible mailbox schema"):
+                cli.Mailbox(self.root, cli.load_configuration(self.root))
+        self.assertEqual(len(opened), 1)
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+            opened[0].execute("SELECT 1")
+
     def test_watch_reports_message_without_claiming_it(self):
         self.send()
         notice = self.run_cli("watch", "--project", "demo", "--agent", "claude",
@@ -352,6 +400,187 @@ class HuddleTests(unittest.TestCase):
                      "--agent", agent, "--text"], capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, line, ""))
+
+    def test_cooldown_state_stays_in_the_test_directory_on_every_platform(self):
+        # notice_state uses XDG_STATE_HOME on POSIX and LOCALAPPDATA on Windows.
+        self.assertEqual((self.env["XDG_STATE_HOME"], self.env["LOCALAPPDATA"]), (str(self.state_home),) * 2)
+
+    def notices_text(self, agent, *extra, env=None):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--root", str(self.root), "notices", "--project", "demo",
+             "--agent", agent, "--text", *extra], capture_output=True, text=True, timeout=10, env=env or self.env,
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    def notice_state(self):
+        files = sorted((self.state_home / "agent-huddle" / "notices").iterdir())
+        self.assertEqual([path.suffix for path in files], [".json", ".lock"])  # one seat: its state and its lock
+        return files[0]
+
+    def test_notices_cooldown_repeats_only_for_new_mail_or_after_the_window(self):
+        one = "agent-huddle: 1 open message for claude (1 queued); read it with the inbox command\n"
+        two = "agent-huddle: 2 open messages for claude (2 queued); read them with the inbox command\n"
+        quiet, cool = (0, "", ""), ("--cooldown", "300")
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        self.assertFalse(self.state_home.exists())  # no mail: nothing printed, nothing remembered
+        self.send("b-first")
+        self.assertEqual(self.notices_text("claude", *cool), (0, one, ""))
+        state = self.notice_state()
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        self.send("b-first")  # an idempotent retry adds no message
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        # Each seat keeps its own state: another seat's first line is not held back.
+        self.send("for-gemini", recipient="gemini")
+        self.assertEqual(self.notices_text("gemini", *cool)[1].count("\n"), 1)
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        # A new arrival speaks at once, even with an earlier id and an old creation time:
+        # only the store-assigned order counts, never sender-chosen text.
+        self.send("a-second")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET created_at = 0 WHERE message_id = 'a-second'")
+        self.assertEqual(self.notices_text("claude", *cool), (0, two, ""))
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        self.assertEqual(self.notices_text("claude"), (0, two, ""))  # without --cooldown it always speaks
+        self.finish("a-second")  # finished mail is not an arrival
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+        remembered = json.loads(state.read_text())
+        self.assertEqual(set(remembered), {"marker", "printed_at"})
+        state.write_text(json.dumps({**remembered, "printed_at": time.time() - 301}))
+        self.assertEqual(self.notices_text("claude", *cool), (0, one, ""))  # the window has passed
+        self.assertEqual(self.notices_text("claude", *cool), quiet)
+
+    def test_notices_cooldown_treats_a_restored_or_recreated_store_as_new(self):
+        one = "agent-huddle: 1 open message for claude (1 queued); read it with the inbox command\n"
+        cool = ("--cooldown", "900")
+        self.run_cli("init")
+        snapshot = pathlib.Path(self.tmp.name) / "snapshot"
+        self.assertTrue(self.run_cli("backup", "--out", str(snapshot))["verified"])  # an empty store
+        for ident in ("m1", "m2", "m3"):
+            self.send(ident)
+        self.assertEqual(self.notices_text("claude", *cool)[1].count("\n"), 1)  # remembers rowid 3
+        shutil.rmtree(self.root)
+        shutil.copytree(snapshot, self.root)  # restored at the same path: rowids start again
+        self.send("fresh")  # rowid 1, below the remembered 3
+        self.assertEqual(self.notices_text("claude", *cool), (0, one, ""))
+        self.assertEqual(self.notices_text("claude", *cool), (0, "", ""))
+        # Re-created at the same path with the same rowid; the old file is kept, so its inode cannot be reused.
+        (self.root / "mailbox.sqlite3").rename(pathlib.Path(self.tmp.name) / "old.sqlite3")
+        self.send("again")
+        self.assertEqual(self.notices_text("claude", *cool), (0, one, ""))
+
+    def test_notices_cooldown_never_writes_the_store_or_under_its_root(self):
+        self.send("one")
+        def files():
+            return {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        before = files()
+        for _ in range(2):
+            self.notices_text("claude", "--cooldown", "300")
+        self.assertEqual(files(), before)
+        self.assertRegex(self.notice_state().name, r"\A[0-9a-f]{64}\.json\Z")  # no path or name in it
+        inside = {**self.env, "XDG_STATE_HOME": str(self.root / "state"), "LOCALAPPDATA": str(self.root / "state")}
+        code, out, err = self.notices_text("claude", "--cooldown", "300", env=inside)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("outside the mailbox root", json.loads(err)["error"])
+        self.assertEqual(files(), before)
+
+    def test_unusable_cooldown_state_speaks_and_is_rewritten_but_a_symlink_is_refused(self):
+        line = "agent-huddle: 1 open message for claude (1 queued); read it with the inbox command\n"
+        self.send("one")
+        self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, line, ""))
+        state = self.notice_state()
+        for content in (b"not json", b'{"marker": 1}', json.dumps(json.loads(state.read_text())).encode() + b" " * 300):
+            with self.subTest(content=content[:20]):
+                state.write_bytes(content)
+                self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, line, ""))
+                self.assertEqual(set(json.loads(state.read_text())), {"marker", "printed_at"})
+                self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, "", ""))
+        state.unlink()
+        state.mkdir()  # os.replace cannot put a file over a directory: refused, never printed and then failed
+        code, out, err = self.notices_text("claude", "--cooldown", "300")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("refusing a directory", json.loads(err)["error"])
+        self.assertTrue(state.is_dir())
+        state.rmdir()
+        self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, line, ""))
+        if os.name == "nt":
+            return
+        state.unlink()
+        os.mkfifo(state, 0o600)  # not a regular file: malformed, and never waited on
+        self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, line, ""))
+        self.assertTrue(state.is_file())
+        self.assertEqual(self.notices_text("claude", "--cooldown", "300"), (0, "", ""))
+        target = pathlib.Path(self.tmp.name) / "elsewhere.json"
+        target.write_text(state.read_text())
+        state.unlink()
+        state.symlink_to(target)
+        code, out, err = self.notices_text("claude", "--cooldown", "300")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("symlink", json.loads(err)["error"])
+
+    @unittest.skipIf(os.name == "nt", "the recipe is POSIX sh")
+    @unittest.skipUnless(NOTES.exists() or (SCRIPT.parent / ".git").exists(),
+                         "the host guide is not in this copy")
+    def test_claude_post_tool_use_recipe_leaves_subagent_calls_and_the_cooldown_alone(self):
+        # The recipe as docs/hosts.md publishes it, between fixed markers, so the test and the published text cannot drift.
+        block = NOTES.read_text(encoding="utf-8").split("<!-- recipe: claude-code start -->")[1]
+        published = json.loads(block.split("<!-- recipe: claude-code end -->")[0].strip()
+                               .removeprefix("```json").removesuffix("```"))
+        launcher = pathlib.Path(self.tmp.name) / "agent-huddle"
+        launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B {shlex.quote(str(SCRIPT))} "$@"\n')
+        launcher.chmod(0o700)
+        recipe = published["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        command = (recipe.replace("/absolute/path/to/agent-huddle", shlex.quote(str(launcher)))
+                   .replace("/absolute/path/to/mailbox", shlex.quote(str(self.root))).replace("claude-release", "claude"))
+        # Shaped like the hooks page's PostToolUse example; a subagent's call also carries agent_id and agent_type.
+        main = {"session_id": "abc123", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                "tool_input": {"command": "grep '\"agent_id\"' notes.md"}, "tool_response": {"stdout": ""},
+                "tool_use_id": "toolu_01"}
+        subagent = {**main, "agent_id": "a1", "agent_type": "Explore"}
+
+        def hook(payload):
+            result = subprocess.run(["sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True,
+                                    timeout=10, env=self.env)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            return result.stdout
+        self.send("one")
+        self.assertEqual(hook(subagent), "")  # the notice would land beside the subagent's tool result
+        self.assertFalse(self.state_home.exists())  # and the main chat's cooldown is not consumed
+        said = json.loads(hook(main))["hookSpecificOutput"]
+        self.assertEqual(said, {"hookEventName": "PostToolUse", "additionalContext":
+                                "agent-huddle: 1 open message for claude (1 queued); read it with the inbox command"})
+        self.assertEqual(hook(main), "")  # inside the cooldown
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_symlink_loop_in_the_state_location_is_the_usual_json_error(self):
+        self.send("one")
+        loop = pathlib.Path(self.tmp.name) / "loop"
+        loop.symlink_to(loop)
+        code, out, err = self.notices_text("claude", "--cooldown", "300", env={**self.env, "XDG_STATE_HOME": str(loop)})
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertEqual(set(json.loads(err)), {"error"})
+
+    @unittest.skipIf(os.name == "nt", "POSIX owners and modes: Windows skips them, as for team files")
+    def test_an_unsafe_cooldown_state_directory_is_reported_even_with_an_empty_inbox(self):
+        notices = self.state_home / "agent-huddle" / "notices"
+        notices.mkdir(parents=True)
+        for directory in (notices.parent, notices):
+            directory.chmod(0o700)
+        notices.chmod(0o777)
+        code, out, err = self.notices_text("claude", "--cooldown", "300")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("writable by another account", json.loads(err)["error"])
+        self.assertFalse((self.root / "mailbox.sqlite3").exists())  # refused before the store opens
+
+    def test_notices_cooldown_is_bounded_and_needs_text(self):
+        for value in ("0", "-1", "nan", "inf", "86401"):
+            with self.subTest(value=value):
+                result = self.run_cli("notices", "--project", "demo", "--agent", "claude", "--text",
+                                      "--cooldown", value, ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], "cooldown must be greater than zero and at most 86400")
+        result = self.run_cli("notices", "--project", "demo", "--agent", "claude", "--cooldown", "300", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"], "--cooldown requires --text")
+        self.assertFalse((self.root / "mailbox.sqlite3").exists())  # refused before the store opens
+        self.assertFalse(self.state_home.exists())
 
     def test_watch_timeout_is_not_reported_as_delivery(self):
         result = self.run_cli("watch", "--project", "demo", "--agent", "claude",

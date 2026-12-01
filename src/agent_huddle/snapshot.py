@@ -5,6 +5,7 @@ from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import time
 
 from .diagnostics import _sidecars, doctor
@@ -29,12 +30,15 @@ def backup(root: Path, out: Path) -> dict:
     it without a successful receipt. This is a local copy, not an encrypted export.
     """
     from .cli import load_configuration
+    from .discovery import _mode
 
-    root = root.expanduser().resolve(strict=True)
+    # Not Path.resolve(): before Python 3.13 it raised RuntimeError for a symlink loop; realpath raises OSError.
+    root = Path(os.path.realpath(root.expanduser(), strict=True))
     requested = out.expanduser()
-    if requested.is_symlink():
+    # Not Path.is_symlink(): from Python 3.14 it answers False to a permission error instead of raising it.
+    if stat.S_ISLNK(_mode(requested)):
         raise ValueError("backup destination cannot be a symlink")
-    out = requested.resolve()
+    out = Path(os.path.realpath(requested))
     if root == out or root in out.parents or out in root.parents:
         raise ValueError("backup source and destination must be separate, non-overlapping directories")
     config = root / "config.json"

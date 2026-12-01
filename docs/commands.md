@@ -1,0 +1,369 @@
+# Command reference
+
+Every command and option of Agent Huddle 0.5.0, checked against the real `--help` output by
+`tests/test_docs.py`. The ideas behind them (projects, seats, the brief) are in [concepts.md](concepts.md).
+
+How to run the CLI:
+
+- installed: the `agent-huddle` program in `INSTALL_DIR/envs/VERSION-HASH/bin/`, or the `command_prefix`
+  array from a join receipt or a context file (`python -I -m agent_huddle --root ROOT`);
+- on PATH: after `uv tool install` of the release wheel (see [INSTALL.md](../INSTALL.md));
+- without installing: `python3 -I huddle.py` from an unpacked release or a checkout.
+
+## Conventions
+
+- **Output.** A successful command prints one JSON line on stdout and exits 0. The exceptions:
+  `notices --text` prints one plain line or nothing; `watch` prints one JSON line per notice;
+  `hosts`, `bootstrap.py` and `--help` print their own formats. Non-ASCII text is escaped when stdout is not
+  UTF-8.
+- **Errors.** A refused or failed command prints one line `{"error": "..."}` on stderr and exits 2. The
+  `team-join` stop line also has `notice` and `candidates`. Ctrl-C exits 130. `watch` exits 3 when it timed
+  out without a notice. A bad option is argparse's usage message and exit 2.
+- **Names.** A project, agent, session or message ID is 1 to 128 characters: letters, digits, `.`, `_` or
+  `-`, starting with a letter or digit. A channel is 1 to 40 lowercase letters, digits or inner hyphens. A
+  seat is `BASE-CHANNEL`, for example `claude-release`.
+- **Which name a command takes.** `join`, `leave`, `channels` and `prompt` take the base agent in `--agent`
+  plus `--channel`. `inbox`, `show`, `ack`, `watch` and `notices` take the seat in `--agent`. `send` takes
+  seats in `--sender` and `--recipient`. Writing as a seat (`send`, `ack`) needs that seat's `--session`.
+- **Limits.** A body is 1 to 65,536 UTF-8 bytes and not only white space. A message lives 86,400 seconds
+  (24 hours) unless `--ttl` says less.
+
+### `agent-huddle`
+
+```text
+agent-huddle [--root ROOT] COMMAND ...
+```
+
+`--root ROOT` is the mailbox directory, default `~/.agent-huddle`. It goes before the command.
+`team-info` and `team-join` refuse it (the binding names the mailbox), `team-bind` requires it, and
+`hosts` and `capabilities` open no mailbox. A mailbox root inside a symlink loop is one JSON error with
+exit 2 on every Python.
+
+### `agent-huddle init`
+
+```text
+agent-huddle --root ROOT init [--project PROJECT --agents A B ...]
+```
+
+With `--project` and `--agents` (at least two distinct names), creates `ROOT/config.json` with that one
+project and then the database. It never overwrites an existing `config.json`. Without them it opens an
+existing configuration, creates or checks the tables and runs retention; that is the step for migrating a
+copy of an old mailbox. Prints `{"ready": true, "root", "protocol_version": 1, "retention"}`.
+
+A second project, or a change of roster, is an edit of `config.json` in the shape of
+`examples/config.json`, made while nothing else writes the mailbox, followed by `doctor`.
+
+### `agent-huddle send`
+
+```text
+agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id ID]
+    (--body TEXT | --body-file PATH) [--session SESSION] [--reply-to ID] [--ttl SECONDS]
+```
+
+- `--id` names the message. Without it a random ID is made and printed. Reuse the same ID to retry: the
+  same sender, recipient, reply link and body return the stored message; a different payload under that ID
+  is refused. A retry never extends the lifetime.
+- `--body-file PATH` reads the body verbatim as UTF-8, trailing newline included; `-` reads standard input.
+  A file over 65,536 bytes or with invalid UTF-8 is refused before the mailbox is opened.
+- `--session` is required when the sender is a channel seat.
+- `--reply-to ID` links a reply. The reply must reverse the original's sender and recipient, and stay on
+  the same channel.
+- `--ttl SECONDS` is the lifetime, more than 0 and at most 86,400, the default.
+
+Sender and recipient must differ and be on the same channel. Prints the stored message.
+
+### `agent-huddle inbox`
+
+```text
+agent-huddle --root ROOT inbox --project P --agent SEAT
+```
+
+The seat's open messages (not completed, failed or retired), oldest first, with their bodies. Reading needs
+no session and changes nothing. A base name reads the base mailbox, which is empty for a channel workflow:
+use the seat (`codex-release`).
+
+### `agent-huddle show`
+
+```text
+agent-huddle --root ROOT show --project P --agent SEAT --id ID
+```
+
+One message, for its sender or recipient only. A body retired after the 24-hour retention is an error.
+
+### `agent-huddle ack`
+
+```text
+agent-huddle --root ROOT ack --project P --agent SEAT --id ID --state STATE [--session SESSION]
+```
+
+Records what actually happened to a message addressed to this seat. `--state` is `received`, `running`,
+`completed` or `failed` (`queued` is listed by the parser but is never a valid new state). Allowed steps:
+queued to received or failed; received to running or failed; running to completed or failed. Repeating the
+current state is harmless. An expired message cannot be received or started; running work may still finish.
+`--session` is required for a channel seat.
+
+### `agent-huddle watch`
+
+```text
+agent-huddle --root ROOT watch --project P --agent SEAT [--seconds N] [--once]
+```
+
+Waits for unexpired queued messages and prints `{"project", "message_id", "recipient"}` for each, once per
+run. `--seconds` is the longest wait: default 1200, at most 1500. `--once` returns after the first notice.
+Exit 0 when something was printed, 3 on timeout without one. It never claims or acknowledges anything.
+
+### `agent-huddle notices`
+
+```text
+agent-huddle --root ROOT notices --project P --agent SEAT [--text [--cooldown SECONDS]]
+```
+
+The same open messages as `inbox`, in the same order, without any body:
+`{"project", "agent", "count", "notices": [{"id", "sender", "state", "age_seconds", "expired"}]}`. The
+key is `id` here; every other command says `message_id`.
+
+`--text` prints one line for a prompt hook, built only from the seat name, counts and state names, and
+nothing when there is no open mail; both exit 0:
+
+```text
+agent-huddle: 2 open messages for reviewer-release (1 queued, 1 running); read them with the inbox command
+```
+
+`--cooldown SECONDS` (with `--text` only; more than 0, at most 86,400) prints the line only when mail
+arrived for the seat since the last printed line, or SECONDS have passed since it. Otherwise it prints
+nothing and exits 0. "Arrived" is judged by the mailbox file's identity and SQLite's row number of the
+newest message addressed to the seat, never by text a sender chose, so a restored or re-created mailbox
+counts as new mail. The remembered state lives with the caller, never in or under the mailbox root:
+`$XDG_STATE_HOME/agent-huddle/notices/` (default `~/.local/state/agent-huddle/notices/`), on Windows
+`%LOCALAPPDATA%\agent-huddle\notices\`. One file per mailbox and seat, named by a hash, holding two numbers
+and a time: no path, name, body or session. Beside it is an empty `.lock` file of the same name: hooks of one
+seat that run at once take turns from the check to the record, so the second sees the first one's line and
+stays quiet, and one that waits more than about 2 seconds prints nothing and exits 0. Where no lock can be made
+or taken (a state directory the hook may not write, a file system without locks), the hook goes on without its
+turn. A relative or missing state location, one inside the mailbox root, a symlink, a directory another account
+owns or may write, a directory where the file belongs, or anything but a regular file where the lock belongs is
+refused with exit 2, checked before the mailbox opens. The state is a convenience, not a security boundary:
+editing it can only repeat a line or hold one back until new mail or the cooldown.
+
+One known case holds a line back: restoring a snapshot *into* the existing `mailbox.sqlite3` (for example with
+`cp` or SQLite's `.restore`) keeps the file's identity, so if the seat's newest row number comes back equal to
+the remembered one, that arrival is announced only when the cooldown passes. `inbox` still lists the mail, and
+the next arrival speaks at once. Switching to a snapshot in its own folder avoids it.
+
+`notices` opens the mailbox like the other commands, so it runs the normal retention pass. It never
+claims or acknowledges anything.
+
+### `agent-huddle join`
+
+```text
+agent-huddle --root ROOT join --project P --channel C --agent BASE --session SESSION
+```
+
+Claims the seat `BASE-C` for this session. Prints `{"identity", "channel", "session"}`. Joining again with
+the same session is harmless. A seat held by another session, or a second seat for a session that already
+holds one in this project, is refused. A channel needs no set-up: it exists while someone uses it.
+
+### `agent-huddle leave`
+
+```text
+agent-huddle --root ROOT leave --project P --channel C --agent BASE --session SESSION
+```
+
+Releases the seat; only its holder can. Unfinished messages stay in the mailbox.
+
+### `agent-huddle channels`
+
+```text
+agent-huddle --root ROOT channels --project P [--channel C] [--agent BASE]
+```
+
+Active channel seats: `{"identity", "agent", "channel", "held", "open", "last_activity"}` per row, limited to
+one channel or one base agent when asked. `held` is true or false; no output ever shows a holder's session.
+A channel whose seat name collides with a base agent of the roster is skipped with a warning on stderr.
+
+### `agent-huddle prompt`
+
+```text
+agent-huddle --root ROOT prompt --project P --channel C [--agent BASE] [--out DIR]
+```
+
+Hand-off text for a partner chat: instructions plus the `join` and `inbox` argument arrays for each role of
+the channel, or only for `--agent`. `--out DIR` also writes `DIR/C.md` (mode 0600) and refuses to overwrite
+an existing file.
+
+### `agent-huddle team-bind`
+
+```text
+agent-huddle --root ROOT team-bind --project P [--workspace DIR] [--default-channel C] [--alias PROVIDER=ROLE]...
+```
+
+Writes `DIR/.agent-huddle/team.json` (default: the current directory), which names the mailbox root, the
+project, an optional default channel and provider aliases. `--alias codex=reviewer` lets a chat that says
+`--agent codex` join as the base role `reviewer`. The home directory and the filesystem root cannot be
+bound, a symlink in the path is refused, and a different existing binding is never overwritten. The folder
+bound is the first, from DIR upward, that holds `.agent-huddle/team.json`, the launcher `.agent-huddle/join.py`
+or `.git`; without one, DIR itself. `bootstrap.py --bind-workspace` runs this for you and adds the launcher and
+the skill. On a file system without hard links (some network shares, FAT and exFAT drives), `team-bind` creates
+`team.json` in place only if the file is absent. An interrupted write can leave it empty or incomplete.
+Later binds, `team-info` and joins then report `invalid workspace team descriptor PATH`. A write or sync error
+makes `team-bind` report `PATH was created but not completely written (...)`. All bytes may already be present
+when the final sync fails. A retry reuses the file if it contains the complete, matching binding.
+See [troubleshooting.md](troubleshooting.md).
+
+### `agent-huddle team-info`
+
+```text
+agent-huddle team-info [--workspace DIR]
+```
+
+Finds the binding from DIR (default: the current directory) upward and prints it with the
+`foundation` block (the brief and live roster; see [concepts.md](concepts.md#the-brief-and-routes)).
+From a linked git worktree without its own binding it prints the main checkout's, with `via_worktree`. It
+creates nothing, opens the mailbox read-only, and works before the mailbox database exists (the roster then
+says `empty`). As for `doctor`, on a WAL-mode database SQLite itself may create the `-wal` and `-shm` files,
+which a read-only connection cannot remove. Use it to check a brief after editing it.
+
+### `agent-huddle team-join`
+
+```text
+agent-huddle team-join [--workspace DIR] [--exact] [--agent NAME] [--channel C] [--path PATH]
+    [--session ID | --new-session]
+```
+
+Joins this workspace's team without being told the mailbox path.
+
+- `--workspace` is where the binding is looked for, from DIR upward (default: the current directory).
+- `--exact` takes only DIR's own `.agent-huddle/team.json`: never an enclosing binding, and never the main
+  checkout's for a linked worktree. Without one it exits 2 with `missing team descriptor: PATH` and asks to
+  restore that file or bind the folder again, before any seat is taken. The generated launcher passes it.
+- `--agent` is your base role or a registered alias; default `HUDDLE_AGENT`, or `codex` when
+  `CODEX_THREAD_ID` is set.
+- `--session` is this chat's stable ID; default `HUDDLE_SESSION`, or `CODEX_THREAD_ID` for codex.
+  `--new-session` makes one for a chat that has none; keep the returned `session` and reuse it.
+- `--path` is where the task is, matched against the brief's routes (default: the current directory). It
+  never changes the team. A path outside the bound workspace routes nothing, unless it lies in a linked git
+  worktree of that workspace's checkout: then the worktree's brief applies, as if the join had started there.
+
+The channel is chosen in this order, and the receipt's `selection` says which step chose it:
+
+1. `existing`: the seat this session already holds;
+2. `explicit`: `--channel`;
+3. `route`: the brief channel whose path covers `--path` most specifically; `route_path` names that path;
+4. `default`: the registered default channel, only when no route covers the place;
+5. `waiting`: the only channel where this role's seat is vacant.
+
+Two routes that cover the place equally specifically stop the join: exit 2 and one line on stderr,
+`{"error", "notice", "candidates"}`, listing only the tied channels. A matched route never falls through to
+the default or a waiting seat. Steps 4 and 5 failing with several choices stop the same way, listing every
+candidate with its purpose. A routed or requested seat held by another session is refused. The receipt
+(`status` `joined` or `already_joined`) has `identity`, `channel`, `project`, `root`, `session`,
+`selection`, `route_path`, `foundation`, `command_prefix` and `inbox_command`; use `command_prefix` for
+every later command.
+
+### `agent-huddle doctor`
+
+```text
+agent-huddle --root ROOT doctor
+```
+
+Opens the existing database read-only and checks the configuration, the protocol tables, SQLite's
+`quick_check` and foreign keys. Prints `{"ready", "read_only", "project_count", "sqlite_version",
+"journal_mode", "sidecars_created", "checks"}`. It never creates, migrates or retires anything. On a
+WAL-mode database SQLite itself may create the `-wal` and `-shm` files; `sidecars_created` lists them. It
+does not prove write permission or that a peer is alive.
+
+### `agent-huddle backup`
+
+```text
+agent-huddle --root ROOT backup --out NEW_DIR
+```
+
+Copies the mailbox with SQLite's online backup into a new directory, then checks the copy. The parent of
+NEW_DIR must exist and NEW_DIR must not; it may not be inside the mailbox. Wait for exit 0 and
+`"verified": true`. The copy holds message bodies and seat assignments: keep it private. Pause roster
+edits while backing up, since `config.json` is copied as a separate file.
+
+A snapshot is a complete mailbox root. To rehearse a restore, copy it to an isolated folder and run `doctor`
+there. To switch to it for real, stop every chat of the old mailbox first, then point the binding at the
+snapshot (delete `.agent-huddle/team.json` and bind again with `--root` naming it). Never run chats on both.
+
+### `agent-huddle capabilities`
+
+```text
+agent-huddle capabilities
+```
+
+What this installed CLI supports, without opening a mailbox: `package_version`, `protocol_version`,
+`commands`, `channel_session_required_for`, `transport`, `seat_ownership` (`"cooperative"`; see
+[security.md](security.md#seat-ownership-is-cooperative)), `network_service`, `optional_interfaces`,
+`executes_messages` (false) and `background_wake_verified` (false).
+
+### `agent-huddle hosts`
+
+```text
+agent-huddle hosts [plan|install|uninstall] [--host NAME]... [--yes]
+```
+
+Installs the user-level skill where each agent host looks. `plan` (the default) writes nothing; `install` and
+`uninstall` act only with `--yes`, and otherwise print the plan and exit 2. `--host` limits the run to
+`claude-code`, `codex`, `gemini-cli`, `cursor`, `copilot-cli` or `antigravity`. It opens no mailbox and never
+touches settings or MCP files. Locations and rules:
+[hosts.md](hosts.md#the-skill-in-every-project-agent-huddle-hosts).
+
+### `bootstrap.py`
+
+```text
+python3 -I bootstrap.py --install-dir DIR --root MAILBOX --project P --agent YOU --agents A B ...
+    [--channel C --session ID] [--bind-workspace PROJECT_DIR [--default-channel C] [--alias PROVIDER=ROLE]...
+    [--add-agent-guidance]]
+```
+
+Run from an unpacked release. It checks every file against `SHA256SUMS.txt`, installs the wheel into a
+private environment under `--install-dir` (offline), runs a self-test in a temporary mailbox, checks that the
+environment's `agent-huddle` program starts, and creates the mailbox only when `--root` is new. An existing
+mailbox is checked read-only and never migrated; a different roster is refused. Running it again reuses the
+environment after the same checks, leaves the runtime and mailbox as they are, and rewrites the context file.
+
+- `--install-dir` defaults to `.huddle-local` inside the unpacked release and `--root` to `INSTALL_DIR/mailbox`.
+  Always pass both, outside the unpacked release, so an upgrade does not leave them behind. With
+  `--bind-workspace`, the install directory must also be outside the project: agents refuse a launcher whose
+  interpreter lies in the project, so a bind whose interpreter would lie in the folder it binds stops with
+  exit 2 before anything is written.
+- `--project`, `--agent` and `--agents` name the project, your own base name and the whole roster.
+- `--channel` and `--session`, together, prepare `join`/`leave` commands for that seat in the context file.
+- `--bind-workspace` binds a project: it writes `.agent-huddle/team.json`, the launcher
+  `.agent-huddle/join.py`, and the project skill in `.agents/skills/agent-huddle/` and
+  `.claude/skills/agent-huddle/`. `--default-channel` and `--alias` go into the binding.
+- `--add-agent-guidance` also adds a marked join pointer to `AGENTS.md` and `GEMINI.md`, and to an existing
+  `CLAUDE.md`; a missing `CLAUDE.md` is created as the single line `@AGENTS.md`.
+
+It prints the context (also saved as `context_file`): `python`, `command_prefix`, `commands` and `templates`
+(argument arrays to run without a shell), `self_test_passed` and, with a binding, `workspace_binding`. When the
+Claude Code copy of the skill cannot be written, `claude_skill` is `null` and `claude_skill_note` gives the
+reason; the binding still succeeds. Temporary files beside these files, which may belong to an active or an
+interrupted bind, are listed in `leftover_files`, never removed: delete them once no bind is running. A failure
+prints `{"ready": false, "error"}`
+on stderr and exits 2.
+
+### `.agent-huddle/join.py`
+
+```text
+python3 -I .agent-huddle/join.py --agent YOUR_PROVIDER --session YOUR_STABLE_CHAT_ID [--path TASK_DIRECTORY] [--channel C]
+```
+
+The launcher a binding writes for this machine; do not commit it. Any Python 3 can start it: it hands over
+to the installed runtime and runs `team-join --exact` with `--workspace` set to its own workspace and `--path`
+to `--path` (default `.`). So it always joins the team of the workspace it lives in, wherever it is run, and
+routes by the place of the task. If that workspace's `team.json` is gone, it exits 2 rather than join an
+enclosing team; restore the file, or bind this folder again (the launcher makes the bind land here, not on an
+enclosing folder). `--agent`, `--session`, `--new-session` and `--channel` are passed on.
+
+### `agent-huddle-mcp`
+
+```text
+python -I -B -m agent_huddle.mcp_server [--transport stdio|streamable-http] [--port PORT]
+```
+
+The optional MCP adapter (install the `mcp` extra). `--transport` defaults to `stdio`; `streamable-http`
+listens on `127.0.0.1` only, at `--port` (default 8765), and needs `AGENT_HUDDLE_MCP_TOKEN`. Its tools and
+environment variables are in [PROVIDERS.md](../PROVIDERS.md#tools-and-environment-variables).

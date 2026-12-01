@@ -1,0 +1,16 @@
+{
+  "name": "agent-huddle",
+  "owner": {
+    "name": "heman4t"
+  },
+  "metadata": {
+    "description": "Agent Huddle: a local, offline mailbox where AI coding chats coordinate through named channels."
+  },
+  "plugins": [
+    {
+      "name": "agent-huddle",
+      "source": "plugins/agent-huddle",
+      "description": "Join and use a local, offline Agent Huddle: a mailbox where AI coding chats on one machine coordinate through named channels."
+    }
+  ]
+}

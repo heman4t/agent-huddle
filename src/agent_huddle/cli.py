@@ -13,11 +13,11 @@ import sys
 import time
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
-from .channels import ChannelStore, ProtocolError, channel_seats, parse_seat, prompt, roster
+from .channels import MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting, parse_seat, prompt, roster
 from .diagnostics import _schema
 
 TRANSITIONS = {
@@ -89,13 +89,17 @@ class Mailbox(ChannelStore):
         os.umask(0o077)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(root / "mailbox.sqlite3", timeout=30)
-        self.db.execute("PRAGMA foreign_keys = ON")
-        self.db.execute("PRAGMA synchronous = FULL")
-        self.db.execute("PRAGMA secure_delete = ON")
-        # One transaction: an incompatible existing store is refused before anything is created.
-        with self.transaction():
-            self._create_and_check_schema()
-        self.retention = self.retire_finished()
+        try:
+            self.db.execute("PRAGMA foreign_keys = ON")
+            self.db.execute("PRAGMA synchronous = FULL")
+            self.db.execute("PRAGMA secure_delete = ON")
+            # One transaction: an incompatible existing store is refused before anything is created.
+            with self.transaction():
+                self._create_and_check_schema()
+            self.retention = self.retire_finished()
+        except BaseException:
+            self.db.close()  # a refused store leaves no connection behind for the caller to leak
+            raise
 
     def _create_and_check_schema(self) -> None:
         self.db.execute("""CREATE TABLE IF NOT EXISTS messages (
@@ -192,7 +196,9 @@ class Mailbox(ChannelStore):
         if parse_seat(agents, args.sender)[1] != parse_seat(agents, args.recipient)[1]:
             raise ProtocolError("sender and recipient must be on the same channel, including replies")
         validate_id(args.id)
-        positive_bound(args.ttl, 86400, "ttl")
+        # The one place the default lives: every client that omits a lifetime gets the maximum.
+        ttl = 86400 if args.ttl is None else args.ttl
+        positive_bound(ttl, 86400, "ttl")
         if not args.body.strip() or len(args.body.encode("utf-8")) > 65536:
             raise ProtocolError("body must contain text and be at most 65536 bytes")
         if args.sender == args.recipient:
@@ -220,7 +226,7 @@ class Mailbox(ChannelStore):
                     raise ProtocolError("reply must reverse original participants")
             now = time.time()
             message = Message(args.project, args.id, args.sender, args.recipient,
-                              args.reply_to, args.body, now, now + args.ttl, "queued", now)
+                              args.reply_to, args.body, now, now + ttl, "queued", now)
             self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             tuple(asdict(message).values()))
             return message
@@ -240,6 +246,20 @@ class Mailbox(ChannelStore):
         return [{"id": m.message_id, "sender": m.sender, "state": m.state,
                  "age_seconds": max(0, math.floor(now - m.created_at)), "expired": now >= m.expires_at}
                 for m in self.inbox(project, agent)]
+
+    def newest_arrival(self, project: str, agent: str) -> int:
+        """Store-assigned rowid of the newest message ever addressed to the seat, 0 without one.
+
+        Rows are never deleted (retirement only empties a body), so within one database this changes
+        only when mail arrives, never when it finishes: "new mail" is judged by the store, never by
+        sender-supplied text or times. A restored or re-created store starts again; callers pair this
+        with the database file's identity.
+        """
+        validate_route(self.routes, project, agent)
+        return self.db.execute(
+            "SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE project = ? AND recipient = ?",
+            (project, agent),
+        ).fetchone()[0]
 
     def notices(self, project: str, agent: str) -> list[Notice]:
         validate_route(self.routes, project, agent)
@@ -383,12 +403,13 @@ def unique_object(pairs: list[tuple[str, object]]) -> dict:
 
 def load_configuration(root: Path) -> dict[str, frozenset[str]]:
     path = root / "config.json"
+    data = path.read_bytes()
+    if nesting(data) > MAX_NESTING:
+        raise ProtocolError("invalid config JSON: nested too deeply")
     try:
-        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
     except json.JSONDecodeError as error:
         raise ProtocolError(f"invalid config JSON: {error}") from error
-    except RecursionError:
-        raise ProtocolError("invalid config JSON: nested too deeply") from None
     return configuration_routes(value)
 
 
@@ -419,7 +440,7 @@ def parser() -> argparse.ArgumentParser:
     body.add_argument("--body-file", help="read the body verbatim as UTF-8 from PATH, or '-' for standard input")
     send.add_argument("--session", help="holding session for a channel seat")
     send.add_argument("--reply-to")
-    send.add_argument("--ttl", type=float, default=3600)
+    send.add_argument("--ttl", type=float, help="seconds until the message expires (default and maximum: 86400)")
     for name in ("inbox", "show", "ack", "watch", "notices"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=True)
@@ -434,6 +455,8 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--once", action="store_true")
         if name == "notices":
             sub.add_argument("--text", action="store_true", help="one plain line for a prompt hook; nothing without mail")
+            sub.add_argument("--cooldown", type=float, metavar="SECONDS",
+                             help="with --text: repeat the line only for new mail or after SECONDS (at most 86400)")
     for name in ("join", "leave", "channels", "prompt"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=True)
@@ -453,12 +476,21 @@ def parser() -> argparse.ArgumentParser:
         elif name == "team-join":
             team.add_argument("--agent", help="your base agent or registered provider alias (or HUDDLE_AGENT)")
             team.add_argument("--channel", help="choose a specific assigned channel")
+            team.add_argument("--path", type=Path, default=Path.cwd(),
+                              help="where you are working, matched against the brief's channel paths (default: current directory)")
+            team.add_argument("--exact", action="store_true",
+                              help="--workspace itself must hold .agent-huddle/team.json; never use an enclosing or "
+                              "main-checkout binding (the generated launcher passes this)")
             group = team.add_mutually_exclusive_group()
             group.add_argument("--session", help="stable chat ID (or HUDDLE_SESSION)")
             group.add_argument("--new-session", action="store_true", help="first join for a chat without a stable host ID; keep returned ID")
     commands.add_parser("doctor", help="inspect the existing store without modifying it")
     commands.add_parser("backup", help="snapshot and validate the existing store").add_argument("--out", required=True, type=Path)
     commands.add_parser("capabilities", help="describe supported commands without opening a store")
+    hosts = commands.add_parser("hosts", help="plan, install or uninstall the user-level skill for agent hosts; opens no store")
+    hosts.add_argument("action", nargs="?", choices=("plan", "install", "uninstall"), default="plan")
+    hosts.add_argument("--host", action="append", metavar="NAME", help="only this host; repeat for several (default: every known host)")
+    hosts.add_argument("--yes", action="store_true", help="carry out install or uninstall after reviewing its plan")
     cli.set_defaults(command_names=tuple(sorted(commands.choices)))
     return cli
 
@@ -470,9 +502,12 @@ def main() -> int:
             raise ProtocolError("team discovery selects the bound root; omit --root")
         if args.command == "team-info":
             from .discovery import discover
-            emit(discover(args.workspace))
+            from .foundation import team_foundation
+            registration = discover(args.workspace, store=False)  # it only looks: a store not made yet is no error
+            emit({**registration, "foundation": team_foundation(registration)})
             return 0
-        from .team import team_join
+        from .foundation import NOTICE
+        from .team import ChannelChoice, team_join
         host_thread = os.environ.get("CODEX_THREAD_ID")
         agent = args.agent or os.environ.get("HUDDLE_AGENT") or ("codex" if host_thread else None)
         if not agent:
@@ -481,7 +516,11 @@ def main() -> int:
                    or (host_thread if agent == "codex" else None))
         if not session:
             raise ProtocolError("pass a stable chat ID with --session, or use --new-session on this chat's first join")
-        result = team_join(args.workspace, agent, session, args.channel)
+        try:
+            result = team_join(args.workspace, agent, session, args.channel, path=args.path, exact=args.exact)
+        except ChannelChoice as stop:  # entrypoint's one error line, with the listing as rows instead of escaped text
+            print(json.dumps({"error": stop.problem, "notice": NOTICE, "candidates": stop.candidates}), file=sys.stderr)
+            return 2
         # Provide usable argv even for the installation-free source launcher.
         launcher = Path(sys.argv[0]).resolve()
         prefix = ([sys.executable, "-I", str(launcher)] if launcher.name == "huddle.py" else
@@ -503,11 +542,22 @@ def main() -> int:
             aliases[key] = value
         emit(bind(args.workspace, args.root, args.project, args.default_channel, aliases))
         return 0
-    args.root = (args.root if args.root is not None else Path.home() / ".agent-huddle").expanduser().resolve()
+    if args.command == "hosts":  # Host skill directories only: no mailbox root is resolved, read or created.
+        from .hosts import run
+        result, unfinished = run(Path.home(), args.action, args.host, args.yes)
+        emit(result)
+        if unfinished:
+            raise ProtocolError(unfinished)
+        return 0
+    # os.path.realpath, as Path.resolve() is from Python 3.13: until then resolve() raised RuntimeError for a symlink
+    # loop, which escaped the one-line JSON error. A loop now fails at first use with an OSError on every version.
+    args.root = Path(os.path.realpath((args.root if args.root is not None else Path.home() / ".agent-huddle").expanduser()))
     if args.command == "capabilities":
         from . import __version__
         emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,
               "channel_session_required_for": ["send", "ack"], "transport": "local-sqlite",
+              # Any process of the same OS account can read the store, so a session is a label, not a secret.
+              "seat_ownership": "cooperative",
               "network_service": False,
               "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
                                               "transports": ["stdio", "streamable-http-loopback"]}}, "executes_messages": False, "background_wake_verified": False})
@@ -531,6 +581,12 @@ def main() -> int:
     # An unreadable, oversized or non-UTF-8 body never opens the mailbox; send itself rejects a blank one.
     if args.command == "send" and args.body_file is not None:
         args.body = read_body(args.body_file)
+    if args.command == "notices" and args.cooldown is not None:
+        if not args.text:
+            raise ProtocolError("--cooldown requires --text")
+        positive_bound(args.cooldown, 86400, "cooldown")
+        from .notice_state import state_file
+        args.state = state_file(args.root, args.project, args.agent)
     mailbox = Mailbox(args.root, routes)
     try:
         if args.command == "init":
@@ -552,15 +608,30 @@ def main() -> int:
         elif args.command == "inbox":
             emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])
         elif args.command == "notices":
+            from .notice_state import due, record, turn
+            # Marker first: a message arriving before the listing is counted now and announced again next time.
+            marker = None
+            if args.cooldown is not None:  # The file's identity too: a store restored at the same path is new.
+                store = os.stat(args.root / "mailbox.sqlite3")
+                marker = [store.st_dev, store.st_ino, mailbox.newest_arrival(args.project, args.agent)]
             notices = mailbox.inbox_notices(args.project, args.agent)
             if not args.text:
                 emit({"project": args.project, "agent": args.agent, "count": len(notices), "notices": notices})
-            elif notices:  # Only our own words and validated identifiers: no sender-supplied text.
-                counts = Counter(notice["state"] for notice in notices)
-                states = ", ".join(f"{counts[state]} {state}" for state in TRANSITIONS if counts[state])
-                one = len(notices) == 1
-                print(f"agent-huddle: {len(notices)} open message{'' if one else 's'} for {args.agent} ({states});"
-                      f" read {'it' if one else 'them'} with the inbox command", flush=True)
+            elif notices:
+                # Check, print and record in one turn per seat, so an overlapping hook reads this one's record.
+                # Not given the turn in time: another hook is announcing for this seat, so say nothing. Where no
+                # lock can be had at all (a read-only state, no locks on its file system), due() decides alone.
+                with (nullcontext(True) if marker is None else turn(args.state)) as mine:
+                    now = time.time()  # after any wait: an earlier time would read the record as a clock gone back
+                    if mine and (marker is None or due(args.state, marker, args.cooldown, now)):
+                        # Only our own words and validated identifiers: no sender-supplied text.
+                        counts = Counter(notice["state"] for notice in notices)
+                        states = ", ".join(f"{counts[state]} {state}" for state in TRANSITIONS if counts[state])
+                        one = len(notices) == 1
+                        print(f"agent-huddle: {len(notices)} open message{'' if one else 's'} for {args.agent}"
+                              f" ({states}); read {'it' if one else 'them'} with the inbox command", flush=True)
+                        if marker is not None:  # After printing: if remembering fails, the line was still said.
+                            record(args.state, marker, now)
         elif args.command == "show":
             emit(mailbox.show(args.project, args.agent, args.id).payload())
         elif args.command == "ack":

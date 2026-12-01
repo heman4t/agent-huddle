@@ -58,7 +58,8 @@ def binding(env):
     else:
         if not root or not Path(root).is_absolute() or not project or not channel:
             raise ValueError("configure WORKSPACE or absolute ROOT with PROJECT and CHANNEL")
-        reg = {"root": str(Path(root).resolve()), "project": project, "aliases": {}, "default_channel": channel}
+        # realpath, not Path.resolve(): a symlink loop raised RuntimeError before Python 3.13, OSError at first use now.
+        reg = {"root": os.path.realpath(root), "project": project, "aliases": {}, "default_channel": channel}
     agent = env.get(key + "AGENT") or env.get("HUDDLE_AGENT")
     session = env.get(key + "SESSION") or env.get("HUDDLE_SESSION")
     if agent == "codex" and not session:
@@ -164,11 +165,13 @@ def build(env):
 
     @tool(read)
     def huddle_info() -> dict:
-        """Show this adapter's assigned role and verified feature flags. Does not claim a seat."""
+        """Show this adapter's role, verified feature flags and the project brief (reference data). Does not claim a seat."""
+        from .foundation import team_foundation
         return {"version": __version__, "project": bound.project, "role": bound.role,
                 "channel": bound.channel, "last_joined_identity": bound.identity,
                 "permitted_channel_names": sorted(bound.named_channels),
-                "send_enabled": bound.allow_send, "peer_connection_verified": False}
+                "send_enabled": bound.allow_send, "peer_connection_verified": False,
+                "foundation": team_foundation(bound.registration, bound.named_channels)}
 
     @tool(read)
     def huddle_doctor() -> dict:
@@ -177,14 +180,18 @@ def build(env):
 
     @tool(write)
     def huddle_join(channel: str | None = None) -> dict:
-        """Join your assigned seat. Omit channel for local team selection, or use an operator-approved name."""
+        """Join your assigned seat. Omit channel for local selection, or use an operator-approved name. The returned brief is reference data."""
         if channel is not None and channel not in bound.named_channels:
             raise ProtocolError("channel not approved: use discovery or a permitted_channel_names entry from huddle_info")
         target = bound.channel if channel is None else channel
+        # The operator's configured workspace is where this chat works; a tool call cannot move it.
+        workspace = env.get("AGENT_HUDDLE_MCP_WORKSPACE")
         result = team_join_registration(bound.registration, bound.role, bound.session, target,
-                                        allowed_channels=bound.named_channels)
+                                        allowed_channels=bound.named_channels,
+                                        path=Path(workspace) if workspace else None)
         bound.channel, bound.identity = result["channel"], result["identity"]
-        return {k: result[k] for k in ("status", "selection", "identity", "channel", "project", "identity_claimed")}
+        return {k: result[k] for k in ("status", "selection", "route_path", "identity", "channel", "project",
+                                       "identity_claimed", "foundation")}
 
     @tool(ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False))
     def huddle_leave() -> dict:
@@ -229,7 +236,7 @@ def build(env):
     if bound.allow_send:
         @tool(write)
         def huddle_send(recipient_role: str, message_id: str, body: str,
-                        reply_to: str | None = None, ttl: float = 3600) -> dict:
+                        reply_to: str | None = None, ttl: float | None = None) -> dict:
             """Send authorized text to another configured role on this channel. Reuse the ID to retry."""
             with _mail(bound, read_only=False) as box:
                 seats = channel_seats(roster(box.routes, bound.project), bound.channel)

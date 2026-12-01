@@ -1,5 +1,5 @@
 """Exercise a live SQLite writer and a fresh, independently usable snapshot."""
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -10,6 +10,24 @@ from unittest.mock import patch
 
 from agent_huddle import snapshot
 from agent_huddle.cli import Mailbox, load_configuration
+
+
+def lenient(query):
+    """A Path query as Python 3.14 has it: False for any OSError, not only for a missing file."""
+    def answer(path, *args, **kwargs):
+        try:
+            return query(path, *args, **kwargs)
+        except OSError:
+            return False
+    return answer
+
+
+@contextmanager
+def pathlib_from_314():
+    with ExitStack() as stack:
+        for name in ("exists", "is_dir", "is_file", "is_symlink"):
+            stack.enter_context(patch.object(Path, name, lenient(getattr(Path, name))))
+        yield
 
 
 class BackupTests(unittest.TestCase):
@@ -127,6 +145,20 @@ class BackupTests(unittest.TestCase):
             snapshot.backup(self.root, second)
         self.assertFalse(second.exists())
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["config.json", "mailbox.sqlite3"])
+
+    def test_a_destination_that_cannot_be_examined_is_the_error_on_every_python(self):
+        # From Python 3.14 Path.is_symlink() answers False for a permission error, so the run went on to the source.
+        if os.name != "posix" or os.geteuid() == 0:
+            self.skipTest("an unsearchable directory needs a non-root POSIX account")
+        self.source_db.unlink()
+        locked = self.base / "locked"
+        locked.mkdir()
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o700)
+        for emulate in (nullcontext, pathlib_from_314):
+            with self.subTest(emulate=emulate.__name__), emulate():
+                with self.assertRaises(PermissionError):
+                    snapshot.backup(self.root, locked / "snapshot")
 
     def test_absent_source_database_does_not_get_created(self):
         self.source_db.unlink()

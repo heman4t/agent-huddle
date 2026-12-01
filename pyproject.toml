@@ -4,13 +4,30 @@ build-backend = "uv_build"
 
 [project]
 name = "agent-huddle"
-version = "0.4.0"
-description = "Offline SQLite mailboxes and session-owned channel seats for local agents"
+version = "0.5.0"
+description = "A local mailbox that lets AI coding chats on one computer pass work to each other through channels and seats"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = [
+    "ai-agents",
+    "coding-agents",
+    "multi-agent",
+    "coordination",
+    "mailbox",
+    "sqlite",
+    "mcp",
+    "claude-code",
+    "codex",
+]
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/heman4t/agent-huddle"
+Documentation = "https://github.com/heman4t/agent-huddle/tree/main/docs"
+Changelog = "https://github.com/heman4t/agent-huddle/blob/main/CHANGELOG.md"
+Issues = "https://github.com/heman4t/agent-huddle/issues"
 
 [project.optional-dependencies]
 mcp = ["mcp>=2.3.0,<2.4"]
@@ -24,7 +41,11 @@ source-include = [
     "huddle.py",
     "tests/test_*.py",
     "examples/config.json",
+    "examples/brief.json",
     "examples/provider-mcp.json",
+    "INSTALL.md",
+    "CHANGELOG.md",
+    "docs/*.md",
     "PROVIDERS.md",
     "NOTICE.md",
     "bootstrap.py",
@@ -35,4 +56,11 @@ source-include = [
     "DEVELOPING.md",
     "bundle.py",
     ".agents/skills/agent-huddle/SKILL.md",
+    ".claude-plugin/marketplace.json",
+    ".cursor-plugin/marketplace.json",
+    "plugins/agent-huddle/.claude-plugin/plugin.json",
+    "plugins/agent-huddle/plugin.json",
+    "plugins/agent-huddle/.antigravity-plugin/plugin.json",
+    "plugins/agent-huddle/gemini-extension.json",
+    "plugins/agent-huddle/skills/agent-huddle/SKILL.md",
 ]
