@@ -245,10 +245,9 @@ def build(env):
                 seats = channel_seats(roster(box.routes, bound.project), bound.channel)
                 if recipient_role not in seats:
                     raise ProtocolError("unknown recipient role for this channel")
-                message = box.send(argparse.Namespace(project=bound.project, sender=bound.identity,
+                message, holding = box.send(argparse.Namespace(project=bound.project, sender=bound.identity,
                     recipient=seats[recipient_role], id=message_id, body=body, reply_to=reply_to,
                     ttl=ttl, session=bound.session, complete=complete))
-                holding = box.seat_holding(bound.project, message.recipient)
             return {"message_id": message.message_id, "state": message.state, "recipient": message.recipient,
                     "recipient_seat": holding}
     return server

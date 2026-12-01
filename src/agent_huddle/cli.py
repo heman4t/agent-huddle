@@ -190,7 +190,8 @@ class Mailbox(ChannelStore):
             raise ProtocolError("message not found")
         return Message(*row)
 
-    def send(self, args: argparse.Namespace) -> Message:
+    def send(self, args: argparse.Namespace) -> tuple[Message, str]:
+        """The stored message and its recipient's seat_holding, read in the same write transaction."""
         validate_route(self.routes, args.project, args.sender, args.recipient)
         agents = self.routes[args.project]
         if parse_seat(agents, args.sender)[1] != parse_seat(agents, args.recipient)[1]:
@@ -234,7 +235,7 @@ class Mailbox(ChannelStore):
                     raise ProtocolError("duplicate id has different payload")
                 if complete:
                     self._complete(existing, time.time(), new=False)
-                return existing
+                return existing, self.seat_holding(args.project, existing.recipient)
             if args.reply_to is not None:
                 original = self.get(args.project, args.reply_to)
                 if (args.sender, args.recipient) != (original.recipient, original.sender):
@@ -246,7 +247,7 @@ class Mailbox(ChannelStore):
                             tuple(asdict(message).values()))
             if complete:  # A refusal rolls the reply back with it: both happen, or neither.
                 self._complete(message, now, new=True)
-            return message
+            return message, self.seat_holding(args.project, message.recipient)
 
     def inbox(self, project: str, agent: str) -> list[Message]:
         validate_route(self.routes, project, agent)
@@ -650,8 +651,8 @@ def main() -> int:
         elif args.command == "send":
             if args.id is None:  # An explicit empty --id is a validation error, not a fresh id.
                 args.id = str(uuid.uuid4())
-            message = mailbox.send(args)
-            emit({**message.payload(), "recipient_seat": mailbox.seat_holding(args.project, message.recipient)})
+            message, seat = mailbox.send(args)
+            emit({**message.payload(), "recipient_seat": seat})
         elif args.command in ("join", "leave"):
             emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
         elif args.command == "channels":

@@ -282,8 +282,8 @@ class HuddleTests(unittest.TestCase):
         from agent_huddle.cli import Mailbox, load_configuration
         box = Mailbox(self.root, load_configuration(self.root))
         try:
-            message = box.send(argparse.Namespace(project="demo", sender="codex", recipient="claude", id="direct",
-                                                  body="hello", reply_to=None, ttl=None, session=None))
+            message, _ = box.send(argparse.Namespace(project="demo", sender="codex", recipient="claude", id="direct",
+                                                     body="hello", reply_to=None, ttl=None, session=None))
         finally:
             box.close()
         self.assertAlmostEqual(message.expires_at - message.created_at, 86400, places=3)
