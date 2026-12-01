@@ -1,6 +1,7 @@
 """Local, read-only discovery of an explicitly bound workspace; no global registry."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -22,6 +23,10 @@ _MAX_POINTER = 4096
 _MAX_CONFIG = 64 * 1024
 _HEADER = re.compile(r'\[([A-Za-z0-9.-]+)(\s+"(?:[^"\\]|\\.)*")?\][ \t]*(?:[#;].*)?')
 _BARE = re.compile(r"bare(?:[ \t]*=[ \t]*(true|yes|on|1|false|no|off|0))?[ \t]*(?:[#;].*)?", re.I | re.A)
+# What os.link raises where the file system has no hard links. The same set as NO_HARD_LINKS in bootstrap.py, which
+# explains each errno; keep the two copies identical (bootstrap cannot import this package).
+_NO_HARD_LINKS = frozenset(getattr(errno, name) for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EMLINK", "ENOSYS")
+                           if hasattr(errno, name))
 
 
 def _mode(path: Path, follow: bool = False) -> int:
@@ -252,9 +257,12 @@ def _read(team_file: Path) -> dict:
         raise ProtocolError("workspace descriptor exceeds 64 KiB")
     if nesting(data) > MAX_NESTING:
         raise ProtocolError("workspace descriptor is nested too deeply")
-    obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+    try:  # Named, as a bind killed while it created team.json in place (no hard links) leaves part of one.
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+    except ValueError as error:
+        raise ProtocolError(f"invalid workspace team descriptor {team_file}: {error}") from error
     if not isinstance(obj, dict) or set(obj) != _KEYS or type(obj["version"]) != int or obj["version"] != 1:
-        raise ProtocolError("invalid workspace team descriptor: expected version 1 and its exact fields")
+        raise ProtocolError(f"invalid workspace team descriptor {team_file}: expected version 1 and its exact fields")
     return obj
 
 
@@ -321,16 +329,21 @@ def _marker(directory: Path) -> Path:
     return team_file
 
 
-def discover(workspace: Path, *, store: bool = True) -> dict:
+def discover(workspace: Path, *, store: bool = True, exact: bool = False) -> dict:
     """Stop at the closest descriptor even if broken; never silently pick a parent.
 
-    store=False accepts a binding whose mailbox database does not exist yet, for a caller that only looks."""
+    store=False accepts a binding whose mailbox database does not exist yet, for a caller that only looks.
+    exact=True reads only workspace's own descriptor, as a launcher must: it never climbs to an enclosing binding
+    or uses a linked worktree's main checkout, so a launcher whose team.json is gone joins nothing."""
     start = None
     for directory, boundary in _scope(workspace):
         start = start or directory
         team_file = _marker(directory)
         if _mode(team_file):
             return _resolve(team_file, _read(team_file), store)
+        if exact:  # the launcher beside it makes workspace_root() land that rebind here, not on an enclosing folder
+            raise ProtocolError(f"missing team descriptor: {team_file}; only this workspace's own binding is used: "
+                                "restore it if it was moved or deleted, or ask the owner to bind this folder again")
         # A fresh linked worktree lacks the untracked .agent-huddle/; without its own, use its main checkout's.
         linked = linked_worktree(directory) if boundary else None
         if linked is not None:
@@ -355,16 +368,23 @@ def workspace_root(workspace: Path) -> Path:
     directory = scope[0][0]
     for candidate, git_boundary in scope:
         marker = candidate / _TEAM
-        if stat.S_ISLNK(_mode(marker.parent)) or stat.S_ISLNK(_mode(marker)):
+        folder = _mode(marker.parent)
+        if stat.S_ISLNK(folder) or stat.S_ISLNK(_mode(marker)):
             raise ProtocolError(f"symlink team descriptor: {marker}")
-        if _mode(marker) or git_boundary:
+        # The launcher an earlier bind left marks its folder even with team.json gone, so the rebind its stop asks
+        # for lands here rather than on an enclosing binding or repository.
+        launcher = stat.S_ISDIR(folder) and stat.S_ISREG(_mode(marker.parent / "join.py"))
+        if launcher:
+            _owned(marker.parent, "workspace marker directory")
+        if _mode(marker) or launcher or git_boundary:
             directory = candidate
             break
     return directory
 
 
 def bind(workspace: Path, root: Path, project: str, default_channel: str | None, aliases: dict[str, str]) -> dict:
-    """Publish a complete descriptor once; concurrent binders cannot overwrite it."""
+    """Publish a complete descriptor once (without hard links, one a killed run may leave partial); concurrent binders
+    cannot overwrite it."""
     directory = workspace_root(workspace)
     team_file = directory / _TEAM
     actual = _plain(root)
@@ -392,10 +412,24 @@ def bind(workspace: Path, root: Path, project: str, default_channel: str | None,
             out.write(payload)
             out.flush()
             os.fsync(out.fileno())
-        try:
-            os.link(name, team_file)
+        try:  # os.link, or os.rename on Windows, as bootstrap's publish_new(): neither ever replaces a file.
+            (os.rename if os.name == "nt" else os.link)(name, team_file)
+            return resolved
         except FileExistsError:
             return existing()
+        except OSError as error:
+            if os.name == "nt" or error.errno not in _NO_HARD_LINKS:
+                raise
     finally:
         Path(name).unlink(missing_ok=True)
+    # No hard links (some network shares, FAT, exFAT): create it exclusively, never over a file. A run killed while it
+    # writes leaves part of one, which the next discover() or bind() reports as an invalid descriptor by its path.
+    try:
+        fd = os.open(team_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    except FileExistsError:
+        return existing()
+    with os.fdopen(fd, "wb") as out:
+        out.write(payload)
+        out.flush()
+        os.fsync(out.fileno())
     return resolved

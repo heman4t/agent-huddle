@@ -1,7 +1,8 @@
 """Workspace discovery tests use independent synthetic projects and disposable mail."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -281,6 +282,80 @@ class DiscoveryTests(unittest.TestCase):
         before = self.marker.read_bytes()
         self.assertEqual(select(winner),winner)
         self.assertEqual(self.marker.read_bytes(),before)
+
+    @unittest.skipIf(os.name == 'nt', 'Windows publishes by rename, which needs no hard link')
+    def test_without_hard_links_a_first_bind_creates_the_descriptor_in_place_never_over_a_file(self):
+        # Some network shares, FAT and exFAT refuse os.link. team-bind then creates team.json exclusively, whole and
+        # 0600; a binding the owner saves there just before is kept byte for byte and refused as a different one.
+        from agent_huddle.cli import entrypoint
+        self.bind()
+        linked = self.marker.read_bytes()
+        theirs = json.dumps({'version': 1, 'root': '.mail', 'project': 'demo', 'default_channel': None,
+                             'aliases': {}}).encode()
+        argv = ['agent-huddle', '--root', str(self.mail), 'team-bind', '--workspace', str(self.sub),
+                '--project', 'demo', '--default-channel', 'build', '--alias', 'codex=planner']
+        for code, saved in ((errno.ENOTSUP, None), (errno.EPERM, None), (errno.ENOTSUP, theirs), (errno.EIO, None)):
+            with self.subTest(errno=errno.errorcode[code], saved=saved is not None):
+                shutil.rmtree(self.marker.parent)
+
+                def refused(source, destination, *args, code=code, saved=saved, **kwargs):
+                    if saved is not None:  # The owner saves a binding of their own just before publication.
+                        Path(destination).write_bytes(saved)
+                    raise OSError(code, os.strerror(code))
+
+                with patch('agent_huddle.discovery.os.link', refused), patch('sys.argv', argv), \
+                        redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    status = entrypoint()
+                if code == errno.EIO:  # Any other failure is not a missing hard link: it stops, and nothing is left.
+                    self.assertEqual(status, 2)
+                    self.assertEqual(json.loads(err.getvalue()), {'error': str(OSError(code, os.strerror(code)))})
+                    self.assertEqual(list(self.marker.parent.iterdir()), [])
+                    continue
+                self.assertEqual(sorted(path.name for path in self.marker.parent.iterdir()), ['team.json'])
+                if saved is not None:
+                    self.assertEqual(status, 2)
+                    self.assertIn('a different team binding already exists here', json.loads(err.getvalue())['error'])
+                    self.assertEqual(self.marker.read_bytes(), saved)
+                    continue
+                self.assertEqual(status, 0, err.getvalue())
+                self.assertEqual(self.marker.read_bytes(), linked)
+                self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(out.getvalue()), self.discover())
+
+    @unittest.skipIf(os.name == 'nt', 'Windows publishes by rename, which needs no hard link')
+    def test_a_descriptor_a_killed_run_left_partial_is_reported_as_invalid_by_its_path(self):
+        # Created in place where there are no hard links, team.json is partial when the run is killed while it writes.
+        # The next discovery or bind stops on it, names it, and leaves it as it is.
+        self.bind()
+        complete = self.marker.read_bytes()
+        self.marker.unlink()
+        fdopen = os.fdopen
+
+        class Killed(io.BufferedWriter):
+            def write(self, data):
+                super().write(data[:len(data) // 2])
+                self.flush()
+                raise KeyboardInterrupt
+
+        def opened(fd, mode):  # The staged copy is written whole; the descriptor created in place is killed.
+            in_place = os.path.lexists(self.marker) and os.path.samestat(os.fstat(fd), os.stat(self.marker))
+            return Killed(io.FileIO(fd, 'w')) if in_place else fdopen(fd, mode)
+
+        with patch('agent_huddle.discovery.os.link', side_effect=OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))), \
+                patch('agent_huddle.discovery.os.fdopen', opened), self.assertRaises(KeyboardInterrupt):
+            self.bind()
+        self.assertEqual(sorted(path.name for path in self.marker.parent.iterdir()), ['team.json'])
+        partial = self.marker.read_bytes()
+        self.assertEqual(partial, complete[:len(complete) // 2])
+        for left in (partial, b''):  # b'': killed before it wrote anything
+            self.marker.write_bytes(left)
+            for step in (self.discover, self.bind):
+                with self.subTest(size=len(left), step=step.__name__):
+                    with self.assertRaises(ValueError) as raised:
+                        step()
+                    self.assertTrue(str(raised.exception).startswith(
+                        f'invalid workspace team descriptor {self.marker}: '), raised.exception)
+                    self.assertEqual(self.marker.read_bytes(), left)
 
     def test_unknown_worktree_and_duplicate_key_descriptor_are_rejected(self):
         with self.assertRaisesRegex(ValueError,'bind'):
@@ -573,6 +648,80 @@ class DiscoveryTests(unittest.TestCase):
         own = self.bind(workspace=lane / 'src', default_channel='lane')
         self.assertEqual(own['team_file'], str(lane / '.agent-huddle' / 'team.json'))
         self.assertEqual(self.discover(lane / 'src'), own)
+
+    def test_exact_discovery_reads_only_the_workspaces_own_descriptor(self):
+        # What a launcher asks for: never an enclosing binding and never a linked worktree's main checkout.
+        from agent_huddle.discovery import discover
+        result = self.bind()
+        self.assertEqual(discover(self.project, exact=True), result)
+        lane, _ = self.worktree()
+        self.assertEqual(self.discover(lane)['via_worktree'], str(lane))  # without exact, as before
+        for start in (self.sub, lane, lane / 'src'):
+            with self.subTest(start=start):
+                with self.assertRaises(ValueError) as caught:
+                    discover(start, exact=True)
+                error = str(caught.exception)
+                self.assertIn(f'missing team descriptor: {start / ".agent-huddle" / "team.json"};', error)
+                self.assertIn('restore it if it was moved or deleted, or ask the owner to bind this folder again',
+                              error)
+
+    def test_bind_lands_on_a_folder_an_earlier_bind_left_its_launcher_in(self):
+        # That launcher's stop asks for this folder to be bound again, so the rebind must land here, not on the
+        # enclosing repository or binding. Only a real marker folder holding a regular join.py is such evidence.
+        from agent_huddle.discovery import workspace_root
+        marker = self.sub / '.agent-huddle'
+        self.assertEqual(workspace_root(self.sub), self.project)  # no marker: the repository root, as before
+        marker.mkdir(mode=0o700)
+        self.assertEqual(workspace_root(self.sub), self.project)  # empty
+        (marker / 'notes.txt').write_text('unrelated')
+        self.assertEqual(workspace_root(self.sub), self.project)  # an unrelated file only
+        (marker / 'join.py').mkdir()
+        self.assertEqual(workspace_root(self.sub), self.project)  # join.py is a directory
+        (marker / 'join.py').rmdir()
+        (marker / 'join.py').symlink_to(marker / 'notes.txt')
+        self.assertEqual(workspace_root(self.sub), self.project)  # join.py is a symlink
+        (marker / 'join.py').unlink()
+        (marker / 'join.py').write_text('# launcher\n')
+        for start in (self.sub, self.sub / 'deeper'):
+            start.mkdir(exist_ok=True)
+            with self.subTest(start=start):
+                self.assertEqual(workspace_root(start), self.sub)
+        # A launcher that cannot be examined is never taken for a missing one, on any Python.
+        for python314 in (False, True):
+            queries = self.python314_queries() if python314 else nullcontext()
+            with self.subTest(python314=python314), self.unexaminable(marker / 'join.py'), queries:
+                with self.assertRaisesRegex(OSError, 'simulated I/O error'):
+                    workspace_root(self.sub)
+        # Inside an enclosing binding too: bind writes the child's own descriptor and leaves the parent's alone.
+        parent = self.bind(workspace=self.project)
+        saved = self.marker.read_bytes()
+        child = self.bind(default_channel='child')
+        self.assertEqual(child['team_file'], str(marker / 'team.json'))
+        self.assertEqual((self.discover()['default_channel'], self.discover(self.project)), ('child', parent))
+        self.assertEqual(self.marker.read_bytes(), saved)
+        # A symlinked marker folder is refused, as before.
+        shutil.rmtree(marker)
+        elsewhere = self.base / 'elsewhere'
+        elsewhere.mkdir()
+        (elsewhere / 'join.py').write_text('# launcher\n')
+        marker.symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'symlink team descriptor'):
+            workspace_root(self.sub)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX ownership and permission bits')
+    def test_a_launcher_in_a_marker_folder_another_account_may_write_is_refused(self):
+        from agent_huddle.discovery import workspace_root
+        marker = self.sub / '.agent-huddle'
+        marker.mkdir()
+        (marker / 'join.py').write_text('# launcher\n')
+        marker.chmod(0o777)
+        with self.assertRaisesRegex(ValueError, 'marker directory is writable by another account'):
+            workspace_root(self.sub)
+        marker.chmod(0o700)
+        with patch('os.getuid', return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(ValueError, 'marker directory is not owned'):
+                workspace_root(self.sub)
+        self.assertEqual(workspace_root(self.sub), self.sub)
 
     def test_unbound_main_checkout_and_plain_trees_behave_as_before(self):
         lane, _ = self.worktree()

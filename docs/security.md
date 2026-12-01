@@ -44,7 +44,8 @@ SQLite file. This page says what it protects, what it does not, and why.
   join the team in a project you did not bind yourself.
 - **A binding that came with the repository.** `team-join` and `team-info` take the nearest
   `.agent-huddle/team.json` above the directory they start from and cannot tell whether Git tracks it. The
-  launcher is not affected: it always joins the workspace it lives in.
+  launcher is not affected: it always joins the workspace it lives in, and with that workspace's `team.json`
+  gone it stops rather than take an enclosing one.
 - **Other computers.** A mailbox is local. Keep it on a local disk you trust: SQLite advises against sharing
   a database over a network file system ([SQLite over a network](https://www.sqlite.org/useovernet.html)).
 - **Message confidentiality from your own processes.** Bodies are stored in clear text, and `backup` copies

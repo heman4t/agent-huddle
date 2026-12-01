@@ -37,7 +37,8 @@ def help_options(*argv):
 
 class DocumentTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "the documented commands are POSIX sh")
-    @unittest.skipUnless(shutil.which("unzip") and shutil.which("sh"), "needs sh and unzip, as the quickstart does")
+    @unittest.skipUnless(shutil.which("unzip") and shutil.which("sh") and shutil.which("git"),
+                         "needs sh, unzip and git, as the quickstart does")
     def test_the_readme_quickstart_and_the_tutorial_run_as_written(self):
         temporary = tempfile.TemporaryDirectory(prefix="agent-huddle docs ")
         self.addCleanup(temporary.cleanup)
@@ -70,11 +71,34 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual([(r["identity"], r["selection"]) for r in receipts],
                          [("claude-general", "default"), ("codex-general", "default"), ("codex-website", "route")])
         self.assertNotIn(str(home), (home / "code" / "demo" / ".agents" / "huddle" / "brief.json").read_text())
+        # The project skill runs a launcher only where Git shows it untracked; anywhere else the chat stops and asks the
+        # owner, so the demo where the owner only says "Join the team" must pass that check.
+        skill = (home / "code" / "demo" / ".agents" / "skills" / "agent-huddle" / "SKILL.md").read_text(encoding="utf-8")
+        (tracked,) = re.findall(r"`(git ls-files [^`]+)`", skill)
+        check = subprocess.run(tracked.split(), cwd=home / "code" / "demo", env=env, capture_output=True, text=True,
+                               timeout=30)
+        self.assertEqual((check.returncode, check.stdout), (0, ""), check.stderr)
         # A notice line the tutorial shows is the line the command printed, word for word.
         shown = re.findall(r"```text\n(agent-huddle: [^\n]*)\n```", (ROOT / "docs" / "tutorial.md").read_text(encoding="utf-8"))
         self.assertTrue(shown)
         for line in shown:
             self.assertIn(line, run.stdout.splitlines())
+
+    def test_the_quickstart_makes_a_git_repository_only_of_its_own_throwaway_folder(self):
+        # Pasted for a real project that is not under Git, `git init` would make it a repository: the demo folder is
+        # a throwaway one, and both documents say what happens in a real project instead.
+        (quickstart,) = blocks(ROOT / "README.md", "quickstart")
+        self.assertEqual([line for line in quickstart.splitlines() if "git init" in line], ["git init -q ~/code/demo"])
+        needed = ("A real project is usually a Git checkout already",
+                  "asks you to confirm the launcher before running it")
+        for document in (ROOT / "README.md", ROOT / "docs" / "tutorial.md"):
+            text = " ".join(document.read_text(encoding="utf-8").split())
+            with self.subTest(document=document.name):
+                self.assertEqual([phrase for phrase in needed if phrase not in text], [])
+                self.assertEqual(re.findall(r"(?i)\bstand(?:s|ing)? (?:in )?for your project", text), [])
+        intro = (ROOT / "README.md").read_text(encoding="utf-8").split("<!-- test: quickstart start -->")[0]
+        self.assertTrue("throwaway demo folder, `~/code/demo`" in " ".join(intro.split()),
+                        "the quickstart does not introduce its folder as a throwaway demo folder")
 
     def test_the_command_reference_shows_every_command_and_option_of_the_real_help(self):
         from agent_huddle.cli import parser

@@ -23,15 +23,16 @@ for the work. It coordinates programs that run under your own OS account and tru
 
 ## Quickstart
 
-You need Python 3.10 or newer as `python3`, and `unzip`. Download `agent-huddle-0.5.0-release.zip` from the
-[latest release](https://github.com/heman4t/agent-huddle/releases/latest) into `~/Downloads`. Then, with
-`~/code/demo` standing for your project:
+You need Python 3.10 or newer as `python3`, `unzip` and `git`. Download `agent-huddle-0.5.0-release.zip` from the
+[latest release](https://github.com/heman4t/agent-huddle/releases/latest) into `~/Downloads`. Then try it in a
+throwaway demo folder, `~/code/demo`, which the commands below create as a new Git repository. Use a new folder
+for it, not your project: that `git init` is for the demo only.
 
 <!-- test: quickstart start -->
 ```sh
 cd ~/Downloads
 unzip -q agent-huddle-0.5.0-release.zip -d agent-huddle-0.5.0
-mkdir -p ~/code/demo
+git init -q ~/code/demo
 python3 -I agent-huddle-0.5.0/bootstrap.py --install-dir ~/.local/share/agent-huddle --root ~/.agent-huddle \
   --project demo --agent claude --agents claude codex --bind-workspace ~/code/demo --default-channel general
 cd ~/code/demo
@@ -46,8 +47,11 @@ and `codex`, and binds `~/code/demo` with `general` as its default channel. It p
 full command prefix.
 
 The two joins stand in for two chats: each prints a receipt such as
-`{"status": "joined", "selection": "default", "identity": "claude-general", ...}`. In real use you open a chat in
-the project and say **"Join the team"**; the project skill tells it to run the launcher with its own chat ID.
+`{"status": "joined", "selection": "default", "identity": "claude-general", ...}`. In real use you bind your own
+project the same way, with `--bind-workspace` naming it and no `git init`, then open a chat in it and say
+**"Join the team"**; the project skill tells it to check the launcher, then run it with its own chat ID. A real
+project is usually a Git checkout already. If yours is not, nothing shows that Git does not track the launcher,
+so the chat asks you to confirm the launcher before running it.
 Keep `.agent-huddle/` out of git: it names paths on this machine.
 
 Next: [the tutorial](docs/tutorial.md) continues from here with a full exchange between the two seats, and

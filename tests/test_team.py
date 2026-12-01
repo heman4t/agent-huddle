@@ -373,6 +373,26 @@ class RouteTests(TeamCase):
         self.assertEqual((seat["identity"], seat["selection"]), ("reviewer-website-xyz", "route"))
         self.assertEqual([c["name"] for c in seat["foundation"]["channels"]], ["website-xyz"])
 
+    def test_cli_exact_join_uses_only_the_workspaces_own_descriptor(self):
+        # The launcher passes --exact: a folder without its own binding never joins an enclosing one.
+        self.bind("dev")
+        inner = self.workspace / "inner"
+        inner.mkdir()
+        args = ("team-join", "--agent", "builder", "--session", "s")
+        refused = self.cli(*args, "--workspace", str(inner), "--exact")
+        self.assertEqual((refused.returncode, refused.stdout), (2, ""))
+        self.assertIn(f"missing team descriptor: {inner.resolve() / '.agent-huddle' / 'team.json'}",
+                      json.loads(refused.stderr)["error"])
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM seats").fetchone(), (0,))
+        # Without --exact, team-join still walks up to the nearest binding; with it, the bound folder itself joins.
+        for options, selection in (((), "default"), (("--workspace", str(self.workspace), "--exact"), "existing")):
+            with self.subTest(options=options):
+                joined = self.cli(*args, *options, cwd=inner)
+                self.assertEqual(joined.returncode, 0, joined.stderr)
+                self.assertEqual([json.loads(joined.stdout)[key] for key in ("identity", "selection")],
+                                 ["builder-dev", selection])
+
     def test_cli_routes_by_the_working_directory_or_an_explicit_path(self):
         self.bind()
         self.brief()

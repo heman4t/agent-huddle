@@ -43,13 +43,15 @@ def _candidates(found: dict, matched: list[str], seats: list[dict]) -> list[dict
             for name in [*listed, *(name for name in held if name not in listed)]]
 
 
-def team_join(workspace: Path, agent: str, session: str, channel: str | None, *, path: Path | None = None) -> dict:
+def team_join(workspace: Path, agent: str, session: str, channel: str | None, *, path: Path | None = None,
+              exact: bool = False) -> dict:
     """Join the team discovered from workspace; path, where the caller works, only routes.
 
-    A launcher names its own workspace. Run in a linked worktree of that checkout, the worktree's brief applies,
-    also for a worktree kept inside the checkout's own folder (Claude Code's .claude/worktrees/)."""
+    A launcher names its own workspace, with exact, so only the descriptor there counts. Run in a linked worktree of
+    that checkout, the worktree's brief applies, also for a worktree kept inside the checkout's own folder (Claude
+    Code's .claude/worktrees/)."""
     from .discovery import discover, worktree_holding
-    registration = discover(workspace)
+    registration = discover(workspace, exact=exact)
     if path is not None and "via_worktree" not in registration:
         directory = brief_directory(registration)
         if directory is not None:

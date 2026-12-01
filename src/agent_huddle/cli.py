@@ -478,6 +478,9 @@ def parser() -> argparse.ArgumentParser:
             team.add_argument("--channel", help="choose a specific assigned channel")
             team.add_argument("--path", type=Path, default=Path.cwd(),
                               help="where you are working, matched against the brief's channel paths (default: current directory)")
+            team.add_argument("--exact", action="store_true",
+                              help="--workspace itself must hold .agent-huddle/team.json; never use an enclosing or "
+                              "main-checkout binding (the generated launcher passes this)")
             group = team.add_mutually_exclusive_group()
             group.add_argument("--session", help="stable chat ID (or HUDDLE_SESSION)")
             group.add_argument("--new-session", action="store_true", help="first join for a chat without a stable host ID; keep returned ID")
@@ -514,7 +517,7 @@ def main() -> int:
         if not session:
             raise ProtocolError("pass a stable chat ID with --session, or use --new-session on this chat's first join")
         try:
-            result = team_join(args.workspace, agent, session, args.channel, path=args.path)
+            result = team_join(args.workspace, agent, session, args.channel, path=args.path, exact=args.exact)
         except ChannelChoice as stop:  # entrypoint's one error line, with the listing as rows instead of escaped text
             print(json.dumps({"error": stop.problem, "notice": NOTICE, "candidates": stop.candidates}), file=sys.stderr)
             return 2

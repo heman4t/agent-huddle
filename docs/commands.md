@@ -196,8 +196,12 @@ agent-huddle --root ROOT team-bind --project P [--workspace DIR] [--default-chan
 Writes `DIR/.agent-huddle/team.json` (default: the current directory), which names the mailbox root, the
 project, an optional default channel and provider aliases. `--alias codex=reviewer` lets a chat that says
 `--agent codex` join as the base role `reviewer`. The home directory and the filesystem root cannot be
-bound, a symlink in the path is refused, and a different existing binding is never overwritten.
-`bootstrap.py --bind-workspace` runs this for you and adds the launcher and the skill.
+bound, a symlink in the path is refused, and a different existing binding is never overwritten. The folder
+bound is the first, from DIR upward, that holds `.agent-huddle/team.json`, the launcher `.agent-huddle/join.py`
+or `.git`; without one, DIR itself. `bootstrap.py --bind-workspace` runs this for you and adds the launcher and
+the skill. On a file system without hard links (some network shares, FAT and exFAT drives) `team.json` is created
+in place, still never over a file; a run killed while it writes leaves part of one, which later binds, `team-info`
+and joins refuse as `invalid workspace team descriptor PATH` (see [troubleshooting.md](troubleshooting.md)).
 
 ### `agent-huddle team-info`
 
@@ -214,12 +218,16 @@ says `empty`). Use it to check a brief after editing it.
 ### `agent-huddle team-join`
 
 ```text
-agent-huddle team-join [--workspace DIR] [--agent NAME] [--channel C] [--path PATH] [--session ID | --new-session]
+agent-huddle team-join [--workspace DIR] [--exact] [--agent NAME] [--channel C] [--path PATH]
+    [--session ID | --new-session]
 ```
 
 Joins this workspace's team without being told the mailbox path.
 
-- `--workspace` is where the binding is looked for (default: the current directory).
+- `--workspace` is where the binding is looked for, from DIR upward (default: the current directory).
+- `--exact` takes only DIR's own `.agent-huddle/team.json`: never an enclosing binding, and never the main
+  checkout's for a linked worktree. Without one it exits 2 with `missing team descriptor: PATH` and asks to
+  restore that file or bind the folder again, before any seat is taken. The generated launcher passes it.
 - `--agent` is your base role or a registered alias; default `HUDDLE_AGENT`, or `codex` when
   `CODEX_THREAD_ID` is set.
 - `--session` is this chat's stable ID; default `HUDDLE_SESSION`, or `CODEX_THREAD_ID` for codex.
@@ -307,7 +315,10 @@ mailbox only when `--root` is new. An existing mailbox is checked read-only and 
 roster is refused. Running it again reuses the environment and changes nothing.
 
 - `--install-dir` defaults to `.huddle-local` inside the unpacked release and `--root` to `INSTALL_DIR/mailbox`.
-  Always pass both, outside the unpacked release, so an upgrade does not leave them behind.
+  Always pass both, outside the unpacked release, so an upgrade does not leave them behind. With
+  `--bind-workspace`, the install directory must also be outside the project: agents refuse a launcher whose
+  interpreter lies in the project, so a bind whose interpreter would lie in the folder it binds stops with
+  exit 2 before anything is written.
 - `--project`, `--agent` and `--agents` name the project, your own base name and the whole roster.
 - `--channel` and `--session`, together, prepare `join`/`leave` commands for that seat in the context file.
 - `--bind-workspace` binds a project: it writes `.agent-huddle/team.json`, the launcher
@@ -319,7 +330,9 @@ roster is refused. Running it again reuses the environment and changes nothing.
 It prints the context (also saved as `context_file`): `python`, `command_prefix`, `commands` and `templates`
 (argument arrays to run without a shell), `self_test_passed` and, with a binding, `workspace_binding`. When the
 Claude Code copy of the skill cannot be written, `claude_skill` is `null` and `claude_skill_note` gives the
-reason; the binding still succeeds. A failure prints `{"ready": false, "error"}` on stderr and exits 2.
+reason; the binding still succeeds. Temporary files an interrupted bind left beside these files are listed in
+`leftover_files`, never removed: delete them once no bind is running. A failure prints `{"ready": false, "error"}`
+on stderr and exits 2.
 
 ### `.agent-huddle/join.py`
 
@@ -328,9 +341,11 @@ python3 -I .agent-huddle/join.py --agent YOUR_PROVIDER --session YOUR_STABLE_CHA
 ```
 
 The launcher a binding writes for this machine; do not commit it. Any Python 3 can start it: it hands over
-to the installed runtime and runs `team-join` with `--workspace` set to its own workspace and `--path` to
-`--path` (default `.`). So it always joins the team of the workspace it lives in, wherever it is run, and
-routes by the place of the task. `--agent`, `--session`, `--new-session` and `--channel` are passed on.
+to the installed runtime and runs `team-join --exact` with `--workspace` set to its own workspace and `--path`
+to `--path` (default `.`). So it always joins the team of the workspace it lives in, wherever it is run, and
+routes by the place of the task. If that workspace's `team.json` is gone, it exits 2 rather than join an
+enclosing team; restore the file, or bind this folder again (the launcher makes the bind land here, not on an
+enclosing folder). `--agent`, `--session`, `--new-session` and `--channel` are passed on.
 
 ### `agent-huddle-mcp`
 

@@ -3,14 +3,16 @@
 This walks through a whole exchange between two chats, a Claude Code chat and a Codex chat, from the
 [README quickstart](../README.md#quickstart) onwards. You type the commands yourself here, playing both chats,
 so you can see every step. In real use each chat runs its own half, guided by the project skill: you only say
-"Join the team" and describe the work.
+"Join the team" and describe the work. The quickstart's `git init` was for its throwaway demo folder only. A
+real project is usually a Git checkout already; in one that is not, the chat asks you to confirm the launcher
+before running it.
 
 `tests/test_docs.py` runs every command block on this page after the quickstart, in a temporary home folder.
 
 ## Where we start
 
-After the quickstart, `~/code/demo` is bound to the mailbox `~/.agent-huddle`, the project `demo` has the roles
-`claude` and `codex`, and both chats have joined the default channel `general`:
+After the quickstart, `~/code/demo` is a throwaway Git checkout bound to the mailbox `~/.agent-huddle`, the
+project `demo` has the roles `claude` and `codex`, and both chats have joined the default channel `general`:
 
 | Chat | Session | Seat |
 | --- | --- | --- |

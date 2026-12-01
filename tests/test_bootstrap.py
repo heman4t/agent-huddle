@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 import sqlite3
 import subprocess
 import sys
@@ -77,6 +77,18 @@ SKILL_0_4_0_SHA256 = "0f7e32901acaeec01c4ad11322a719d42573364d84b15aaa5129c7a87b
 
 def launcher_0_4_0(python):
     return LAUNCHER_0_4_0.replace("PYTHON_PATH", repr(str(python))).encode("utf-8")
+
+
+def entries(folder):
+    """Every entry under folder, and folder itself, with its type, size and modification time, symlinks not followed:
+    equal before and after a run only when that run wrote nothing there."""
+    found = [(".", *(lambda s: (s.st_mode, s.st_size, s.st_mtime_ns))(os.lstat(folder)))]
+    for top, folders, files in os.walk(folder):
+        for name in folders + files:
+            status = os.lstat(os.path.join(top, name))
+            found.append((os.path.relpath(os.path.join(top, name), folder), status.st_mode, status.st_size,
+                          status.st_mtime_ns))
+    return sorted(found)
 
 
 class BootstrapTests(unittest.TestCase):
@@ -176,6 +188,28 @@ class BootstrapTests(unittest.TestCase):
         (self.target / "unrelated").write_text("keep")
         self.assertIn("unowned", self.call(ok=False)["error"])
         self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["unrelated"])
+
+    def test_an_owner_marker_or_runtime_receipt_that_is_not_ours_is_one_refusal_on_every_python(self):
+        # json.loads recurses: before Python 3.12 a deeply nested file raised RecursionError (a traceback, exit 1),
+        # from 3.12 it parsed and was refused. Oversize, malformed or nested too deep, neither file is ours.
+        bootstrap = self.module()
+        foreign = {"deep and oversize": b"[" * 3000 + b"0" + b"]" * 3000, "too deep": b"[" * 2000 + b"0" + b"]" * 2000,
+                   "invalid JSON": b"{", "invalid UTF-8": b'{"package": "\xff"}'}
+        receipt = Path(self.call()["python"]).parents[1] / ".complete.json"
+        digest = hashlib.sha256(self.wheel.read_bytes()).hexdigest()
+        for name, data in {**foreign, "padded": json.dumps({"wheel_sha256": digest}).encode() + b" " * 4096}.items():
+            with self.subTest(receipt=name):
+                receipt.write_bytes(data)
+                self.assertEqual(self.call(ok=False)["error"],
+                                 "installed wheel receipt differs; choose a new --install-dir")
+        for name, data in {**foreign, "padded": json.dumps(bootstrap.OWNER).encode() + b" " * 4096}.items():
+            with self.subTest(marker=name):
+                self.target = self.work / f"marker {name}"
+                self.target.mkdir()
+                (self.target / ".bootstrap-owner.json").write_bytes(data)
+                self.assertEqual(self.call(ok=False)["error"],
+                                 "unowned nonempty install directory; choose a new --install-dir")
+                self.assertEqual((self.target / ".bootstrap-owner.json").read_bytes(), data)
 
     def test_previous_environment_survives_and_modified_new_install_is_refused(self):
         self.target.mkdir()
@@ -298,8 +332,9 @@ class BootstrapTests(unittest.TestCase):
                                   timeout=30).stdout
         launch =Path(run(common, lane / "site").strip()).parent / ".agent-huddle" / "join.py"
         self.assertEqual(launch, (repo / ".agent-huddle" / "join.py").resolve())
-        (tracked,) = re.findall(r"`(git ls-files [^`]+)`", text)
-        self.assertEqual(run(tracked, launch.parent.parent), "")
+        for skill in (text, bootstrap.BOUND_SKILL.decode("utf-8")):  # The project skill checks it the same way.
+            (tracked,) = re.findall(r"`(git ls-files [^`]+)`", skill)
+            self.assertEqual(run(tracked, launch.parent.parent), "")
         self.assertEqual(launch.read_text(encoding="utf-8").splitlines()[0], header)
         seat = subprocess.run([sys.executable, "-I", str(launch), "--agent", "writer", "--session", "lane-chat", "--path", "site"],
                               cwd=lane, capture_output=True, text=True, timeout=15)
@@ -368,6 +403,55 @@ class BootstrapTests(unittest.TestCase):
         # From a place that is neither, it still joins its own team, as 0.4.0 did; that place routes nothing.
         self.assertEqual(join("s6", self.work), ("writer-review", "default"))
 
+    def launch(self, workspace, session):
+        return subprocess.run([sys.executable, "-I", str(workspace / ".agent-huddle" / "join.py"), "--agent", "writer",
+                               "--session", session], cwd=workspace, capture_output=True, text=True, timeout=15)
+
+    def test_a_launcher_whose_descriptor_is_gone_joins_no_enclosing_team(self):
+        # A launcher joins only the binding beside it: with that team.json moved away, it never climbs to a parent's.
+        parent = self.work / "parent"
+        inner = parent / "child"
+        inner.mkdir(parents=True)
+        child_mail = self.mail
+        self.call("--bind-workspace", str(inner), "--default-channel", "child")
+        self.git("init", "-q", str(parent))
+        self.mail = self.work / "parent mail"
+        self.call("--bind-workspace", str(parent), "--default-channel", "parent")
+        descriptor = inner / ".agent-huddle" / "team.json"
+        descriptor.rename(descriptor.with_suffix(".bak"))
+        run = self.launch(inner, "scratch-chat")
+        self.assertEqual(run.returncode, 2, run.stdout)
+        error = json.loads(run.stderr)["error"]
+        self.assertIn(f"missing team descriptor: {descriptor.resolve()}", error)
+        self.assertIn("restore it if it was moved or deleted, or ask the owner to bind this folder again", error)
+        with closing(sqlite3.connect(self.mail / "mailbox.sqlite3")) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM seats").fetchone(), (0,))
+        # Binding this folder again, as the stop says, lands here (the launcher marks it) and the launcher joins.
+        parent_team = (parent / ".agent-huddle" / "team.json").read_bytes()
+        self.mail = child_mail
+        binding = self.call("--bind-workspace", str(inner), "--default-channel", "child")["workspace_binding"]
+        self.assertEqual(Path(binding["team_file"]), inner.resolve() / ".agent-huddle" / "team.json")
+        self.assertEqual((parent / ".agent-huddle" / "team.json").read_bytes(), parent_team)
+        run = self.launch(inner, "scratch-chat")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        seat = json.loads(run.stdout)
+        self.assertEqual((seat["identity"], Path(seat["root"])), ("writer-child", child_mail.resolve()))
+
+    def test_a_folder_whose_descriptor_is_gone_is_bound_again_not_its_repository(self):
+        # Inside a repository with no binding of its own, the rebind writes nothing into the repository root.
+        repo = self.work / "repository"
+        inner = repo / "child"
+        inner.mkdir(parents=True)
+        self.call("--bind-workspace", str(inner), "--default-channel", "child")
+        self.git("init", "-q", str(repo))
+        (inner / ".agent-huddle" / "team.json").unlink()
+        binding = self.call("--bind-workspace", str(inner), "--default-channel", "child")["workspace_binding"]
+        self.assertEqual(Path(binding["team_file"]), inner.resolve() / ".agent-huddle" / "team.json")
+        self.assertEqual(sorted(path.name for path in repo.iterdir()), [".git", "child"])
+        run = self.launch(inner, "scratch-chat")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["identity"], "writer-child")
+
     def test_created_claude_md_imports_agents_md_and_an_existing_one_is_only_appended_to(self):
         # Claude Code reads AGENTS.md only while the project has no CLAUDE.md. A CLAUDE.md created here must
         # therefore import it, or the project's own instructions stop loading the moment guidance is added.
@@ -427,6 +511,72 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn("Traceback", error)
         self.assertNotIn("\n", error)
         self.assertFalse(self.mail.exists())
+
+    def refusal(self, target, workspace):
+        """The error a bind gives for an install directory whose interpreter would lie in the project."""
+        target = Path(os.path.realpath(target))
+        digest = hashlib.sha256(self.wheel.read_bytes()).hexdigest()
+        python = target / "envs" / f"0.5.0-{digest}" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        return (f"--install-dir {target} would give the launcher the interpreter {python}, inside the project being "
+                f"bound, {Path(os.path.realpath(workspace))}; agents refuse to run a launcher whose interpreter is in "
+                "the project, so choose an --install-dir outside it")
+
+    def test_a_bind_refuses_an_install_directory_inside_the_project_before_writing_anything(self):
+        # Every agent stops before a launcher whose interpreter lies in the project, so bootstrap must not write one.
+        # It is judged by the folder the binding lands in, not the path as typed, and nothing at all is written first:
+        # no runtime, no mailbox, no binding.
+        bootstrap = self.module()
+        repo = self.work / "Project"
+        (repo / "component").mkdir(parents=True)
+        (repo / "build").mkdir()
+        self.git("init", "-q", str(repo))
+        unpacked = repo / "agent-huddle-0.5.0"  # the release unpacked in the project, run with its default install dir
+        shutil.copytree(self.bundle, unpacked)
+        cases = {"the default, in a release unpacked in the project": (unpacked, None, repo),
+                 "in the repository, bound from a folder of it": (self.bundle, repo / "tools" / "runtime",
+                                                                  repo / "component")}
+        alias = self.work / "PROJECT"
+        if os.path.lexists(alias) and os.path.samefile(alias, repo):  # realpath keeps the case as typed
+            cases["the project spelled in another case"] = (self.bundle, alias / "runtime", repo)
+        if os.name != "nt":  # creating a symlink needs a privilege on Windows
+            linked = self.work / "linked install"  # an installation outside whose envs folder is a link into the project
+            linked.mkdir()
+            (linked / ".bootstrap-owner.json").write_text(json.dumps(bootstrap.OWNER), encoding="utf-8")
+            (linked / "envs").symlink_to(repo / "build", target_is_directory=True)
+            cases["outside, with its envs folder a link into the project"] = (self.bundle, linked, repo)
+        for name, (bundle, target, workspace) in cases.items():
+            with self.subTest(install=name):
+                install = bundle / ".huddle-local" if target is None else target
+
+                def written():
+                    return entries(repo), entries(install) if os.path.lexists(install) else None
+
+                before = written()
+                argv = [sys.executable, "-I", str(bundle / "bootstrap.py"), "--root", str(self.mail), "--project",
+                        "demo", "--agent", "writer", "--agents", "writer", "reader", "--bind-workspace", str(workspace)]
+                if target is not None:
+                    argv[3:3] = ["--install-dir", str(target)]
+                run = subprocess.run(argv, cwd=self.work, capture_output=True, text=True, timeout=100)
+                self.assertEqual((run.returncode, run.stdout), (2, ""), run.stdout + run.stderr)
+                self.assertEqual(json.loads(run.stderr), {"ready": False, "error": self.refusal(install, repo)})
+                self.assertEqual(written(), before)
+                self.assertFalse(self.mail.exists())
+
+    def test_an_install_directory_beside_the_project_binds_and_one_inside_it_installs_but_never_binds(self):
+        repo = self.work / "project"
+        repo.mkdir()
+        self.git("init", "-q", str(repo))
+        self.target = self.work / "project-runtime"  # beside the project, though its name begins with the project's
+        launch = Path(self.call("--bind-workspace", str(repo))["workspace_binding"]["launcher"])
+        self.assertTrue(launch.read_text(encoding="utf-8").startswith("# Generated by Agent Huddle"))
+        # Without --bind-workspace no launcher is written: an install directory anywhere works as before.
+        self.target = repo / ".huddle-local"
+        self.assertTrue(self.call()["self_test_passed"])
+        # Binding with that installation, as 0.4.0 allowed, is refused and leaves it and the project as they were.
+        before = entries(repo)
+        error = self.call("--bind-workspace", str(repo), ok=False)["error"]
+        self.assertEqual(error, self.refusal(self.target, repo))
+        self.assertEqual(entries(repo), before)
 
     def module(self):
         spec = importlib.util.spec_from_file_location("bootstrap_under_test", self.bundle / "bootstrap.py")
@@ -650,21 +800,378 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual(binding["guidance_files"], [str(repo.resolve() / file) for file in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")])
 
     def test_a_failed_claude_code_write_leaves_nothing_behind(self):
-        # Staged beside its target and renamed into place: a failure removes the staged file and every directory made for it.
+        # Staged beside its target: a failure removes the staged file and every directory made for it.
         bootstrap = self.module()
         skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+
+        class FullDisk(io.BufferedWriter):
+            def write(self, data):
+                raise OSError(28, "No space left on device")
+
         for existing in ((), (".claude",), (".claude", ".claude/skills")):
             with self.subTest(existing=existing):
                 repo = self.work / f"full disk {len(existing)}"
                 for directory in (repo, *(repo / step for step in existing)):
                     directory.mkdir()
-                with patch.object(bootstrap.os, "replace", side_effect=OSError(28, "No space left on device")):
+                with patch.object(bootstrap.os, "fdopen", lambda fd, mode: FullDisk(io.FileIO(fd, "w"))):
                     note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
                 self.assertEqual(note, f"not written: [Errno 28] No space left on device; nothing was changed under {repo / '.claude'}")
                 self.assertEqual(sorted(path.relative_to(repo).as_posix() for path in repo.rglob("*")), list(existing))
                 self.assertIsNone(bootstrap.publish_claude_skill(repo, skill, claude_skill))  # Written once nothing fails.
                 self.assertEqual((repo / claude_skill).read_bytes(), bootstrap.BOUND_SKILL)
                 self.assertEqual(sorted(path.name for path in (repo / claude_skill).parent.iterdir()), ["SKILL.md"])
+
+    def test_a_claude_code_skill_saved_by_another_writer_during_the_run_is_never_replaced(self):
+        # Another writer saves its own SKILL.md after the absence check: the copy is only ever created, never put over
+        # a file, so that one is kept byte for byte; one that holds exactly this skill counts as written.
+        bootstrap = self.module()
+        skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+        theirs, check = b"# a different project skill\n", bootstrap._mode
+        for folders, saved in (("absent", theirs), ("present", theirs), ("present", bootstrap.BOUND_SKILL)):
+            with self.subTest(folders=folders, ours=saved == bootstrap.BOUND_SKILL):
+                repo = self.work / f"saved meanwhile {folders} {len(saved)}"
+                target = repo / claude_skill
+                (target.parent if folders == "present" else repo).mkdir(parents=True)
+
+                def save_after_check(path, *args, saved=saved, target=target, **kwargs):
+                    mode = check(path, *args, **kwargs)
+                    if path == target and not mode:  # Seen absent; the other writer saves before publication.
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(saved)
+                    return mode
+
+                with patch.object(bootstrap, "_mode", save_after_check):
+                    note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
+                self.assertEqual(target.read_bytes(), saved)
+                self.assertEqual(sorted(path.name for path in target.parent.iterdir()), ["SKILL.md"])
+                self.assertEqual(note, None if saved == bootstrap.BOUND_SKILL else
+                                 f"not written: {target} exists and is not this binding's skill; it was left untouched")
+
+        # Nor does a failure remove a file another writer saved at the public path while this run wrote its copy.
+        repo = self.work / "full disk, replaced"
+        target = repo / claude_skill
+
+        class Replaced(io.BufferedWriter):
+            def write(self, data):
+                (repo / "theirs").write_bytes(theirs)
+                os.replace(repo / "theirs", target)
+                raise OSError(28, "No space left on device")
+
+        repo.mkdir()
+        with patch.object(bootstrap.os, "fdopen", lambda fd, mode: Replaced(io.FileIO(fd, "w"))):
+            note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
+        self.assertTrue(note.startswith("not written: [Errno 28] No space left on device; "), note)
+        self.assertEqual(target.read_bytes(), theirs)
+
+    def publications(self, bootstrap):
+        """Each file a binding creates where none is: (name, its path in the workspace, its exact bytes, publish it)."""
+        skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+        launcher = bootstrap.launcher_bytes(self.work / "runtime" / "envs" / ("0.5.0-" + "5" * 64) / "bin" / "python")
+
+        def workspace_file(relative, value, guidance=False):
+            return lambda repo: bootstrap.publish_workspace_file(repo, relative, value, guidance=guidance)
+
+        return [("launcher", ".agent-huddle/join.py", launcher, workspace_file(".agent-huddle/join.py", launcher)),
+                ("project skill", skill, bootstrap.BOUND_SKILL, workspace_file(skill, bootstrap.BOUND_SKILL)),
+                ("AGENTS.md", "AGENTS.md", bootstrap.GUIDANCE, workspace_file("AGENTS.md", bootstrap.GUIDANCE, True)),
+                ("created CLAUDE.md", "CLAUDE.md", b"@AGENTS.md\n",
+                 workspace_file("CLAUDE.md", bootstrap.GUIDANCE, True)),
+                ("Claude Code copy", claude_skill, bootstrap.BOUND_SKILL,
+                 lambda repo: bootstrap.publish_claude_skill(repo, skill, claude_skill))]
+
+    def test_an_interrupted_publication_leaves_no_partial_file_and_a_rerun_completes_it(self):
+        # A run killed while it writes a new file, or just before the file gets its name, leaves nothing at that name:
+        # an empty or partial file there would be refused as someone else's by every later bind.
+        bootstrap = self.module()
+        publish = "rename" if os.name == "nt" else "link"
+
+        class Interrupted(io.BufferedWriter):
+            def write(self, data):
+                raise KeyboardInterrupt
+
+        interruptions = {"writing": lambda: patch.object(bootstrap.os, "fdopen",
+                                                         lambda fd, mode: Interrupted(io.FileIO(fd, "w"))),
+                         "publishing": lambda: patch.object(bootstrap.os, publish, side_effect=KeyboardInterrupt)}
+        for name, relative, data, publish_file in self.publications(bootstrap):
+            for moment, interrupt in interruptions.items():
+                with self.subTest(file=name, interrupted=moment):
+                    repo = self.work / f"interrupted {name} {moment}"
+                    repo.mkdir()
+                    target = repo / relative
+                    with interrupt(), self.assertRaises(KeyboardInterrupt):
+                        publish_file(repo)
+                    self.assertFalse(os.path.lexists(target))
+                    self.assertEqual([path for path in repo.rglob("*") if path.is_file()], [])  # Nor a staged copy.
+                    self.assertIsNone(publish_file(repo))
+                    self.assertEqual(target.read_bytes(), data)
+                    self.assertEqual([path.name for path in target.parent.iterdir() if path.is_file()], [target.name])
+
+    def test_a_new_file_is_flushed_and_fsynced_before_its_name_points_at_it(self):
+        # A power loss can commit the new name before the data, leaving it on an empty or partial file that every later
+        # bind refuses. So the staged descriptor, holding all the bytes, is fsynced before the link (on Windows, the
+        # rename); without hard links the file created in place is fsynced, whole, before it is closed.
+        bootstrap = self.module()
+        publish = "rename" if os.name == "nt" else "link"
+        real_fsync, real_publish = os.fsync, getattr(os, publish)
+        for links in (True, False) if os.name != "nt" else (True,):  # Windows renames and needs no hard links.
+            for name, relative, data, publish_file in self.publications(bootstrap):
+                if not links and name == "Claude Code copy":  # Skipped there; it publishes nothing.
+                    continue
+                with self.subTest(file=name, links=links):
+                    repo = self.work / f"durable {name} {links}"
+                    repo.mkdir()
+                    target, calls = repo / relative, []
+
+                    def fsync(fd, calls=calls):
+                        info = os.fstat(fd)  # Its size shows the bytes were flushed from the buffer first.
+                        calls.append(("fsync", (info.st_dev, info.st_ino), info.st_size))
+                        real_fsync(fd)
+
+                    def named(source, destination, *args, calls=calls, links=links, **kwargs):
+                        info = os.stat(source)
+                        calls.append((publish, (info.st_dev, info.st_ino), Path(destination)))
+                        if not links:
+                            raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+                        return real_publish(source, destination, *args, **kwargs)
+
+                    with patch.object(bootstrap.os, "fsync", fsync), patch.object(bootstrap.os, publish, named):
+                        self.assertIsNone(publish_file(repo))
+                    self.assertEqual(target.read_bytes(), data)
+                    published = (target.stat().st_dev, target.stat().st_ino)
+                    if links:  # The descriptor fsynced is the staged file the link then names.
+                        self.assertEqual(calls, [("fsync", published, len(data)), (publish, published, target)])
+                    else:  # The refused link, then the file created in place, fsynced while still open.
+                        self.assertEqual(calls[-1], ("fsync", published, len(data)))
+                        self.assertEqual((calls[-2][0], calls[-2][2]), (publish, target))
+
+    def test_a_run_stages_under_a_hidden_name_and_removes_only_its_own(self):
+        # A run killed before its finally block leaves its staged file beside the target, after the link a second name
+        # for the public file. So it is named .NAME.agent-huddle-XXXXXXXX.tmp, which a later bind can recognise. A run
+        # removes the staged name it created, after success and after a failed publication, and no other: another
+        # bind may be writing its own beside the same target at that moment.
+        bootstrap = self.module()
+        old = self.work / "old runtime" / "envs" / ("0.4.0-" + "0" * 64) / ("Scripts/python.exe" if os.name == "nt"
+                                                                             else "bin/python")
+        mkstemp, earlier = tempfile.mkstemp, launcher_0_4_0(old)
+        publish = "rename" if os.name == "nt" else "link"
+        cases = [(*publication, publish, None) for publication in self.publications(bootstrap)]
+        launcher = self.publications(bootstrap)[0][1:]  # Its path, bytes and publication, over an earlier launcher.
+        cases.append(("launcher over an earlier one", *launcher, "replace", earlier))
+        for name, relative, data, publish_file, publication, before in cases:
+            for fails in (False, True):
+                with self.subTest(file=name, fails=fails):
+                    repo = self.work / f"staged {name} {fails}"
+                    target, staged = repo / relative, []
+                    target.parent.mkdir(parents=True)
+                    if before is not None:
+                        target.write_bytes(before)
+                    theirs = target.with_name(f".{target.name}.agent-huddle-another1.tmp")  # Another bind's, mid-write.
+                    theirs.write_bytes(b"part of another bind's file")
+
+                    def recorded(*args, staged=staged, **kwargs):
+                        fd, path = mkstemp(*args, **kwargs)
+                        staged.append(Path(path))
+                        return fd, path
+
+                    failure = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                    with patch.object(bootstrap.tempfile, "mkstemp", recorded), \
+                            patch.object(bootstrap.os, publication, side_effect=failure) if fails else nullcontext():
+                        try:
+                            publish_file(repo)
+                        except OSError as error:
+                            self.assertIs(error, failure)
+                    self.assertEqual(len(staged), 1)
+                    self.assertEqual(staged[0].parent, target.parent)
+                    hidden = rf"\A\.{re.escape(target.name)}\.agent-huddle-[a-z0-9_]{{8}}\.tmp\Z"
+                    self.assertRegex(staged[0].name, hidden)
+                    self.assertFalse(os.path.lexists(staged[0]))
+                    self.assertEqual(theirs.read_bytes(), b"part of another bind's file")
+                    if fails and before is None:
+                        self.assertFalse(os.path.lexists(target))
+                    else:
+                        self.assertEqual(target.read_bytes(), before if fails else data)
+
+    def test_a_bind_lists_the_staged_files_an_interrupted_bind_left_and_removes_none(self):
+        # Each regular file named .NAME.agent-huddle-XXXXXXXX.tmp beside a file the bind publishes is listed in its
+        # output, to delete once no bind is running. The bind removes none: another may be writing it right now.
+        repo = self.work / "left behind"
+        repo.mkdir()
+        self.git("init", "-q", str(repo))
+        left = [".agent-huddle/.join.py.agent-huddle-k1l2m3n4.tmp",
+                ".agents/skills/agent-huddle/.SKILL.md.agent-huddle-a_b_c_d_.tmp",
+                ".AGENTS.md.agent-huddle-0123abcd.tmp",
+                ".claude/skills/agent-huddle/.SKILL.md.agent-huddle-zzzzzzzz.tmp"]
+        lookalikes = [".AGENTS.md.agent-huddle-0123abcd.tmp.orig", ".AGENTS.md.agent-huddle-0123abc.tmp",
+                      "AGENTS.md.0123abcd.tmp", ".README.md.agent-huddle-0123abcd.tmp", ".AGENTS.md.agent-huddle-.tmp"]
+        for relative in left + lookalikes:
+            (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+            (repo / relative).write_bytes(b"staged\n")
+        (repo / ".GEMINI.md.agent-huddle-folder00.tmp").mkdir()  # Not a regular file.
+        if os.name != "nt":  # Creating a symlink needs a privilege on Windows.
+            (repo / ".CLAUDE.md.agent-huddle-symlink0.tmp").symlink_to(repo / ".AGENTS.md.agent-huddle-0123abcd.tmp")
+        args = ("--bind-workspace", str(repo), "--add-agent-guidance")
+        binding = self.call(*args)["workspace_binding"]
+        self.assertEqual(binding["leftover_files"], [str(repo.resolve() / relative) for relative in left])
+        self.assertEqual(binding["leftover_note"], "left by an interrupted bind; delete them once no bind is running")
+        for relative in left + lookalikes:
+            self.assertEqual((repo / relative).read_bytes(), b"staged\n", relative)
+        for relative in left:
+            os.unlink(repo / relative)
+        binding = self.call(*args)["workspace_binding"]
+        self.assertNotIn("leftover_files", binding)
+        self.assertNotIn("leftover_note", binding)
+
+    def test_a_file_saved_just_before_publication_is_never_replaced_and_only_its_exact_bytes_count(self):
+        # Another program saves the file between this run's check and its publication: it is kept byte for byte.
+        # Exactly the bytes this run would write count as written; anything else is a collision, or for the optional
+        # Claude Code copy a note.
+        bootstrap = self.module()
+        publish = "rename" if os.name == "nt" else "link"
+        real, theirs = getattr(os, publish), b"# saved by the owner a moment ago\n"
+        for name, relative, data, publish_file in self.publications(bootstrap):
+            for saved in (theirs, data):
+                with self.subTest(file=name, ours=saved == data):
+                    repo = self.work / f"saved {name} {saved == data}"
+                    repo.mkdir()
+                    target = repo / relative
+
+                    def save_first(source, destination, *args, saved=saved, target=target, **kwargs):
+                        if Path(destination) == target:
+                            target.write_bytes(saved)
+                        return real(source, destination, *args, **kwargs)
+
+                    with patch.object(bootstrap.os, publish, save_first):
+                        if saved == data:
+                            self.assertIsNone(publish_file(repo))
+                        elif name == "Claude Code copy":
+                            self.assertEqual(publish_file(repo), f"not written: {target} exists and is not this "
+                                                                 "binding's skill; it was left untouched")
+                        else:
+                            with self.assertRaises(bootstrap.SetupError) as raised:
+                                publish_file(repo)
+                            self.assertEqual(str(raised.exception), f"workspace binding collision: {target} has "
+                                             "unrelated or conflicting content; preserve it and resolve explicitly")
+                    self.assertEqual(target.read_bytes(), saved)
+                    self.assertEqual([path.name for path in target.parent.iterdir() if path.is_file()], [target.name])
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permission bits; root writes anywhere")
+    def test_a_claude_code_skill_already_in_a_read_only_folder_is_only_read(self):
+        # Nothing is staged beside a file already there: this binding's skill counts as written, another is a note.
+        bootstrap = self.module()
+        skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+        for there in (bootstrap.BOUND_SKILL, b"# my own skill of the same name\n"):
+            with self.subTest(ours=there == bootstrap.BOUND_SKILL):
+                repo = self.work / f"read-only {len(there)}"
+                target = repo / claude_skill
+                target.parent.mkdir(parents=True)
+                target.write_bytes(there)
+                target.parent.chmod(0o555)
+                self.addCleanup(target.parent.chmod, 0o700)
+                self.assertEqual(bootstrap.publish_claude_skill(repo, skill, claude_skill), None
+                                 if there == bootstrap.BOUND_SKILL else
+                                 f"not written: {target} exists and is not this binding's skill; it was left untouched")
+                self.assertEqual(target.read_bytes(), there)
+
+    @unittest.skipIf(os.name == "nt", "Windows publishes by rename, which needs no hard link")
+    def test_without_hard_links_required_files_are_created_exclusively_and_the_claude_copy_is_skipped(self):
+        # Where the file system refuses os.link, a required file, team-bind's team.json too, is created exclusively,
+        # never over a file. The optional Claude Code copy is not written, and says why; a first bind still exits 0.
+        bootstrap = self.module()
+        theirs = b"# saved by the owner a moment ago\n"
+
+        def no_link_note(repo):
+            return (f"not written: {repo / '.claude/skills/agent-huddle'} is on a file system without hard links, "
+                    "where this optional copy cannot be published without risking an overwrite or a partial file; "
+                    f"copy {repo / '.agents/skills/agent-huddle/SKILL.md'} there to add it")
+
+        for name, relative, data, publish_file in self.publications(bootstrap):
+            for saved in (None, theirs, data):
+                with self.subTest(file=name, saved=saved and saved[:12]):
+                    repo = self.work / f"no links {name} {len(saved or b'')}"
+                    repo.mkdir()
+                    target = repo / relative
+
+                    def refused(source, destination, *args, saved=saved, target=target, **kwargs):
+                        if saved is not None:  # The owner saves the file just before publication.
+                            target.write_bytes(saved)
+                        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+
+                    with patch.object(bootstrap.os, "link", refused):
+                        if name == "Claude Code copy":
+                            self.assertEqual(publish_file(repo), no_link_note(repo))
+                        elif saved == theirs:
+                            with self.assertRaises(bootstrap.SetupError) as raised:
+                                publish_file(repo)
+                            self.assertIn("workspace binding collision", str(raised.exception))
+                        else:
+                            self.assertIsNone(publish_file(repo))
+                    if saved is not None:
+                        self.assertEqual(target.read_bytes(), saved)
+                    elif name == "Claude Code copy":
+                        self.assertFalse(os.path.lexists(repo / ".claude"))
+                    else:
+                        self.assertEqual(target.read_bytes(), data)
+                        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual([path for path in repo.rglob("*") if path.is_file() and path != target], [])
+
+        # A first bind, team.json included: team-bind runs in the installed runtime, which refuses hard links as well.
+        from agent_huddle.discovery import discover
+        run, mail = bootstrap.run, os.path.realpath(self.mail)
+        bound = {"version": 1, "root": mail, "project": "demo", "default_channel": None, "aliases": {}}
+        owners = json.dumps({**bound, "aliases": {"codex": "reader"}}).encode()
+
+        def team_bind_without_links(code, saved):
+            """bootstrap.run, with os.link in team-bind's own process refused (after saved is written there, if any)."""
+            snippet = "\n".join([
+                "import os, runpy", f"saved = {saved!r}", "def link(source, destination, *args, **kwargs):",
+                "    if saved is not None:", "        with open(destination, 'xb') as out:",
+                "            out.write(saved)", f"    raise OSError({code}, os.strerror({code}))",
+                "os.link = link", "runpy.run_module('agent_huddle', run_name='__main__', alter_sys=True)"])
+
+            def patched(argv):
+                if "team-bind" in argv:
+                    at = argv.index("-m")
+                    argv = [*argv[:at], "-c", snippet, *argv[at + 2:]]
+                return run(argv)
+            return patched
+
+        for code, saved in ((errno.ENOTSUP, None), (errno.EPERM, None), (errno.ENOTSUP, owners)):
+            with self.subTest(errno=errno.errorcode[code], saved=saved is not None):
+                repo = self.work / f"no links bound {errno.errorcode[code]} {saved is not None}"
+                repo.mkdir()
+                self.git("init", "-q", str(repo))
+                team = repo / ".agent-huddle" / "team.json"
+                argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail),
+                        "--project", "demo", "--agent", "writer", "--agents", "writer", "reader",
+                        "--bind-workspace", str(repo), "--add-agent-guidance"]
+                refuse = patch.object(bootstrap.os, "link", side_effect=OSError(code, os.strerror(code)))
+                team_bind = patch.object(bootstrap, "run", team_bind_without_links(code, saved))
+                with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as out, \
+                        redirect_stderr(io.StringIO()) as err, refuse, team_bind:
+                    status = bootstrap.main()
+                if saved is not None:  # Kept byte for byte and refused as a different binding; nothing else written.
+                    self.assertEqual(status, 2)
+                    self.assertIn("a different team binding already exists here", json.loads(err.getvalue())["error"])
+                    self.assertEqual(team.read_bytes(), saved)
+                    self.assertEqual(sorted(path.name for path in repo.iterdir()), [".agent-huddle", ".git"])
+                    self.assertEqual(sorted(path.name for path in team.parent.iterdir()), ["team.json"])
+                    continue
+                self.assertEqual(status, 0, err.getvalue())
+                self.assertEqual(json.loads(team.read_bytes()), bound)  # Complete: any shorter part is not JSON.
+                self.assertEqual(team.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(discover(repo)["team_file"], str(team.resolve()))
+                binding = json.loads(out.getvalue())["workspace_binding"]
+                self.assertIsNone(binding["claude_skill"])
+                self.assertEqual(binding["claude_skill_note"], no_link_note(repo.resolve()))
+                self.assertFalse(os.path.lexists(repo / ".claude"))
+                self.assertTrue(bootstrap.generated_launcher((repo / ".agent-huddle" / "join.py").read_bytes()))
+                for relative, data in ((".agents/skills/agent-huddle/SKILL.md", bootstrap.BOUND_SKILL),
+                                       ("CLAUDE.md", b"@AGENTS.md\n"), ("AGENTS.md", bootstrap.GUIDANCE),
+                                       ("GEMINI.md", bootstrap.GUIDANCE)):
+                    self.assertEqual((repo / relative).read_bytes(), data, relative)
+                self.assertEqual(sorted(path.name for path in team.parent.iterdir()), ["join.py", "team.json"])
+        from agent_huddle.discovery import _NO_HARD_LINKS
+        self.assertEqual(_NO_HARD_LINKS, bootstrap.NO_HARD_LINKS)  # Two copies: bootstrap cannot import the package.
 
     def test_a_claude_code_path_that_cannot_be_examined_is_named_as_the_cause_on_every_python(self):
         # From Python 3.14 Path.exists() and is_*() answer False for any OSError, so an entry that cannot be examined
@@ -730,6 +1237,118 @@ class BootstrapTests(unittest.TestCase):
                 with self.subTest(pathlib=name, step=step), pathlib or patch.dict({}):
                     with self.assertRaises(PermissionError):
                         call()
+
+    def test_a_workspace_entry_that_cannot_be_examined_stops_the_bind_before_team_bind_on_every_python(self):
+        # From Python 3.14 Path.exists() and is_*() read an unsearchable .agents as empty: preflight passed, team-bind
+        # published team.json, and only the skill's write failed, leaving team.json and join.py behind.
+        if os.name != "posix" or os.geteuid() == 0:
+            self.skipTest("an unsearchable directory needs a non-root POSIX account")
+        bootstrap = self.module()
+        python314 = patch.multiple(Path, exists=lambda path: os.path.exists(path),
+                                   is_dir=lambda path: os.path.isdir(path), is_file=lambda path: os.path.isfile(path),
+                                   is_symlink=lambda path: os.path.islink(path))
+        for name, pathlib in (("native", None), ("3.14", python314)):
+            with self.subTest(pathlib=name):
+                repo = self.work / name
+                (repo / ".agents").mkdir(parents=True)
+                os.chmod(repo / ".agents", 0)
+                self.addCleanup(os.chmod, repo / ".agents", 0o700)
+                argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail),
+                        "--project", "demo", "--agent", "writer", "--agents", "writer", "reader",
+                        "--bind-workspace", str(repo)]
+                with patch.object(sys, "argv", argv), pathlib or patch.dict({}), \
+                        redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(bootstrap.main(), 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(json.loads(err.getvalue())["error"],
+                                 f"[Errno 13] Permission denied: '{repo.resolve() / '.agents' / 'skills'}'")
+                self.assertEqual(os.listdir(repo), [".agents"])  # Neither team.json nor join.py was published.
+
+    def test_a_file_where_a_binding_folder_belongs_stops_the_bind_before_team_bind(self):
+        # Below a file lstat() fails with NotADirectoryError, which _mode() reads as nothing there: preflight passed,
+        # team-bind published team.json, join.py was written, and only the skill's folder could not be made.
+        bootstrap = self.module()
+        real = bootstrap.run
+        for folder in (".agents", ".agents/skills/agent-huddle", ".agent-huddle"):
+            with self.subTest(folder=folder):
+                repo = self.work / "projects" / folder.replace("/", "-").lstrip(".")
+                (repo / folder).parent.mkdir(parents=True)
+                (repo / folder).write_text("mine\n", encoding="utf-8")
+                argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail),
+                        "--project", "demo", "--agent", "writer", "--agents", "writer", "reader",
+                        "--bind-workspace", str(repo)]
+                commands = []
+                with patch.object(sys, "argv", argv), \
+                        patch.object(bootstrap, "run", lambda argv: commands.append(argv) or real(argv)), \
+                        redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(bootstrap.main(), 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(json.loads(err.getvalue())["error"],
+                                 f"workspace binding collision: {repo.resolve() / folder} is not a directory")
+                self.assertNotIn("team-bind", [part for argv in commands for part in argv])
+                # Neither team.json nor join.py was published, and the file is as it was.
+                self.assertEqual(os.listdir(repo), [folder.split("/")[0]])
+                self.assertEqual((repo / folder).read_text(encoding="utf-8"), "mine\n")
+
+    def test_a_reused_runtime_or_mailbox_entry_that_cannot_be_examined_is_the_error_on_every_python(self):
+        # Each of these can predate the run, and from Python 3.14 is_file() and exists() answer False to any OSError:
+        # an unsearchable installed package read as "differs from wheel", an installed file that cannot be examined
+        # went uncounted, a database behind a locked directory read as "no database", and a runtime that could not be
+        # examined was built over.
+        if os.name != "posix" or os.geteuid() == 0:
+            self.skipTest("an unsearchable directory needs a non-root POSIX account")
+        bootstrap = self.module()
+        python314 = patch.multiple(Path, exists=lambda path: os.path.exists(path),
+                                   is_dir=lambda path: os.path.isdir(path), is_file=lambda path: os.path.isfile(path),
+                                   is_symlink=lambda path: os.path.islink(path))
+        env = Path(self.call()["python"]).parents[1]
+        digest = hashlib.sha256(self.wheel.read_bytes()).hexdigest()
+        package = next(env.glob("lib/python*/site-packages/agent_huddle"))
+        (package / "extra").mkdir()
+        (package / "extra" / "unlisted.py").write_text("", encoding="utf-8")
+        root, locked = self.work / "mailbox", self.work / "locked"
+        root.mkdir()
+        locked.mkdir()
+        (root / "config.json").write_text("{}", encoding="utf-8")
+        (root / "mailbox.sqlite3").symlink_to(locked / "mailbox.sqlite3")
+        args = argparse.Namespace(project="demo", agents=["one", "two"])
+
+        def database():
+            with patch.object(bootstrap, "run", return_value='{"demo": ["one", "two"]}'):  # the config validator
+                bootstrap.configure_mailbox(["unused"], ["unused"], root, args)
+
+        def reuse():
+            bootstrap.verified_environment(env, self.wheel, digest, True)
+
+        for case, (directory, mode, call) in {"installed package": (package, 0, reuse),
+                                              "installed file": (package / "extra", 0o400, reuse),
+                                              "mailbox database": (locked, 0, database)}.items():
+            os.chmod(directory, mode)
+            try:
+                for name, pathlib in (("native", None), ("3.14", python314)):
+                    with self.subTest(case=case, pathlib=name), pathlib or patch.dict({}):
+                        with self.assertRaises(PermissionError):
+                            call()
+            finally:
+                os.chmod(directory, 0o700)
+        # A runtime directory whose own entry fails with an I/O error, as on a damaged disk or a stale network mount.
+        broken = self.work / "other install" / "envs" / f"{bootstrap.VERSION}-digest"
+        broken.mkdir(parents=True)
+
+        def failing(call):
+            def wrapper(path, *args, **kwargs):
+                if str(path) == str(broken):
+                    raise OSError(errno.EIO, "simulated I/O error", str(path))
+                return call(path, *args, **kwargs)
+            return wrapper
+
+        for name, pathlib in (("native", None), ("3.14", python314)):
+            with self.subTest(case="runtime", pathlib=name), pathlib or patch.dict({}), \
+                    patch.multiple(os, stat=failing(os.stat), lstat=failing(os.lstat)), \
+                    patch.object(bootstrap.venv, "EnvBuilder", side_effect=AssertionError("built over it")):
+                with self.assertRaises(OSError) as caught:
+                    bootstrap.runtime(self.work / "other install", None, "digest")
+                self.assertEqual(caught.exception.errno, errno.EIO)
 
     @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
     def test_a_bundle_reached_through_a_symlinked_folder_is_verified(self):

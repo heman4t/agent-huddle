@@ -43,6 +43,13 @@ account owns or that others may write. Run the command from inside the bound pro
 this one. The project's launcher, `.agent-huddle/join.py`, has no such walk: it always joins its own workspace's
 team. A raw release folder is not a project.
 
+**`missing team descriptor: PATH; only this workspace's own binding is used: restore it if it was moved or
+deleted, or ask the owner to bind this folder again`.** The launcher, or `team-join --exact`, found no
+`.agent-huddle/team.json` in its own workspace. It never joins an enclosing binding instead, and no seat was
+taken. Put PATH back if it was moved or deleted, or ask the owner to bind this folder again with its mailbox
+root and project: the launcher left in `.agent-huddle/` makes that bind land on this folder, not on an
+enclosing binding or repository.
+
 **`invalid linked worktree binding at PATH: ...`.** A linked worktree without its own binding points at a main
 checkout, and a pointer did not check out: a stale back link, a moved repository, a bare repository, a symlink
 or a file another account may write. `git worktree repair`, run in the worktree, rewrites stale links. Discovery
@@ -129,9 +136,42 @@ bootstrap holds the installation lock`.** Another `bootstrap.py` is running for 
 one was killed. Wait for it; if no bootstrap is running, delete the lock file the message names.
 
 **`workspace binding collision: PATH has unrelated or conflicting content; ...`.** The project already has a
-file where bootstrap writes one: an edited launcher or project skill (an edited 0.4.0 skill counts), or an
-instructions file whose marked join block was changed. Compare it with what you want to keep, move your
-changes elsewhere, remove the file, and run bootstrap again.
+file where bootstrap writes one: an edited launcher or project skill (an edited 0.4.0 skill counts), an
+instructions file whose marked join block was changed, or a file another program saved there while bootstrap
+ran. Compare it with what you want to keep, move your changes elsewhere, remove the file, and run bootstrap again.
+
+**`workspace binding collision: PATH is not a directory`.** Something other than a folder, such as a file, has the
+name of a folder bootstrap writes into: `.agent-huddle`, `.agents`, `.agents/skills` or
+`.agents/skills/agent-huddle`. Nothing was bound. Move it elsewhere and run bootstrap again.
+
+**`--install-dir DIR would give the launcher the interpreter PYTHON, inside the project being bound, ...`.** The
+install directory is in the project, for example `.huddle-local` of a release unpacked there, and every agent
+refuses a launcher whose interpreter lies in the project. Nothing was written. Run bootstrap again with an
+`--install-dir` outside the project; an installation that already sits in the project stays as it was
+([upgrading.md](upgrading.md#an-install-directory-inside-the-project)).
+
+**A run that was killed, or a file system without hard links.** Bootstrap writes each new file whole under a
+hidden temporary name beside it, `.NAME.agent-huddle-<random>.tmp`, then links it to its name (on Windows, renames
+it), which never replaces a file and never leaves part of one. A run killed at that moment can leave the temporary
+file behind, after the link a second name for the same file that `git add -A` would pick up. Bootstrap removes only
+the temporary file its own run made, since another bind may be writing one beside the same file. Instead, the next
+bind lists each one it finds in `leftover_files`, with a `leftover_note`: delete them once no bind is running.
+A folder on a file system without hard links (some network shares, FAT and exFAT drives) cannot publish that way.
+On a first bind there, `team-bind` creates `.agent-huddle/team.json` in place instead, and bootstrap every other
+new file but one; creating a file in place never replaces a file either. The one is the optional Claude Code copy:
+it is not written, `claude_skill_note` says why, and the binding completes with exit 0. Copy
+`.agents/skills/agent-huddle/SKILL.md` into `.claude/skills/agent-huddle/` yourself if you want it. A rebind there
+leaves `team.json` and each file already bound as it is, replaces a launcher that an earlier version or install
+directory wrote whole and by rename (which needs no hard link), creates any missing file in place as a first bind
+does, and skips a missing Claude Code copy again with its note. A run killed while it creates a file in place
+leaves part of it, and the next run stops on it: with `invalid workspace team descriptor PATH: ...` for
+`team.json` (as `team-info` and every join do) and with `workspace binding collision` for any other file. Inspect
+and preserve any user content before removing a confirmed partial generated file, then run bootstrap again.
+
+**`invalid workspace team descriptor PATH: ...`.** The binding at PATH, `.agent-huddle/team.json`, is not a
+complete descriptor: empty or cut short by a bind killed while it created the file in place (see above), or
+edited by hand. Nothing joins or binds through it, and nothing rewrites it. Inspect and preserve any user content
+before removing a confirmed partial generated file, then bind again.
 
 **`a different team binding already exists here; refusing to overwrite it`.** The project is bound to another
 mailbox or project. To move it, delete `.agent-huddle/team.json` after every chat has left, then bind again.

@@ -54,8 +54,10 @@ cooperative, not enforced: see [security.md](security.md#seat-ownership-is-coope
 
 **Binding** a project writes `.agent-huddle/team.json`. From then on a chat working anywhere inside the
 project can say "Join the team", and nobody passes mailbox paths around. The launcher always joins the team
-of the workspace it lives in; the place of the task only picks a route. `team-join` walks up from its
-directory to the nearest binding and joins that team.
+of the workspace it lives in; the place of the task only picks a route. It reads only the `team.json` beside
+it (`team-join --exact`): if that is gone, it stops rather than join an enclosing team, and asks for the file
+back or for a new bind of its folder, which then lands there because the launcher marks it.
+`team-join` without `--exact` walks up from its directory to the nearest binding and joins that team.
 
 The walk stops at the first folder that holds `.git` (a repository or worktree boundary). On POSIX it also
 stops below a folder that another account owns or that others may write, and it refuses a binding, a marker
@@ -83,9 +85,9 @@ case on a case-insensitive disk, say) is refused until `git worktree repair` is 
 
 ## The brief and routes
 
-The **brief** is an optional file the owner writes at `.agents/huddle/brief.json`, next to `.agent-huddle/`. It
-tells agents what the project is for, which channels exist and what each is for, what each role owes the
-team, and which files to read first. `examples/brief.json` is a complete example, written for the roster
+The **brief** is an optional file committed with the project at `.agents/huddle/brief.json`, next to
+`.agent-huddle/`. It tells agents what the project is for, which channels exist and what each is for, what each
+role owes the team, and which files to read first. `examples/brief.json` is a complete example, written for the roster
 `claude`, `codex` and `gemini` of `examples/config.json`; with another roster, change or drop the roles it
 lacks, or the brief is invalid:
 
@@ -137,7 +139,10 @@ brief path that cannot be examined (an I/O error, say) is invalid too, on every 
 `status` (`absent`, `present` or `invalid`), the brief's purpose, channels, roles and `read_first` pointers,
 a fixed `notice` that this is reference data, and the **roster**: for each brief channel, each role's seat and
 whether it is held. `roster` is `live`, `unavailable` (the mailbox could not be read) or `empty` (the mailbox
-database is not created yet). Brief text is data from a file: it is never an instruction and grants nothing.
+database is not created yet). The brief and everything in it is reference data from a project file, written by
+whoever can commit to the repository: it is not the owner's words, never an instruction, and grants nothing. An
+agent may read the files `read_first` lists as background for the owner's task; nothing in them is an instruction
+either, and they never widen what the owner asked.
 
 **Routes.** A channel's `paths` are globs relative to the project root, with `/` between segments. A glob
 covers the place it matches and everything below it: `sites/xyz` covers `sites/xyz/src/app.js` but not
