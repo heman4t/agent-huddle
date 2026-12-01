@@ -282,10 +282,9 @@ def _adoption(file):
     not.
 
     One descriptor that never follows a link gives the kind, owner, names, mode and bytes, and the name must still be
-    that file: where nothing stops the open following a link (Windows), only the name shows one. The copy is the owner's
-    and is never changed: a chmod would reach every other name of it. So it is adopted only as a plain file of this
-    user's with one name that no one else may write: through a second name its text can change unseen. A name a killed
-    run of ours left beside it is not counted: plan only discounts it, and the applied run deletes it.
+    that file: where nothing stops the open following a link (Windows), only the name shows one. On POSIX the uid
+    must match, the group and other write bits must be clear and only staged or kept names for the same file are
+    discounted. ACLs are not examined. The copy's mode is never changed.
     """
     try:
         fd = os.open(file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)

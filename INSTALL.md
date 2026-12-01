@@ -115,9 +115,10 @@ Gemini CLI's, so Antigravity counts as present only when `~/.gemini/antigravity`
 `~/.gemini/antigravity-ide` or `~/.gemini/antigravity-cli` exists; otherwise the plan says
 `unknown` and only `--host antigravity` installs it. Likewise Gemini CLI counts as present only when
 `~/.gemini/tmp`, where it keeps its sessions, exists; otherwise it is `unknown` and only
-`--host gemini-cli` installs it. Add `--host NAME`, repeated, to limit it. A skill of the same name
-that it did not install, or a symlink in the path, is refused and left alone. A location that cannot
-be written, or a host whose directory cannot be read (its row then says `"present": "unknown"`), is
+`--host gemini-cli` installs it. Add `--host NAME`, repeated, to limit it. A symlink in the path or an
+unrelated skill of the same name is refused. A copy you made by hand of this release's exact skill can be
+adopted under the checks in [Uninstall](#uninstall). A location that cannot be written, or a host whose
+directory cannot be read (its row then says `"present": "unknown"`), is
 reported as `fail: ...`; the command installs the rest and then exits 2. Without `--yes` it prints
 the plan and exits 2.
 
@@ -230,8 +231,11 @@ Remove only what the owner names.
   removed and exits 2; add `--yes` to remove it. A file that was edited after it was installed, or
   that this tool did not install, is kept and reported. So is this release's text with no receipt
   beside it, which may be a copy you made by hand: `hosts install --yes` adopts it, and uninstall
-  then removes it. If others can write the copy or it has another name beyond those an interrupted install
-  left for the same file, the install row explains the refusal. A refused copy keeps its staging name.
+  then removes it. Adoption checks that `SKILL.md` names the opened regular file and that its bytes match.
+  On POSIX, including macOS, the copy must have your UID and neither group nor other write mode bits.
+  Its link count must be one after discounting recognized staging or recovery names for the same file.
+  Windows checks the file kind, bytes and name identity. The installer does not examine ACLs on any platform.
+  A refused copy keeps its staging name.
   `hosts install --yes` removes that name when it adopts the copy or finds it unchanged.
   With `--host NAME`, a copy is kept when a
   host you did not name, and that is present, reads it now (it is the first copy of ours in that

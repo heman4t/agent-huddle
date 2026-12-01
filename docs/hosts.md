@@ -72,9 +72,9 @@ What the command promises, each pinned by a test:
 - A host's own directory is never created. `~/.agents`, which belongs to no single host, is created when a
   host it serves is present.
 - Only `SKILL.md` and a receipt, `.agent-huddle-receipt.json`, are written: files 0600, new directories 0700.
-  A copy you made that `install` adopts (below) keeps its own mode, so only one that no one else may write is
-  adopted. No settings file and no MCP file is created or changed.
-- A symlink anywhere on the way is refused. A skill of the same name that it did not install is refused and
+  A copy you made that `install` adopts keeps its existing mode. No settings file and no MCP file is created
+  or changed.
+- A symlink anywhere on the way is refused. An unrelated skill of the same name is refused and
   left byte for byte. Its own copy that you edited is refused as "changed since it was installed".
 - `install` is idempotent and replaces only a file whose bytes still match its receipt, which is how a later
   release replaces this one's text. `uninstall` removes a file only while it still matches its receipt, or holds
@@ -82,11 +82,13 @@ What the command promises, each pinned by a test:
   receipt, this release's exact text may be a copy you made by hand, so `uninstall` keeps it: `keep: SKILL.md holds
   this release's exact text, but no receipt records that agent-huddle placed it (a copy made by hand, or an install
   interrupted before its receipt); run install to adopt it, or delete it yourself`. `install` adopts it by writing
-  only the receipt, and `uninstall` then removes it. The copy itself is never changed, not even its mode, since a
-  chmod would reach every other name of the file. So it is adopted only as a plain file of yours, with one name, that
-  no one else may write (on Windows, where those are ACLs, only its kind and bytes are checked). A name that a run
-  killed before deleting it left beside `SKILL.md` for the same file (its staged copy, `.agent-huddle-staging-` + 8
-  characters, or a copy it put back, named as below) is excluded from the count. `install --yes` removes the
+  only the receipt, and `uninstall` then removes it. On every platform, `install` checks that the file is
+  regular, its bytes match this release's skill, and the name `SKILL.md` still refers to the opened file.
+  On POSIX, including macOS, the owner UID must match the user's UID, and the group and other write bits must
+  both be clear. The hard-link count must be one after excluding recognized staging or recovery names beside
+  `SKILL.md` that identify the same file (a `.agent-huddle-staging-` name with its eight-character suffix,
+  or the recovery name described below). Windows checks only the file kind, bytes and name identity.
+  Adoption does not examine access control lists (ACLs) on any platform. `install --yes` removes the
   staging name when it adopts the copy or finds it unchanged. For an unchanged copy, the installer preserves
   a separate staged file that may belong to another run. A refused copy keeps its staging name. Its row reads
   `refuse: PATH holds this release's skill but others may write it (mode 0666); run chmod 600 PATH, then install
@@ -95,9 +97,9 @@ What the command promises, each pinned by a test:
   of your own, then install again`.
   `refuse: changed while it was checked: PATH` can mean that `SKILL.md` was replaced or gained another name
   during the check.
-  `install` and `uninstall` both check the copy they have just taken aside with one rename, so an edit saved after
-  the plan was made goes back in place and its row says "changed since it was installed"; a file saved there
-  meanwhile is never overwritten. If a new `SKILL.md` was saved before an edited copy could go
+  `install` and `uninstall` both check the copy they have just taken aside with one rename, so an edit saved
+  after the plan was made goes back in place and its row says "changed since it was installed"; a file saved
+  there meanwhile is never overwritten. If a new `SKILL.md` was saved before an edited copy could go
   back, the edited copy stays beside it as `.agent-huddle-kept-...-SKILL.md`, and the row names it.
 - The new copy is placed with a hard link (on Windows, a rename), which never replaces a file, and the old copy is
   deleted only after that: a write that fails puts the old copy back, and if that fails too, its `fail:` row names
@@ -107,8 +109,8 @@ What the command promises, each pinned by a test:
   an overwrite; nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there
   yourself`. Do that (over an earlier release's copy too), then run `install --yes` again: a `SKILL.md` that holds
   exactly this release's text, with no receipt or an earlier one, needs only the receipt, which takes no hard link,
-  so it is written and the row says `install`; the next run says `unchanged`. The copy must be one that `install`
-  adopts, as above: `chmod 600` it if others may write it.
+  so it is written and the row says `install`; the next run says `unchanged`. The adoption checks above apply.
+  If the POSIX mode has a group or other write bit set, `chmod 600` clears those bits.
 - A run killed after taking `SKILL.md` aside, or a copy that could not go back, leaves it as
   `.agent-huddle-kept-` + 16 lowercase hex digits + `-SKILL.md`. Only that exact name counts: a backup you named
   yourself, even with that prefix, is never put back, deleted or listed. When `SKILL.md` is gone and such a copy is
@@ -122,9 +124,9 @@ What the command promises, each pinned by a test:
   it`. Beside a `SKILL.md`, a second name for it or an unedited copy of ours is deleted. Every other copy is left
   alone, and every row for its location names it, in `plan` and when applied: with `SKILL.md` gone, `refuse: a copy
   of SKILL.md kept aside is at PATH; inspect it, then move it back as SKILL.md or delete it` (`keep: ...` for
-  uninstall); beside one, `; a copy of SKILL.md kept aside is at PATH` after the row's action. Once a run has acted,
-  its rows name the copies still there: one that another run drops meanwhile is not named, and if they cannot be
-  listed, the row keeps what it did and adds `; copies of SKILL.md kept aside could not be listed: ERROR`.
+  uninstall); beside one, `; a copy of SKILL.md kept aside is at PATH` after the row's action. Once a run has
+  acted, its rows name the copies still there. If they cannot be listed, the row keeps what it did and adds
+  `; copies of SKILL.md kept aside could not be listed: ERROR`.
 - An entry starting with `.agent-huddle-staging-` may belong to you or another run. Each host row lists the
   possible staged files it leaves in place. If these are the only entries, uninstall reports `absent`. Inspect
   them once no `hosts` command is running and remove only confirmed leftovers. An install can clean up an exact
