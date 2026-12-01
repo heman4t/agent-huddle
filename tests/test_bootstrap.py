@@ -751,6 +751,92 @@ class BootstrapTests(unittest.TestCase):
                     with self.assertRaises(PermissionError):
                         call()
 
+    def test_a_workspace_entry_that_cannot_be_examined_stops_the_bind_before_team_bind_on_every_python(self):
+        # From Python 3.14 Path.exists() and is_*() read an unsearchable .agents as empty: preflight passed, team-bind
+        # published team.json, and only the skill's write failed, leaving team.json and join.py behind.
+        if os.name != "posix" or os.geteuid() == 0:
+            self.skipTest("an unsearchable directory needs a non-root POSIX account")
+        bootstrap = self.module()
+        python314 = patch.multiple(Path, exists=lambda path: os.path.exists(path),
+                                   is_dir=lambda path: os.path.isdir(path), is_file=lambda path: os.path.isfile(path),
+                                   is_symlink=lambda path: os.path.islink(path))
+        for name, pathlib in (("native", None), ("3.14", python314)):
+            with self.subTest(pathlib=name):
+                repo = self.work / name
+                (repo / ".agents").mkdir(parents=True)
+                os.chmod(repo / ".agents", 0)
+                self.addCleanup(os.chmod, repo / ".agents", 0o700)
+                argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail),
+                        "--project", "demo", "--agent", "writer", "--agents", "writer", "reader",
+                        "--bind-workspace", str(repo)]
+                with patch.object(sys, "argv", argv), pathlib or patch.dict({}), \
+                        redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(bootstrap.main(), 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(json.loads(err.getvalue())["error"],
+                                 f"[Errno 13] Permission denied: '{repo.resolve() / '.agents' / 'skills'}'")
+                self.assertEqual(os.listdir(repo), [".agents"])  # Neither team.json nor join.py was published.
+
+    def test_a_reused_runtime_or_mailbox_entry_that_cannot_be_examined_is_the_error_on_every_python(self):
+        # Each of these can predate the run, and from Python 3.14 is_file() and exists() answer False to any OSError:
+        # an unsearchable installed package read as "differs from wheel", an installed file that cannot be examined
+        # went uncounted, a database behind a locked directory read as "no database", and a runtime that could not be
+        # examined was built over.
+        if os.name != "posix" or os.geteuid() == 0:
+            self.skipTest("an unsearchable directory needs a non-root POSIX account")
+        bootstrap = self.module()
+        python314 = patch.multiple(Path, exists=lambda path: os.path.exists(path),
+                                   is_dir=lambda path: os.path.isdir(path), is_file=lambda path: os.path.isfile(path),
+                                   is_symlink=lambda path: os.path.islink(path))
+        env = Path(self.call()["python"]).parents[1]
+        digest = hashlib.sha256(self.wheel.read_bytes()).hexdigest()
+        package = next(env.glob("lib/python*/site-packages/agent_huddle"))
+        (package / "extra").mkdir()
+        (package / "extra" / "unlisted.py").write_text("", encoding="utf-8")
+        root, locked = self.work / "mailbox", self.work / "locked"
+        root.mkdir()
+        locked.mkdir()
+        (root / "config.json").write_text("{}", encoding="utf-8")
+        (root / "mailbox.sqlite3").symlink_to(locked / "mailbox.sqlite3")
+        args = argparse.Namespace(project="demo", agents=["one", "two"])
+
+        def database():
+            with patch.object(bootstrap, "run", return_value='{"demo": ["one", "two"]}'):  # the config validator
+                bootstrap.configure_mailbox(["unused"], ["unused"], root, args)
+
+        def reuse():
+            bootstrap.verified_environment(env, self.wheel, digest, True)
+
+        for case, (directory, mode, call) in {"installed package": (package, 0, reuse),
+                                              "installed file": (package / "extra", 0o400, reuse),
+                                              "mailbox database": (locked, 0, database)}.items():
+            os.chmod(directory, mode)
+            try:
+                for name, pathlib in (("native", None), ("3.14", python314)):
+                    with self.subTest(case=case, pathlib=name), pathlib or patch.dict({}):
+                        with self.assertRaises(PermissionError):
+                            call()
+            finally:
+                os.chmod(directory, 0o700)
+        # A runtime directory whose own entry fails with an I/O error, as on a damaged disk or a stale network mount.
+        broken = self.work / "other install" / "envs" / f"{bootstrap.VERSION}-digest"
+        broken.mkdir(parents=True)
+
+        def failing(call):
+            def wrapper(path, *args, **kwargs):
+                if str(path) == str(broken):
+                    raise OSError(errno.EIO, "simulated I/O error", str(path))
+                return call(path, *args, **kwargs)
+            return wrapper
+
+        for name, pathlib in (("native", None), ("3.14", python314)):
+            with self.subTest(case="runtime", pathlib=name), pathlib or patch.dict({}), \
+                    patch.multiple(os, stat=failing(os.stat), lstat=failing(os.lstat)), \
+                    patch.object(bootstrap.venv, "EnvBuilder", side_effect=AssertionError("built over it")):
+                with self.assertRaises(OSError) as caught:
+                    bootstrap.runtime(self.work / "other install", None, "digest")
+                self.assertEqual(caught.exception.errno, errno.EIO)
+
     @unittest.skipIf(os.name == "nt", "creating a symlink needs a privilege on Windows")
     def test_a_bundle_reached_through_a_symlinked_folder_is_verified(self):
         # macOS's own temporary folder (/var -> /private/var) is such a path: each listed file is resolved, so the

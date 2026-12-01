@@ -166,7 +166,7 @@ def runtime(target, wheel, digest):
         options = verified_environment(env, wheel, digest, True)
         smoke(options + ["-m", "agent_huddle"])
         return options, True
-    if env.exists():
+    if _mode(env, follow=True):
         raise SetupError(f"incomplete installation at {env}; inspect it or choose a fresh --install-dir")
     env.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # As long as the final name, so relocating the scripts substitutes the path byte for byte.
@@ -207,11 +207,11 @@ def verified_environment(env, wheel, digest, reused):
         for member in members:
             if ".." in PurePosixPath(member).parts:
                 raise SetupError("invalid package member")
-            file = packages / member
-            if not file.is_file() or file.read_bytes() != archive.read(member):
+            file = packages / member  # _mode, as a reused runtime's files predate this run
+            if not stat.S_ISREG(_mode(file, follow=True)) or file.read_bytes() != archive.read(member):
                 raise SetupError(f"installed package differs from wheel: {member}; choose a new --install-dir")
         actual = {p.relative_to(packages).as_posix() for p in (packages / "agent_huddle").rglob("*")
-                  if p.is_file() and "__pycache__" not in p.parts}
+                  if "__pycache__" not in p.parts and stat.S_ISREG(_mode(p, follow=True))}
         if actual != members:
             raise SetupError("installed package has unexpected files; choose a new --install-dir")
     return options
@@ -241,7 +241,7 @@ def configure_mailbox(prefix, options, root, args):
         roster = json.loads(run(options + ["-c", validator, str(root)]))
         if roster.get(args.project) != sorted(args.agents):
             raise SetupError("existing config roster differs; reuse its exact roster or choose a new root")
-        if not (root / "mailbox.sqlite3").is_file():
+        if not stat.S_ISREG(_mode(root / "mailbox.sqlite3", follow=True)):
             raise SetupError("existing config has no database; inspect the root before explicit init")
     else:
         if _mode(root, follow=True) and any(root.iterdir()):
@@ -386,7 +386,7 @@ def local_path(workspace, relative):
     path = workspace
     for part in Path(relative).parts:
         path = path / part
-        if path.is_symlink():
+        if stat.S_ISLNK(_mode(path)):  # an entry that cannot be examined raises here, before team-bind
             raise SetupError(f"workspace binding refuses symlink: {path}")
     return path
 
@@ -397,9 +397,10 @@ def lf(data):
 
 
 def preflight(path, content, guidance=False):
-    if not path.exists():
+    mode = _mode(path, follow=True)
+    if not mode:
         return None
-    if not path.is_file():
+    if not stat.S_ISREG(mode):
         raise SetupError(f"workspace binding collision: {path} is not a file")
     current = path.read_bytes()
     if guidance:
