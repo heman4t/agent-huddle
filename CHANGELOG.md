@@ -27,6 +27,9 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
   stdout. JSON left them raw, so a message body holding one could split the one-line output for a reader that
   breaks lines on them and pose as a second line. The values are unchanged. Message bodies are printed only
   inside JSON; no text-mode output carries one ([security.md](docs/security.md)).
+- The MCP `huddle_read` returns the message as the same one escaped JSON line, instead of the SDK's indented
+  JSON, which left those characters raw in the text the model reads. The values are unchanged. No tool returns
+  structured content, as before; this is now set explicitly.
 - A sender's retry of a message whose body was retired now says how that message ended, for example
   `message finished (completed) and its body was retired after 24-hour retention; this id cannot be reused`,
   so a lost reply to a send is not taken for a failed send. Only a send that matches that message's sender,
