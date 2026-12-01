@@ -44,15 +44,15 @@ none of a host's own directories, that host's row says `"present": "unknown"`, t
 it, and `--host gemini-cli` or `--host antigravity` installs it.
 
 Where those directories come from: Gemini CLI says "Sessions are stored in
-`~/.gemini/tmp/<project_hash>/chats/`" ([session management](https://geminicli.com/docs/cli/session-management/)),
-so a Gemini CLI that has run one session has `~/.gemini/tmp`. Antigravity's documentation names
-`~/.gemini/antigravity` for the App and IDE ([MCP](https://antigravity.google/docs/mcp)), and
-`~/.gemini/antigravity-cli` and `~/.gemini/antigravity-ide` for the CLI and the IDE
-([settings](https://antigravity.google/docs/settings)); it does not say when they are created. No official
-Antigravity page read on 2026-11-30 names `~/.gemini/tmp`. Two third-party READMEs say Antigravity writes
-session files there too; that was not checked on a real install. If it holds, a home with only Antigravity
-counts Gemini CLI as present once Antigravity has run, so `install` writes `~/.agents/skills` for it and
-removing that copy takes `uninstall --host gemini-cli` as well.
+`~/.gemini/tmp/<project_hash>/chats/`" ([session
+management](https://geminicli.com/docs/cli/session-management/)), so a Gemini CLI that has run one session has
+`~/.gemini/tmp`. Antigravity's documentation names `~/.gemini/antigravity` for the App and IDE
+([MCP](https://antigravity.google/docs/mcp)), and `~/.gemini/antigravity-cli` and `~/.gemini/antigravity-ide`
+for the CLI and the IDE ([settings](https://antigravity.google/docs/settings)); it does not say when they are
+created. No official Antigravity page read on 2026-11-30 names `~/.gemini/tmp`. Two third-party READMEs say
+Antigravity writes session files there too; that was not checked on a real install. If it holds, a home with
+only Antigravity counts Gemini CLI as present once Antigravity has run, so `install` writes `~/.agents/skills`
+for it and removing that copy takes `uninstall --host gemini-cli` as well.
 
 Other limits:
 
@@ -79,54 +79,54 @@ What the command promises, each pinned by a test:
 - `install` is idempotent and replaces only a file whose bytes still match its receipt, which is how a later
   release replaces this one's text. `uninstall` removes a file only while it still matches its receipt, or holds
   this release's text beside a receipt, which an update killed before replacing the receipt leaves. Without a
-  receipt, this release's exact text may be a copy you made by hand, so `uninstall` keeps it: `keep: SKILL.md holds
-  this release's exact text, but no receipt records that agent-huddle placed it (a copy made by hand, or an install
-  interrupted before its receipt); run install to adopt it, or delete it yourself`. `install` adopts it by writing
-  only the receipt, and `uninstall` then removes it. On every platform, `install` checks that the file is
-  regular, its bytes match this release's skill, and the name `SKILL.md` still refers to the opened file.
-  On POSIX, including macOS, the owner UID must match the user's UID, and the group and other write bits must
-  both be clear. The hard-link count must be one after excluding recognized staging or recovery names beside
-  `SKILL.md` that identify the same file (a `.agent-huddle-staging-` name with its eight-character suffix,
-  or the recovery name described below). Windows checks only the file kind, bytes and name identity.
-  Adoption does not examine access control lists (ACLs) on any platform. `install --yes` removes the
-  staging name when it adopts the copy or finds it unchanged. For an unchanged copy, the installer preserves
-  a separate staged file that may belong to another run. A refused copy keeps its staging name. Its row reads
-  `refuse: PATH holds this release's skill but others may write it (mode 0666); run chmod 600 PATH, then install
-  again`, `... but it has another name; replace it with a plain copy, then install again` (or `N other names`,
-  counting only the names that are not ours), or `... but another user owns it (uid N); replace it with a copy
-  of your own, then install again`.
-  `refuse: changed while it was checked: PATH` can mean that `SKILL.md` was replaced or gained another name
-  during the check.
-  `install` and `uninstall` both check the copy they have just taken aside with one rename, so an edit saved
-  after the plan was made goes back in place and its row says "changed since it was installed"; a file saved
-  there meanwhile is never overwritten. If a new `SKILL.md` was saved before an edited copy could go
-  back, the edited copy stays beside it as `.agent-huddle-kept-...-SKILL.md`, and the row names it.
-- The new copy is placed with a hard link (on Windows, a rename), which never replaces a file, and the old copy is
-  deleted only after that: a write that fails puts the old copy back, and if that fails too, its `fail:` row names
-  where the old copy is kept. A skills folder on a file system without hard links (FAT, exFAT, some network drives)
-  is refused before `SKILL.md` is touched, since a rename that replaces could discard a file saved at that moment:
-  `fail: FOLDER is on a file system that makes no hard links (...), so the skill cannot be placed without risking
-  an overwrite; nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there
-  yourself`. After copying the skill, run `install --yes` again. A `SKILL.md` that holds this release's exact
-  text, with no receipt or an earlier recognized one, needs only the receipt. The adoption checks above apply.
-  On success the row says `install` and the next run says `unchanged`.
-  If the POSIX mode has a group or other write bit set, `chmod 600` clears those bits.
+  receipt, this release's exact text may be a copy you made by hand, so `uninstall` keeps it: `keep: SKILL.md
+  holds this release's exact text, but no receipt records that agent-huddle placed it (a copy made by hand, or
+  an install interrupted before its receipt); run install to adopt it, or delete it yourself`. `install` adopts
+  it by writing only the receipt, and `uninstall` then removes it. On every platform, `install` checks that the
+  file is regular, its bytes match this release's skill, and the name `SKILL.md` still refers to the opened
+  file. On POSIX, including macOS, the owner UID must match the user's UID, and the group and other write bits
+  must both be clear. The hard-link count must be one after excluding recognized staging or recovery names
+  beside `SKILL.md` that identify the same file (a `.agent-huddle-staging-` name with its eight-character
+  suffix, or the recovery name described below). Windows checks only the file kind, bytes and name identity.
+  Adoption does not examine access control lists (ACLs) on any platform. `install --yes` removes the staging
+  name when it adopts the copy or finds it unchanged. For an unchanged copy, the installer preserves a separate
+  staged file that may belong to another run. A refused copy keeps its staging name. Its row reads `refuse: PATH
+  holds this release's skill but others may write it (mode 0666); run chmod 600 PATH, then install again`, `...
+  but it has another name; replace it with a plain copy, then install again` (or `N other names`, counting only
+  the names that are not ours), or `... but another user owns it (uid N); replace it with a copy of your own,
+  then install again`. `refuse: changed while it was checked: PATH` can mean that `SKILL.md` was replaced or
+  gained another name during the check. `install` and `uninstall` both check the copy they have just taken aside
+  with one rename, so an edit saved after the plan was made goes back in place and its row says "changed since
+  it was installed"; a file saved there meanwhile is never overwritten. If a new `SKILL.md` was saved before an
+  edited copy could go back, the edited copy stays beside it as `.agent-huddle-kept-...-SKILL.md`, and the row
+  names it.
+- The new copy is placed with a hard link (on Windows, a rename), which never replaces a file, and the old copy
+  is deleted only after that: a write that fails puts the old copy back, and if that fails too, its `fail:` row
+  names where the old copy is kept. A skills folder on a file system without hard links (FAT, exFAT, some
+  network drives) is refused before `SKILL.md` is touched, since a rename that replaces could discard a file
+  saved at that moment: `fail: FOLDER is on a file system that makes no hard links (...), so the skill cannot be
+  placed without risking an overwrite; nothing was changed: copy
+  plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there yourself`. After copying the skill,
+  run `install --yes` again. A `SKILL.md` that holds this release's exact text, with no receipt or an earlier
+  recognized one, needs only the receipt. The adoption checks above apply. On success the row says `install` and
+  the next run says `unchanged`. If the POSIX mode has a group or other write bit set, `chmod 600` clears those
+  bits.
 - A run killed after taking `SKILL.md` aside, or a copy that could not go back, leaves it as
   `.agent-huddle-kept-` + 16 lowercase hex digits + `-SKILL.md`. Only that exact name counts: a backup you named
-  yourself, even with that prefix, is never put back, deleted or listed. When `SKILL.md` is gone and such a copy is
-  the only one, a plain file of yours, unedited (it matches the receipt, or this release's text), `install --yes`
-  and `uninstall --yes` first put it back, never over a file, and then decide as usual; `plan` says
+  yourself, even with that prefix, is never put back, deleted or listed. When `SKILL.md` is gone and such a copy
+  is the only one, a plain file of yours, unedited (it matches the receipt, or this release's text), `install
+  --yes` and `uninstall --yes` first put it back, never over a file, and then decide as usual; `plan` says
   `restore: a copy of SKILL.md kept aside is at PATH; it goes back as SKILL.md first, ...` and writes nothing.
   Putting it back takes a hard link, and `plan` cannot tell whether the file system makes them, so its row adds
   `putting it back needs hard links: on a file system without them, move it back as SKILL.md yourself, or delete
   it`; there the applied run fails the location with `fail: a copy of SKILL.md kept aside is at PATH; putting it
-  back needs hard links, which this file system does not make (...): move it back as SKILL.md yourself, or delete
-  it`. Beside a `SKILL.md`, a second name for it or an unedited copy of ours is deleted. Every other copy is left
-  alone, and every row for its location names it, in `plan` and when applied: with `SKILL.md` gone, `refuse: a copy
-  of SKILL.md kept aside is at PATH; inspect it, then move it back as SKILL.md or delete it` (`keep: ...` for
-  uninstall); beside one, `; a copy of SKILL.md kept aside is at PATH` after the row's action. Once a run has
-  acted, its rows name the copies still there. If they cannot be listed, the row keeps what it did and adds
-  `; copies of SKILL.md kept aside could not be listed: ERROR`.
+  back needs hard links, which this file system does not make (...): move it back as SKILL.md yourself, or
+  delete it`. Beside a `SKILL.md`, a second name for it or an unedited copy of ours is deleted. Every other copy
+  is left alone, and every row for its location names it, in `plan` and when applied: with `SKILL.md` gone,
+  `refuse: a copy of SKILL.md kept aside is at PATH; inspect it, then move it back as SKILL.md or delete it`
+  (`keep: ...` for uninstall); beside one, `; a copy of SKILL.md kept aside is at PATH` after the row's action.
+  Once a run has acted, its rows name the copies still there. If they cannot be listed, the row keeps what it
+  did and adds `; copies of SKILL.md kept aside could not be listed: ERROR`.
 - An entry starting with `.agent-huddle-staging-` may belong to you or another run. Each host row lists the
   possible staged files it leaves in place. If these are the only entries, uninstall reports `absent`. Inspect
   them once no `hosts` command is running and remove only confirmed leftovers. An install can clean up an exact
@@ -207,9 +207,10 @@ Sources: [hooks](https://code.claude.com/docs/en/hooks), [skills](https://code.c
 - **Instructions.** Claude Code reads `CLAUDE.md`. With both `CLAUDE.md` and `AGENTS.md` present it reads
   only `CLAUDE.md`, so a `CLAUDE.md` should import the other with the line `@AGENTS.md`. Binding with
   `--add-agent-guidance` creates a missing `CLAUDE.md` as exactly that line.
-- **MCP.** `claude mcp add agent-huddle --scope local --transport stdio -e "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" -e "HUDDLE_AGENT=$ROLE" -e "HUDDLE_SESSION=$CHAT_ID" -- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server`.
-  The server name must come before `-e`: `-e` takes several values and would swallow it (checked with Claude
-  Code 2.1.252). Check with `/mcp`.
+- **MCP.** `claude mcp add agent-huddle --scope local --transport stdio -e
+  "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" -e "HUDDLE_AGENT=$ROLE" -e "HUDDLE_SESSION=$CHAT_ID" --
+  "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server`. The server name must come before `-e`: `-e` takes several
+  values and would swallow it (checked with Claude Code 2.1.252). Check with `/mcp`.
 - **Hook.** Put it in `.claude/settings.local.json`, the file Claude Code keeps out of git, not in the shared
   `.claude/settings.json`. `UserPromptSubmit` runs when a prompt is submitted; Claude Code adds its plain
   stdout to the context, and it takes no matcher. Plain stdout of `PostToolUse` does not reach the model,
@@ -261,15 +262,17 @@ handled: it forces the agent to keep working on whatever arrives.
 ### Codex
 
 Sources: [hooks](https://learn.chatgpt.com/docs/hooks), [skills](https://learn.chatgpt.com/docs/build-skills),
-[MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli), [permissions](https://learn.chatgpt.com/docs/permissions).
+[MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli),
+[permissions](https://learn.chatgpt.com/docs/permissions).
 
 - **Skill and instructions.** Codex reads `AGENTS.md`, and skills in `.agents/skills` of the launch
   directory, the folder above it and the repository root, and in `~/.agents/skills`. Two skills of one name
   are both listed, not merged.
-- **MCP.** `codex mcp add agent-huddle --env "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" --env "HUDDLE_AGENT=$ROLE" --env "HUDDLE_SESSION=$CHAT_ID" -- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server`
+- **MCP.** `codex mcp add agent-huddle --env "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" --env
+  "HUDDLE_AGENT=$ROLE" --env "HUDDLE_SESSION=$CHAT_ID" -- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server`
   (checked with Codex CLI 0.167.0). It answers "Added global MCP server": the entry goes into
-  `~/.codex/config.toml` and every Codex chat of your account then acts as that one seat. Check with
-  `codex mcp list`. A sandboxed Codex shell that cannot write the mailbox is covered in
+  `~/.codex/config.toml` and every Codex chat of your account then acts as that one seat. Check with `codex mcp
+  list`. A sandboxed Codex shell that cannot write the mailbox is covered in
   [troubleshooting.md](troubleshooting.md#codex-can-read-the-mailbox-but-cannot-join-or-send).
 - **Hook.** Use the project file `.codex/hooks.json`; Codex loads hooks only from trusted project layers.
   Codex skips a new or changed hook until you review and trust it with `/hooks`. Plain stdout of
@@ -311,9 +314,9 @@ Sources: [hooks](https://learn.chatgpt.com/docs/hooks), [skills](https://learn.c
 
 ### Gemini CLI
 
-Sources: [hooks](https://geminicli.com/docs/hooks/) and its [reference](https://geminicli.com/docs/hooks/reference/),
-[skills](https://geminicli.com/docs/cli/skills/), [imports](https://geminicli.com/docs/reference/memport/),
-[MCP](https://geminicli.com/docs/tools/mcp-server/).
+Sources: [hooks](https://geminicli.com/docs/hooks/) and its
+[reference](https://geminicli.com/docs/hooks/reference/), [skills](https://geminicli.com/docs/cli/skills/),
+[imports](https://geminicli.com/docs/reference/memport/), [MCP](https://geminicli.com/docs/tools/mcp-server/).
 
 - **Who uses it.** The hooks reference says Gemini CLI was replaced by Antigravity CLI on June 18th, 2026 for
   unpaid-tier and Google One users. They follow the Antigravity section.
@@ -321,9 +324,10 @@ Sources: [hooks](https://geminicli.com/docs/hooks/) and its [reference](https://
   line. Workspace skills are in `.gemini/skills` or the `.agents/skills` alias, user skills in
   `~/.gemini/skills` or `~/.agents/skills`; a workspace skill wins over a user skill of the same name.
 - **Plugin.** `gemini extensions install "$BUNDLE/plugins/agent-huddle"` (not run here).
-- **MCP.** `gemini mcp add -s user -e "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" -e "HUDDLE_AGENT=$ROLE" -e "HUDDLE_SESSION=$CHAT_ID" agent-huddle "$ADAPTER_PYTHON" -- -I -B -m agent_huddle.mcp_server`,
-  written from the documented syntax and not run here. `-s user` writes `~/.gemini/settings.json`, so every
-  Gemini CLI chat of your account acts as that seat.
+- **MCP.** `gemini mcp add -s user -e "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" -e "HUDDLE_AGENT=$ROLE" -e
+  "HUDDLE_SESSION=$CHAT_ID" agent-huddle "$ADAPTER_PYTHON" -- -I -B -m agent_huddle.mcp_server`, written from
+  the documented syntax and not run here. `-s user` writes `~/.gemini/settings.json`, so every Gemini CLI chat
+  of your account acts as that seat.
 - **Hook.** Use the project's `.gemini/settings.json` and keep it uncommitted. Gemini CLI fingerprints project
   hooks and warns before a new or changed one runs. A hook must print only one JSON object on stdout;
   `additionalContext` is added to the prompt for that turn (`BeforeAgent`) or to the tool result
@@ -421,8 +425,8 @@ Sources: [skills](https://cursor.com/docs/context/skills), [plugins](https://cur
 ### Copilot CLI
 
 Copilot CLI reads personal skills in `~/.copilot/skills` and `~/.agents/skills`
-([skills](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills)), so
-`hosts install` serves it from `~/.agents/skills`. Plugin: `copilot plugin install "$BUNDLE/plugins/agent-huddle"`.
+([skills](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills)), so `hosts
+install` serves it from `~/.agents/skills`. Plugin: `copilot plugin install "$BUNDLE/plugins/agent-huddle"`.
 MCP: `copilot mcp add agent-huddle --env ... -- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server`
 ([MCP](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers)). Neither was
 run here, and no hook recipe has been checked.

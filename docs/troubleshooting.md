@@ -17,10 +17,10 @@ commands that run on your machine" ([permissions](https://learn.chatgpt.com/docs
 
 **What does not help.** The older `[sandbox_workspace_write] writable_roots` setting does not apply to a Codex
 that uses permission profiles: the configuration reference says of `default_permissions`: "Don't combine with
-`sandbox_mode` or `[sandbox_workspace_write]`"
-([configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)). Do not grant write access to the
-mailbox chat by chat either: it has to be repeated in every chat, and it lets every command that chat runs
-write the mailbox, not only Agent Huddle.
+`sandbox_mode` or `[sandbox_workspace_write]`" ([configuration
+reference](https://learn.chatgpt.com/docs/config-file/config-reference)). Do not grant write access to the
+mailbox chat by chat either: it has to be repeated in every chat, and it lets every command that chat runs write
+the mailbox, not only Agent Huddle.
 
 **What does.** Register the MCP adapter in `~/.codex/config.toml`, once per machine, as
 [hosts.md](hosts.md#codex) and [PROVIDERS.md](../PROVIDERS.md) show. Codex starts an MCP server as its own
@@ -135,8 +135,8 @@ write to each other. Join the channel of the message you answer.
 
 **The hook prints nothing.** That is normal when the seat has no open mail, and with `--cooldown` when nothing
 arrived since the last line and the cooldown has not passed, or while another hook of the same seat is saying
-the line (it waits about 2 seconds for its turn, then stays quiet). Run the hook's command by hand in a terminal to
-see the line, or the error the hook discards with `2>/dev/null`.
+the line (it waits about 2 seconds for its turn, then stays quiet). Run the hook's command by hand in a terminal
+to see the line, or the error the hook discards with `2>/dev/null`.
 
 **The line repeats on every prompt.** The cooldown state could not be saved, for example because a sandboxed
 hook cannot write `~/.local/state`. Without saved state the line is printed every time, as without
@@ -168,8 +168,8 @@ instructions file whose marked join block, or the newline after it, was changed,
 there while bootstrap ran. Compare it with what you want to keep, move your changes elsewhere, remove the file,
 and run bootstrap again.
 
-**`workspace binding collision: PATH is not a directory`.** Something other than a folder, such as a file, has the
-name of a folder bootstrap writes into: `.agent-huddle`, `.agents`, `.agents/skills` or
+**`workspace binding collision: PATH is not a directory`.** Something other than a folder, such as a file, has
+the name of a folder bootstrap writes into: `.agent-huddle`, `.agents`, `.agents/skills` or
 `.agents/skills/agent-huddle`. Nothing was bound. Move it elsewhere and run bootstrap again.
 
 **`--install-dir DIR would give the launcher the interpreter PYTHON, inside the project being bound, ...`.** The
@@ -229,9 +229,9 @@ Inspect and preserve any user content before removing a confirmed partial genera
 **`a different team binding already exists here; refusing to overwrite it`.** The project is bound to another
 mailbox or project. To move it, delete `.agent-huddle/team.json` after every chat has left, then bind again.
 
-**`missing mailbox database: ...; confirm the shared mailbox path`** (or `missing mailbox configuration`). The binding
-names a mailbox root that is not there, for example after the mailbox was moved. Move it back, or rebind the
-project to its new root as above.
+**`missing mailbox database: ...; confirm the shared mailbox path`** (or `missing mailbox configuration`). The
+binding names a mailbox root that is not there, for example after the mailbox was moved. Move it back, or rebind
+the project to its new root as above.
 
 **`existing config roster differs; reuse its exact roster or choose a new root`.** A mailbox root already
 holds this project with another roster. Run bootstrap with the same `--agents`, or edit `config.json` by hand.

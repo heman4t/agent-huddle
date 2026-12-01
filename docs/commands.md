@@ -304,10 +304,11 @@ What this installed CLI supports, without opening a mailbox: `package_version`, 
 agent-huddle hosts [plan|install|uninstall] [--host NAME]... [--yes]
 ```
 
-Installs the user-level skill where each agent host looks. `plan` (the default) writes nothing; `install`
-and `uninstall` act only with `--yes`, and otherwise print the plan and exit 2. `--host` limits the run to
-`claude-code`, `codex`, `gemini-cli`, `cursor`, `copilot-cli` or `antigravity`. It opens no mailbox and
-never touches settings or MCP files. Locations and rules: [hosts.md](hosts.md#the-skill-in-every-project-agent-huddle-hosts).
+Installs the user-level skill where each agent host looks. `plan` (the default) writes nothing; `install` and
+`uninstall` act only with `--yes`, and otherwise print the plan and exit 2. `--host` limits the run to
+`claude-code`, `codex`, `gemini-cli`, `cursor`, `copilot-cli` or `antigravity`. It opens no mailbox and never
+touches settings or MCP files. Locations and rules:
+[hosts.md](hosts.md#the-skill-in-every-project-agent-huddle-hosts).
 
 ### `bootstrap.py`
 
