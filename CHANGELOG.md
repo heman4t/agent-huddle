@@ -43,8 +43,9 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
   on reuse, bootstrap preserves the runtime and tells you how to rebuild it at the same path.
   A `.writing-*` file left by an interrupted first install no longer makes the install folder appear nonempty.
 - Every copy of the skill, and `AGENTS.md`, gives agents one rule for a launcher: run it only when
-  `git ls-files` lists it and its interpreter is in an `envs/` folder of the Agent Huddle install, outside the
-  project; otherwise ask the owner. The README quickstart and the tutorial run in a throwaway git checkout.
+  `git ls-files .agent-huddle` succeeds and prints nothing (Git does not track it), its first line is the
+  generated header, and it only starts the interpreter it names, in an `envs/` folder outside the project;
+  otherwise ask the owner. The README quickstart and the tutorial run in a throwaway git checkout.
 - A `team.json` that cannot be read or parsed is reported as `invalid workspace team descriptor PATH: ...`.
 
 **Added**
