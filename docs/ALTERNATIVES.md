@@ -37,7 +37,7 @@ Claude Code cross-session messaging was already listed (below) as Claude-only. I
 
 **Where rivals now lead.**
 
-- **Push and wake**: agmsg, hcom, ACC, nattermatic, mozg-ai-relay and Claude Code's own messaging can start a turn in an idle chat. agent-huddle prints notices only when a hook runs.
+- **Push and wake**: agmsg, hcom, ACC, nattermatic, mozg-ai-relay, agent-inbox (with the opt-in `install-hook --rewake`) and Claude Code's own messaging can start a turn in an idle chat. agent-huddle never starts a turn: notices appear when a hook runs or when a `watch` the chat started returns.
 - **Cross-machine**: agmsg's remote teams (with end-to-end encryption), nattermatic, acn, and Claude Code through Anthropic servers. agent-huddle serves one machine.
 - **Enforced sender identity**: AgentsRoom's server-stamped sender and acn's per-member keys. agent-huddle's seat ownership is cooperative.
 - **File reservations**: MCP Agent Mail's reservations, ACC's leased claims and nattermatic's leases. agent-huddle has none.
