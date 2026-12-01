@@ -199,17 +199,17 @@ class SetupReceiptTests(unittest.TestCase):
             self.undo()
         self.assertEqual(foreign.read_bytes(), self.original)
         self.assertTrue(self.new.exists())
-        row["backup"] = str(backup.relative_to(self.state))
+        row["backup"] = backup.relative_to(self.state).as_posix()
         receipt.write_text(json.dumps(value), encoding="utf-8")
         backup.write_bytes(b"edited backup")
-        with self.assertRaisesRegex(ValueError, "backup"):
+        with self.assertRaisesRegex(ValueError, "backup is missing or changed"):
             self.undo()
         self.assertEqual(self.existing.read_bytes(), self.edits[0].after)
         self.assertTrue(self.new.exists())
         backup.write_bytes(self.original)
         value["files"][str(foreign)] = value["files"].pop(str(self.new))
         receipt.write_text(json.dumps(value), encoding="utf-8")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "allowed paths"):
             self.undo()
         self.assertEqual(foreign.read_bytes(), self.original)
 
@@ -255,6 +255,56 @@ class SetupReceiptTests(unittest.TestCase):
             self.undo()
             self.assertFalse(codex.exists())
             self.assertFalse(key.exists())
+
+    def test_receipt_reuses_the_original_backup_with_another_spelling_of_codex_home(self):
+        with tempfile.TemporaryDirectory() as external:
+            folder = Path(external).resolve() / "Custom-Codex"
+            folder.mkdir()
+            other = folder.with_name("CUSTOM-CODEX")
+            if not other.is_dir() or not folder.samefile(other):
+                self.skipTest("alternate case denotes another folder on this filesystem")
+            path = folder / "config.toml"
+            alternate = other / path.name
+            original = b"# local settings\n"
+            path.write_bytes(original)
+            self.args["allowed_paths"] = {path}
+            python = self.home / "python"
+            plan, _ = hostconfig.make_plan(self.home, python, ("codex",), folder, {})
+            self.apply(plan)
+            installed = path.read_bytes()
+            self.args["allowed_paths"] = {alternate}
+            self.assertEqual(self.undo(False)["restored"], [str(path)])
+            files = hostconfig.read_receipt(self.state)["files"]
+            owned = hostconfig.owned_setup_files(files, **self.args)
+            self.assertIs(owned[alternate], files[str(path)])
+            repeat, _ = hostconfig.make_plan(self.home, python, ("codex",), other, owned)
+            self.assertEqual(repeat, [])
+            self.apply([self.edit(alternate, installed, installed + b"\n")])
+            updated = hostconfig.read_receipt(self.state)["files"]
+            self.assertEqual(list(updated), [str(path)])
+            self.assertEqual(updated[str(path)]["backup"], files[str(path)]["backup"])
+            self.assertNotIn("previous", updated[str(path)])
+            self.assertEqual(self.undo()["restored"], [str(path)])
+            self.assertEqual(path.read_bytes(), original)
+
+    @unittest.skipIf(os.name == "nt", "creating symlinks may require Windows developer mode")
+    def test_receipt_rejects_a_symlink_spelling_and_an_unrelated_parent(self):
+        codex = self.home / "codex" / "config.toml"
+        self.args["allowed_paths"] = {codex}
+        self.apply([self.edit(codex, None, b"registered")])
+        alias = self.home / "alias"
+        alias.symlink_to(codex.parent, target_is_directory=True)
+        self.args["allowed_paths"] = {alias / codex.name}
+        with self.assertRaises(ValueError):
+            self.undo()
+        alias.unlink()
+        alias.mkdir()
+        alias_config = alias / codex.name
+        os.link(codex, alias_config)
+        with self.assertRaisesRegex(ValueError, "allowed paths"):
+            self.undo()
+        self.assertEqual(codex.read_bytes(), b"registered")
+        self.assertEqual(alias_config.read_bytes(), b"registered")
 
     def test_interrupted_machine_key_creation_can_resume_with_a_fresh_secret(self):
         key = self.home / ".config" / "agent-huddle" / "machine.key"
@@ -758,3 +808,16 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
             self.assertEqual(json.loads(invocation.read_text()), plan["edits"][0]["command"])
             self.assertEqual(json.loads((self.home / ".claude.json").read_text())["mcpServers"]["agent-huddle"],
                              plan["edits"][0]["entry"])
+
+    def test_repeat_and_undo_use_the_receipt_after_codex_home_changes_spelling(self):
+        upper = self.home.parent / "CODEX"
+        lower = self.home.parent / "codex"
+        upper.mkdir()
+        if not lower.exists() or not upper.samefile(lower):
+            self.skipTest("case-sensitive file system")
+        self.setup_command(("codex",), codex_home=upper, yes=True)
+        again = self.setup_command(("codex",), codex_home=lower, yes=True)
+        self.assertTrue(again["ok"])
+        self.assertEqual(again["result"]["applied"], [])
+        self.assertTrue(self.setup_command(None, codex_home=lower, undo=True, yes=True)["ok"])
+        self.assertFalse((upper / "config.toml").exists())
