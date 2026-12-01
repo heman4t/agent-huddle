@@ -264,7 +264,9 @@ class _Server:
             text = json.dumps(value, ensure_ascii=False, allow_nan=False)
         except ToolError as error:
             return {"content": [{"type": "text", "text": str(error)}], "isError": True}
-        except Exception as error:  # A handler bug: name its type only, since its message may hold private values.
+        # A handler bug, sys.exit() included: name its type only, since its message may hold private values. This runs
+        # on the call's own thread, never the main one, so it cannot catch the SIGTERM that ends serve().
+        except BaseException as error:
             return {"content": [{"type": "text", "text": f"{tool.name} failed ({type(error).__name__})"}], "isError": True}
         result = {"content": [{"type": "text", "text": text}], "isError": False}
         if isinstance(value, dict):

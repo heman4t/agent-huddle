@@ -62,10 +62,15 @@ def crash(arguments, meta):
     raise RuntimeError("secret-key-material")
 
 
+def leave(arguments, meta):
+    sys.exit(2)
+
+
 TOOLS = [Tool("echo", "Return the arguments and the request _meta.", {"type": "object"}, echo, {"readOnlyHint": True}),
          Tool("listing", "Return a list.", {"type": "object", "additionalProperties": False}, lambda arguments, meta: [1, 2]),
          Tool("refuse", "Fail as a tool does.", {"type": "object"}, refuse),
          Tool("crash", "Fail as a bug does.", {"type": "object"}, crash),
+         Tool("exit", "Call sys.exit.", {"type": "object"}, leave),
          Tool("opaque", "Return a value JSON cannot hold.", {"type": "object"}, lambda arguments, meta: {"x": object()}),
          Tool("nan", "Return a number JSON has no word for.", {"type": "object"}, lambda arguments, meta: {"x": float("nan")})]
 
@@ -212,6 +217,10 @@ class ToolFailureTests(unittest.TestCase):
         self.assertIs(result["isError"], True)
         self.assertEqual(result["content"], [{"type": "text", "text": "crash failed (RuntimeError)"}])
         self.assertNotIn("secret-key-material", json.dumps(result))
+
+    def test_a_handler_that_calls_sys_exit_is_an_is_error_result(self):
+        self.assertEqual(self.call("exit"), {"content": [{"type": "text", "text": "exit failed (SystemExit)"}],
+                                             "isError": True})
 
     def test_a_value_json_cannot_hold_is_an_is_error_result(self):
         result = self.call("opaque")
