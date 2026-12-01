@@ -546,23 +546,40 @@ def _entry_removal(host, data, original):
 def _json_server(path, before, entry, owned):
     snippet = json.dumps({"mcpServers": {"agent-huddle": entry}}, ensure_ascii=False, indent=2)
     try:
-        obj = {} if before is None else _formats_json(before)
-        servers = obj.setdefault("mcpServers", {})
+        if before is None:
+            return (snippet + "\n").encode("utf-8")
+        obj = _formats_json(before)
+        servers = obj.get("mcpServers", {})
         if not isinstance(servers, dict):
             raise ValueError("mcpServers must be an object")
+        # Splice only our member. Re-serializing unrelated numbers can change their precision.
+        bom = b"\xef\xbb\xbf" if before.startswith(b"\xef\xbb\xbf") else b""
+        text = before[len(bom):].decode("utf-8")
+        root = text.index("{")
+        have_table = "mcpServers" in obj
+        table = _json_member(text, root, "mcpServers")[0] if have_table else root
+        value = json.dumps(entry, ensure_ascii=False)
         if "agent-huddle" in servers:
             if not owned:
                 raise ValueError("an unowned agent-huddle registration already exists")
-            if servers["agent-huddle"] == entry:
-                return before
             existing = servers["agent-huddle"]
-            # Switching the receipt-owned Gemini trust setting has no effect on its command or any other server.
+            if existing == entry:
+                return before
             if (not isinstance(existing, dict) or
                     {k: v for k, v in existing.items() if k != "trust"} !=
                     {k: v for k, v in entry.items() if k != "trust"}):
                 raise ValueError("the existing server uses a different registration")
-        servers["agent-huddle"] = entry
-        return (json.dumps(obj, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+            start = _json_member(text, table, "agent-huddle")[0]
+            _, end = json.JSONDecoder().raw_decode(text, start)
+            text = text[:start] + value + text[end:]
+        else:
+            member = '"agent-huddle": ' + value
+            if not have_table:
+                member = '"mcpServers": {' + member + '}'
+            if (servers if have_table else obj):
+                member += ", "
+            text = text[:table + 1] + member + text[table + 1:]
+        return bom + text.encode("utf-8")
     except (ValueError, RecursionError) as error:
         raise ValueError(f"{path}: {error}. For manual registration, merge this entry:\n{snippet}") from None
 

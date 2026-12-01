@@ -950,3 +950,21 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertTrue(result["ok"])
         self.assertEqual(result["result"]["unregistered"], [str(path)])
         self.assertEqual(json.loads(path.read_bytes()), {"theme": "mine"})
+
+    def test_applying_a_registration_preserves_unrelated_json_bytes(self):
+        path = self.home / ".cursor/mcp.json"
+        path.parent.mkdir()
+        for content in (b'{\r\n  "price": 0.123456789012345678901234, "label": "\\u00e9"\r\n}\r\n',
+                        b'{ "mcpServers" : { "other": { "value": 1234567890.00000000001 } } }\r\n'):
+            with self.subTest(content=content):
+                original = b"\xef\xbb\xbf" + content
+                path.write_bytes(original)
+                self.assertTrue(self.setup_command(yes=True)["ok"])
+                after = path.read_bytes()
+                self.assertTrue(after.startswith(b"\xef\xbb\xbf"))
+                if b"price" in original:
+                    self.assertIn(b'"price": 0.123456789012345678901234, "label": "\\u00e9"', after)
+                else:
+                    self.assertIn(b'"other": { "value": 1234567890.00000000001 }', after)
+                self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+                self.assertEqual(path.read_bytes(), original)
