@@ -41,7 +41,9 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
   Bootstrap runs the installed `agent-huddle --help` on a fresh install and on every reuse. If the command
   fails on a fresh install, bootstrap removes the new runtime and stops before creating the mailbox. If it fails
   on reuse, bootstrap preserves the runtime and tells you how to rebuild it at the same path.
-  A `.writing-*` file left by an interrupted first install no longer makes the install folder appear nonempty.
+  If an unowned install folder contains only possible first-install staging files (`.writing-XXXXXXXX`)
+  and perhaps a lock, bootstrap still refuses it, but names those files and says to remove only confirmed
+  leftovers; it never deletes them. Such files also stay in an owned install folder.
 - Every copy of the skill, and `AGENTS.md`, gives agents one rule for a launcher: run it only when
   `git ls-files .agent-huddle` succeeds and prints nothing (Git does not track it), its first line is the
   generated header, and it only starts the interpreter it names, in an `envs/` folder outside the project;
