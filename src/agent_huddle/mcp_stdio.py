@@ -4,8 +4,8 @@ The caller passes the tool table; this module owns only the wire. It is dual-era
 page allows: a legacy client opens with `initialize` (2025-06-18 or 2025-11-25) and the process keeps the negotiated
 version; a modern client (2026-07-28) names the version in every request's `_meta`, may ask `server/discover` first,
 and is served request by request with no handshake. Bad input gets a JSON-RPC error and the next line is served.
-Each tool call runs on its own thread, so the process ends within a second of stdin EOF or SIGTERM even mid-call.
-Nothing is written to stderr.
+Each tool call runs on its own thread and one thread writes stdout, so the process ends within a second of stdin EOF or
+SIGTERM even mid-call, and even when the host has stopped reading stdout. Nothing is written to stderr.
 
 Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle (initialize, version negotiation),
 https://modelcontextprotocol.io/specification/2025-11-25/basic/transports (stdio framing),
@@ -50,7 +50,7 @@ SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 CACHE_HINTS = {"ttlMs": 0, "cacheScope": "private"}
 
 _POLL = 0.1  # seconds between main-thread wake-ups, so a SIGTERM that another thread caught is handled at once
-_GRACE = 0.25  # seconds that running tool calls get to answer once stdin has ended
+_GRACE = 0.25  # seconds that running tool calls get to answer once stdin has ended, and then the writer to send them
 _EOF = object()
 
 
@@ -95,27 +95,31 @@ def _error(mid: str | int | None, code: int, message: str, data: Any = None) -> 
 
 
 class _Server:
-    def __init__(self, tools: Sequence[Tool], instructions: str | None, output: BinaryIO):
+    def __init__(self, tools: Sequence[Tool], instructions: str | None, send: Callable[[bytes], None]):
         self.tools = {tool.name: tool for tool in tools}
         self.instructions = instructions
-        self.output = output
+        self.send = send  # puts one whole line on stdout; only the writer thread calls it
+        self.outbox: queue.Queue = queue.Queue()  # lines for the writer thread, in order; _EOF ends it
         self.legacy: str | None = None  # the version `initialize` negotiated
-        self.lock = threading.Lock()  # one writer at a time, so lines never interleave
-        self.closed = False  # set when serve() returns: nothing more goes out
+        self.lock = threading.Lock()  # guards running and cancelled
+        self.closed = False  # set when serve() returns: the writer sends nothing more
         self.workers: list[threading.Thread] = []
         self.running: set[str | int] = set()  # ids of tool calls not yet answered
         self.cancelled: set[str | int] = set()  # those of them the client cancelled
 
     def write(self, message: dict) -> None:
-        data = json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n"
-        with self.lock:
-            if self.closed:
-                return
+        """Queue one message for the writer thread. No caller waits on stdout, so a host that stops reading it can
+        still end the process by closing stdin or by SIGTERM."""
+        self.outbox.put(json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n")
+
+    def drain(self) -> None:
+        """The writer thread: each queued line in order, until _EOF, until stdout fails, or once serve() has returned.
+        A write already under way then is the only one that can still finish."""
+        while (data := self.outbox.get()) is not _EOF and not self.closed:
             try:
-                self.output.write(data)
-                self.output.flush()
+                self.send(data)
             except (OSError, ValueError):  # stdout is closed: nobody is listening any more
-                self.closed = True
+                return
 
     def start(self, mid: str | int, job: Callable[[], dict]) -> None:
         """Run a tool call beside the reader, which stays free to see EOF; it answers when the handler returns, unless
@@ -300,6 +304,13 @@ def _read(read: Callable[[int], bytes], lines: queue.Queue) -> None:
     lines.put(_EOF)
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """os.write until all of `data` is out: a pipe may take a large write in parts."""
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
 def _next(lines: queue.Queue) -> bytes | None | object:
     while True:
         try:
@@ -329,15 +340,25 @@ def _sigterm_returns() -> Iterator[None]:
 def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: BinaryIO | None = None,
           stdout: BinaryIO | None = None) -> None:
     """Answer MCP requests from stdin on stdout, then return within a second of stdin EOF or SIGTERM. After EOF,
-    running tool calls get a short grace to answer; any still running then are abandoned unanswered.
+    running tool calls get a short grace to answer and the writer another to send what is queued; a call still
+    running, or a line still queued, after that is abandoned.
 
-    The process's stdin is read through its file descriptor: a thread blocked in sys.stdin's own reader would hold
-    that stream's lock, and interpreter shutdown waits for the lock before it can exit. A given `stdin` (a buffered
-    binary stream, as in tests) is read with read1."""
+    The process's stdin and stdout are used through their file descriptors: a thread blocked in sys.stdin's or
+    sys.stdout's own buffered stream holds that stream's lock, and interpreter shutdown waits for the lock, then
+    aborts, before it can exit. Nothing else may write to stdout while serving. A given `stdin` and `stdout`
+    (buffered binary streams, as in tests) are used with read1, write and flush."""
     read = partial(os.read, sys.stdin.fileno()) if stdin is None else stdin.read1
-    server = _Server(tools, instructions, sys.stdout.buffer if stdout is None else stdout)
+    if stdout is None:
+        send = partial(_write_all, sys.stdout.fileno())
+    else:
+        def send(data: bytes) -> None:
+            stdout.write(data)
+            stdout.flush()
+    server = _Server(tools, instructions, send)
     lines: queue.Queue = queue.Queue(maxsize=16)  # bounded: a client that floods waits for the main thread
     threading.Thread(target=_read, args=(read, lines), name="mcp-stdin", daemon=True).start()
+    writer = threading.Thread(target=server.drain, name="mcp-stdout", daemon=True)
+    writer.start()
     try:
         with _sigterm_returns():
             while (line := _next(lines)) is not _EOF:
@@ -352,8 +373,9 @@ def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: Bina
             deadline = time.monotonic() + _GRACE
             for worker in server.workers:
                 worker.join(max(0.0, deadline - time.monotonic()))
+            server.outbox.put(_EOF)  # an answer that comes later is never sent
+            writer.join(max(0.0, deadline + _GRACE - time.monotonic()))
     except _Terminated:
         pass
     finally:
-        with server.lock:
-            server.closed = True
+        server.closed = True

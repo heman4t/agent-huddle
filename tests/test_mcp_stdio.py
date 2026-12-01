@@ -36,9 +36,13 @@ def hang(arguments, meta):
     threading.Event().wait(30)
     return {}
 
+def big(arguments, meta):
+    return {"pad": "x" * (2 << 20)}
+
 serve([Tool("echo", "Return the arguments.", {"type": "object"}, echo, {"readOnlyHint": True}),
        Tool("fail", "Always fails.", {"type": "object"}, fail),
-       Tool("hang", "Wait thirty seconds.", {"type": "object"}, hang)],
+       Tool("hang", "Wait thirty seconds.", {"type": "object"}, hang),
+       Tool("big", "Return two mebibytes.", {"type": "object"}, big)],
       instructions="Test server.")
 if sys.argv[1:] == ["report"]:
     sys.stderr.write("served\\n")
@@ -378,17 +382,35 @@ class CancellationTests(unittest.TestCase):
 
 class ShutdownTests(unittest.TestCase):
     """A host ends a stdio server by closing its stdin, then by SIGTERM; Codex never sends SIGKILL. Each must end the
-    process within a second even while a tool call runs, so an orphaned adapter never keeps holding a seat."""
+    process within a second even while a tool call runs or the host has stopped reading stdout, so an orphaned adapter
+    never keeps holding a seat."""
 
-    def start(self):
+    def spawn(self, *messages):
         proc = subprocess.Popen([sys.executable, "-B", "-c", DRIVER, "report"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env={**os.environ, "PYTHONPATH": str(SRC)})
         self.addCleanup(self.stop, proc)
-        calls = (initialize("2025-11-25"), request(2, "tools/call", {"name": "hang"}), request(3, "ping"))
-        proc.stdin.write(b"".join(json.dumps(m).encode() + b"\n" for m in calls))
+        proc.stdin.write(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
         proc.stdin.flush()
+        return proc
+
+    def start(self):
+        proc = self.spawn(initialize("2025-11-25"), request(2, "tools/call", {"name": "hang"}), request(3, "ping"))
         # The ping is answered while the call still runs: the reader is free to see EOF.
         self.assertEqual([json.loads(read_line(proc.stdout))["id"] for _ in range(2)], [1, 3])
+        return proc
+
+    # Answers far bigger than a pipe holds: a tool's, sent from its call's thread, and an error, sent from the thread
+    # that reads requests (-32022 names the requested version, here half a mebibyte long).
+    UNREAD = {"a tool answer": modern(1, "tools/call", {"name": "big"}),
+              "an error answer": modern(1, "tools/list", meta={**MODERN_META,
+                                                               "io.modelcontextprotocol/protocolVersion": "x" * (1 << 19)})}
+
+    def start_stalled(self, message):
+        """A host that stopped reading stdout once the answer to `message` had started to come."""
+        proc = self.spawn(message)
+        box = queue.Queue()  # one byte straight from the pipe; nobody reads the rest
+        threading.Thread(target=lambda: box.put(os.read(proc.stdout.fileno(), 1)), daemon=True).start()
+        self.assertEqual(box.get(timeout=5.0), b"{")
         return proc
 
     @staticmethod
@@ -417,6 +439,21 @@ class ShutdownTests(unittest.TestCase):
         proc.send_signal(signal.SIGTERM)
         self.assert_ends_within_a_second(proc)
 
+    def test_stdin_eof_ends_the_server_within_a_second_while_stdout_is_not_read(self):
+        for answer, message in self.UNREAD.items():
+            with self.subTest(answer=answer):
+                proc = self.start_stalled(message)
+                proc.stdin.close()
+                self.assert_ends_within_a_second(proc)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host ends a process with TerminateProcess")
+    def test_sigterm_ends_the_server_within_a_second_while_stdout_is_not_read(self):
+        for answer, message in self.UNREAD.items():
+            with self.subTest(answer=answer):
+                proc = self.start_stalled(message)
+                proc.send_signal(signal.SIGTERM)
+                self.assert_ends_within_a_second(proc)
+
 
 @unittest.skipUnless(HAS_SDK, "install the optional [mcp] SDK extra for the conformance tests")
 class SdkConformanceTests(unittest.TestCase):
@@ -432,7 +469,7 @@ class SdkConformanceTests(unittest.TestCase):
             async with self.connect(mode) as client:
                 self.assertEqual(client.protocol_version, version)
                 self.assertEqual(client.server_info.name, "agent-huddle")
-                self.assertEqual([t.name for t in (await client.list_tools()).tools], ["echo", "fail", "hang"])
+                self.assertEqual([t.name for t in (await client.list_tools()).tools], ["echo", "fail", "hang", "big"])
                 called = await client.call_tool("echo", {"channel": "work"})
                 self.assertFalse(called.is_error)
                 self.assertEqual(called.structured_content, {"arguments": {"channel": "work"}})
