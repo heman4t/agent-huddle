@@ -45,8 +45,9 @@ class HostsTests(unittest.TestCase):
     def actions(self, result):
         return {row["host"]: row["action"] for row in result["hosts"]}
 
-    def cli(self, *args, code=0):
-        env = {**os.environ, "PYTHONPATH": str(SRC), "HOME": str(self.home), "USERPROFILE": str(self.home)}
+    def cli(self, *args, code=0, home=None):
+        home = home or self.home
+        env = {**os.environ, "PYTHONPATH": str(SRC), "HOME": str(home), "USERPROFILE": str(home)}
         run = subprocess.run([sys.executable, "-B", "-c", "from agent_huddle.cli import entrypoint; raise SystemExit(entrypoint())",
                               "hosts", *args], env=env, cwd=self.temp.name, capture_output=True, text=True, timeout=20)
         self.assertEqual(run.returncode, code, run.stdout + run.stderr)
@@ -258,7 +259,8 @@ class HostsTests(unittest.TestCase):
 
     def killed(self, home, step):
         """Run install in a child that dies like SIGKILL just before the call that makes this step, whichever of
-        os.link, os.rename and os.replace this platform makes it with: its staged file stays behind."""
+        os.link, os.rename and os.replace this platform makes it with: its staged file stays behind. "placed" dies just
+        after the call that places SKILL.md, before the staged name goes (on Windows, a rename took it already)."""
         code = ("import os, sys; from pathlib import Path; from agent_huddle import hosts\n"
                 "def step(source, target):\n"
                 "    source, target = Path(source).name, Path(target).name\n"
@@ -267,7 +269,9 @@ class HostsTests(unittest.TestCase):
                 "def dying(real):\n"
                 "    def place(source, target, *args, **kwargs):\n"
                 "        if step(source, target) == sys.argv[2]: os._exit(9)\n"
-                "        return real(source, target, *args, **kwargs)\n"
+                "        done = real(source, target, *args, **kwargs)\n"
+                "        if step(source, target) == 'skill' and sys.argv[2] == 'placed': os._exit(9)\n"
+                "        return done\n"
                 "    return place\n"
                 "os.link, os.rename, os.replace = dying(os.link), dying(os.rename), dying(os.replace)\n"
                 "hosts.install(Path(sys.argv[1]))\n")
@@ -293,6 +297,126 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(self.actions(hosts.uninstall(self.home, remove=True))["claude-code"], "remove")
         self.assertFalse(directory.exists())
         self.assertEqual(self.actions(hosts.install(self.home))["claude-code"], "install")
+
+    def test_an_install_killed_before_its_staged_name_goes_is_completed_by_the_next(self):
+        # Killed once SKILL.md is placed: where that is a hard link, the staged copy's name is still SKILL.md's second,
+        # and an update's copy taken aside is still there. The next install adopts the text, and deletes both names.
+        digest = hashlib.sha256(hosts.SKILL).hexdigest()
+        for case in ("a fresh install", "an update"):
+            with self.subTest(killed=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                if case == "an update":
+                    self.earlier(skill)
+                self.killed(home, "placed")
+                names = sorted(path.name for path in skill.parent.iterdir())
+                staged = [name for name in names if name.startswith(hosts.STAGING)]
+                self.assertEqual(skill.read_bytes(), hosts.SKILL)
+                self.assertEqual(len([name for name in names if hosts.KEPT_NAME.fullmatch(name)]), case == "an update")
+                if os.name != "nt":  # Placed by a hard link; on Windows by a rename, which took the staged name.
+                    (staged,) = staged
+                    self.assertTrue(hosts.STAGED_NAME.fullmatch(staged), staged)  # The name mkstemp gives here.
+                    self.assertTrue(os.path.samestat(os.lstat(skill.with_name(staged)), os.lstat(skill)))
+                for command in (("plan",), ("install", "--yes")):  # Each exits 0.
+                    run = self.cli(*command, "--host", "claude-code", home=home)
+                    self.assertEqual(json.loads(run.stdout)["hosts"][0]["action"], "install")
+                self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
+                self.assertEqual((hosts._recorded(skill.parent), os.stat(skill).st_nlink), (digest, 1))
+                self.cli("uninstall", "--yes", "--host", "claude-code", home=home)
+                self.assertFalse(skill.parent.exists())
+
+    @unittest.skipIf(os.name == "nt", "the link count is a POSIX check: Windows checks kind and bytes")
+    def test_only_names_a_killed_run_left_beside_skill_md_do_not_count_against_adopting_it(self):
+        # A staged copy placed as SKILL.md, or a copy put back, keeps its own name until its run deletes it. Only such a
+        # name beside SKILL.md, the exact one a run gives, for the same file, is discounted: the applied run deletes it.
+        # Any other name refuses as before: beside it, elsewhere, or a staging-like name that is not exactly ours. The
+        # refusal counts only those.
+        staged, kept = f"{hosts.STAGING}abc_1234", f"{hosts.KEPT}0123456789abcdef-SKILL.md"
+        elsewhere = ("../SKILL.md.orig", True)  # In ~/.claude/skills, outside the skill's own directory.
+        cases = {  # The other names made, as (name beside SKILL.md, whether it is SKILL.md's own file).
+            "a staged name": [(staged, True)], "a kept name": [(kept, True)],
+            "its owner's name beside it": [("SKILL-copy.md", True)], "a name elsewhere": [elsewhere],
+            "ours beside it and one elsewhere": [(staged, True), elsewhere],
+            "ours and its owner's beside it, and one elsewhere": [(staged, True), ("SKILL-copy.md", True), elsewhere],
+            "a staged copy of another file and a name elsewhere": [(staged, False), elsewhere],
+            **{f"a name like a staged one: {name}": [(name, True)] for name in (
+                f"{hosts.STAGING}abc_123", f"{hosts.STAGING}abc_12345", f"{hosts.STAGING}ABC_1234")}}
+        for case, others in cases.items():
+            with self.subTest(case=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                skill.parent.mkdir(parents=True)
+                skill.write_bytes(hosts.SKILL)  # Copied by hand, or placed by a run killed before its receipt.
+                skill.chmod(0o600)
+                for name, same in others:
+                    if same:
+                        os.link(skill, skill.parent / name)
+                    else:
+                        (skill.parent / name).write_bytes(hosts.SKILL)
+                before, copied = self.snapshot(), os.stat(skill)
+                adopted = case in ("a staged name", "a kept name")
+                names = "2 other names" if "owner's beside it, and one" in case else "another name"
+                expected = "install" if adopted else (f"refuse: {skill} holds this release's skill but it has {names};"
+                                                      " replace it with a plain copy, then install again")
+                self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": expected})
+                self.assertEqual(self.snapshot(), before)  # plan discounts a name, and never deletes it.
+                result, error = hosts.run(home, "install", ["claude-code"], True)
+                self.assertEqual((self.actions(result), error), ({"claude-code": expected}, None if adopted else
+                                                                 "refused for claude-code; see each host's action"))
+                if not adopted:
+                    self.assertEqual(self.snapshot(), before)
+                    continue
+                self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
+                self.assertTrue(os.path.samestat(os.stat(skill), copied))
+                self.assertEqual(os.stat(skill).st_nlink, 1)
+
+    @unittest.skipIf(os.name == "nt", "the link count is a POSIX check: Windows checks kind and bytes")
+    def test_a_skill_md_given_a_name_of_ours_as_it_is_checked_is_not_adopted(self):
+        # Names are discounted from the count the open file had. One of ours made after the open is one more than that
+        # count holds, so no number of other names can be told: it is refused as changed, never as a negative count.
+        skill = self.home / CLAUDE / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(hosts.SKILL)
+        skill.chmod(0o600)
+        os.link(skill, skill.with_name(f"{hosts.STAGING}abc_1234"))
+        fstat = os.fstat
+
+        def linked_once_opened(fd):
+            found = fstat(fd)
+            os.link(skill, skill.with_name(f"{hosts.STAGING}xyz_5678"))
+            return found
+        with mock.patch.object(os, "fstat", linked_once_opened):
+            self.assertEqual(hosts._adoption(skill), f"changed while it was checked: {skill}")
+
+    def test_a_staged_name_left_beside_an_unchanged_skill_md_goes_when_install_is_applied(self):
+        # An adoption writes the receipt, then deletes the staged name a killed run left as SKILL.md's second. Killed
+        # between the two, every later install finds SKILL.md unchanged: applied, it deletes that name too, which holds
+        # the very bytes in place. A staged name for another file may be a concurrent run's, and stays.
+        self.roots(".claude")
+        skill = self.home / CLAUDE / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(hosts.SKILL)
+        skill.with_name(hosts.RECEIPT).write_text(json.dumps(
+            {"package": "agent-huddle", "schema": 1, "sha256": hashlib.sha256(hosts.SKILL).hexdigest()}))
+        ours, theirs = skill.with_name(f"{hosts.STAGING}abc_1234"), skill.with_name(f"{hosts.STAGING}xyz_5678")
+        os.link(skill, ours)
+        theirs.write_bytes(hosts.SKILL)  # Our text in another file: a concurrent run's staged copy.
+        before = self.snapshot()
+        self.assertEqual(self.actions(hosts.plan(self.home, ["claude-code"])), {"claude-code": "unchanged"})
+        self.assertEqual(self.snapshot(), before)  # plan deletes nothing.
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError(errno.EACCES, "denied")):
+            result, error = hosts.run(self.home, "install", ["claude-code"], True)
+        self.assertEqual((self.actions(result), error),
+                         ({"claude-code": "fail: [Errno 13] denied"}, "failed for claude-code; see each host's action"))
+        self.assertEqual(self.snapshot(), before)
+        result, error = hosts.run(self.home, "install", ["claude-code"], True)
+        self.assertEqual((self.actions(result), result["written"], error), ({"claude-code": "unchanged"}, [], None))
+        self.assertEqual(sorted(path.name for path in skill.parent.iterdir()),
+                         sorted(["SKILL.md", hosts.RECEIPT, theirs.name]))
+        self.assertEqual((os.stat(skill).st_nlink, skill.read_bytes(), theirs.read_bytes()),
+                         (1, hosts.SKILL, hosts.SKILL))
 
     def test_an_update_killed_after_placing_skill_md_is_removed_by_uninstall(self):
         # Killed before the receipt is replaced: the receipt still records the earlier text, and SKILL.md holds this
@@ -325,6 +449,7 @@ class HostsTests(unittest.TestCase):
                 if case == "copied by hand":
                     skill.parent.mkdir(parents=True)
                     skill.write_bytes(hosts.SKILL)
+                    skill.chmod(0o600)  # No one else may write it, whatever the umask: install adopts it.
                 else:
                     self.killed(home, "receipt")
                 before = self.snapshot()
@@ -536,7 +661,8 @@ class HostsTests(unittest.TestCase):
                 if case != "no receipt":
                     self.earlier(skill)
                 skill.parent.mkdir(parents=True, exist_ok=True)
-                skill.write_bytes(hosts.SKILL)  # Copied by hand.
+                skill.write_bytes(hosts.SKILL)  # Copied by hand, and no one else may write it, whatever the umask.
+                skill.chmod(0o600)
                 before, copied = self.snapshot(), os.stat(skill)
                 self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": "install"})
                 with mock.patch.object(os, "link", refused):
@@ -552,6 +678,125 @@ class HostsTests(unittest.TestCase):
                     self.assertEqual((self.actions(result), result["written"], error),
                                      ({"claude-code": "unchanged"}, [], None))
                     self.assertEqual(self.snapshot(), after)
+
+    @unittest.skipIf(os.name == "nt", "owner, link count and mode are POSIX checks: Windows checks kind and bytes")
+    def test_our_exact_text_is_adopted_only_from_a_private_plain_copy_and_is_never_changed(self):
+        # Adoption vouches for the owner's copy as it is, and a chmod would reach every other name of it: so it takes
+        # a plain file of this user's with one name that no one else may write. Anything else is refused with what to
+        # do, and left exactly as it is, without a receipt.
+        fstat, uid = os.fstat, os.getuid()
+
+        def another_owner(fd):
+            found = fstat(fd)
+            return mock.Mock(st_mode=found.st_mode, st_nlink=found.st_nlink, st_uid=found.st_uid + 1,
+                             st_ino=found.st_ino, st_dev=found.st_dev)  # Still the file its name leads to.
+        for case in ("mode 0666", "mode 0620", "a second name", "another user's"):
+            with self.subTest(case=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                skill.parent.mkdir(parents=True)
+                skill.write_bytes(hosts.SKILL)  # Copied by hand.
+                skill.chmod(int(case[-4:], 8) if case.startswith("mode") else 0o600)
+                if case == "a second name":
+                    os.link(skill, home / "SKILL.md.orig")
+                reason = {"mode 0666": f"others may write it (mode 0666); run chmod 600 {skill}",
+                          "mode 0620": f"others may write it (mode 0620); run chmod 600 {skill}",
+                          "a second name": "it has another name; replace it with a plain copy",
+                          "another user's": f"another user owns it (uid {uid + 1}); replace it with a copy of your own"}
+                refused = {"claude-code": f"refuse: {skill} holds this release's skill but {reason[case]}, then install"
+                                          " again"}
+                before, copied = self.snapshot(), os.stat(skill)
+                owner = (mock.patch.object(os, "fstat", another_owner) if case == "another user's"
+                         else contextlib.nullcontext())
+                with owner:
+                    self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), refused)
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                self.assertEqual((self.actions(result), result["written"], error),
+                                 (refused, [], "refused for claude-code; see each host's action"))
+                self.assertEqual(self.snapshot(), before)  # No receipt; every name, mode and byte as it was.
+                self.assertTrue(os.path.samestat(os.stat(skill), copied))
+                if case == "mode 0666":  # Done as the row says, the next install adopts the copy as it is.
+                    skill.chmod(0o600)
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                    self.assertEqual((self.actions(result), result["written"], error),
+                                     ({"claude-code": "install"}, [str(skill)], None))
+                    self.assertEqual(hosts._recorded(skill.parent), hashlib.sha256(hosts.SKILL).hexdigest())
+                    self.assertTrue(os.path.samestat(os.stat(skill), copied))
+                    self.assertEqual(os.stat(skill).st_mode & 0o777, 0o600)
+
+    @unittest.skipIf(os.name == "nt", "making a symlink takes a privilege on Windows")
+    def test_a_symlinked_skill_md_is_never_adopted_even_when_it_comes_after_the_plan(self):
+        # A symlink there when the plan looks is refused. One put there after the plan, as install opens the copy it
+        # would adopt, is never vouched for: nothing is written, and the link and its target stay as they are. Without
+        # O_NOFOLLOW (Windows) the open follows it, and the look at the name itself refuses it.
+        target = self.home / "elsewhere.md"
+        target.write_bytes(hosts.SKILL)  # Our exact text, private, one name: what adoption would vouch for.
+        target.chmod(0o600)
+        opened, planned = os.open, hosts.plan
+        for when, nofollow in [(when, flag) for when in ("before the plan", "after the plan") for flag in (1, 0)]:
+            with self.subTest(symlinked=when, O_NOFOLLOW=bool(nofollow)):
+                home = self.home / when / str(nofollow)
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                skill.parent.mkdir(parents=True)
+                if when == "before the plan":
+                    skill.symlink_to(target)
+                else:
+                    skill.write_bytes(hosts.SKILL)
+                    skill.chmod(0o600)
+                armed = []
+
+                def plan_then_arm(*args):
+                    result = planned(*args)
+                    armed.append(True)
+                    return result
+
+                def symlinked_as_opened(path, flags, *args, **kwargs):
+                    if armed and when == "after the plan" and Path(path) == skill and not skill.is_symlink():
+                        skill.unlink()
+                        skill.symlink_to(target)
+                    return opened(path, flags, *args, **kwargs)
+                platform = contextlib.nullcontext() if nofollow else mock.patch.object(os, "O_NOFOLLOW", 0)
+                with (mock.patch.object(hosts, "plan", plan_then_arm),
+                      mock.patch.object(os, "open", symlinked_as_opened), platform):
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                self.assertEqual((self.actions(result), result["written"], error),
+                                 ({"claude-code": f"refuse: symlink in the path: {skill}"}, [],
+                                  "refused for claude-code; see each host's action"))
+                self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), ["SKILL.md"])  # No receipt.
+                self.assertEqual(os.readlink(skill), str(target))
+                self.assertEqual((target.read_bytes(), target.stat().st_mode & 0o777), (hosts.SKILL, 0o600))
+
+    @unittest.skipIf(os.name == "nt", "Windows replaces no file that is open")
+    def test_a_skill_md_replaced_as_install_checks_it_is_not_adopted(self):
+        # install judges the copy it opened. A file saved in its place once it was opened is another file, and the name
+        # no longer leads to what was judged: nothing is written, and the file saved there stays.
+        skill, other = self.home / CLAUDE / "SKILL.md", b"# a skill saved meanwhile\n"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(hosts.SKILL)
+        skill.chmod(0o600)
+        fstat, planned, armed = os.fstat, hosts.plan, []
+
+        def plan_then_arm(*args):
+            result = planned(*args)
+            armed.append(True)
+            return result
+
+        def replaced_once_opened(fd):
+            found = fstat(fd)
+            if armed:
+                armed.clear()
+                saved = skill.with_name("saved.md")
+                saved.write_bytes(other)
+                os.replace(saved, skill)
+            return found
+        with (mock.patch.object(hosts, "plan", plan_then_arm), mock.patch.object(os, "fstat", replaced_once_opened)):
+            result, error = hosts.run(self.home, "install", ["claude-code"], True)
+        self.assertEqual((self.actions(result), result["written"], error),
+                         ({"claude-code": f"refuse: changed while it was checked: {skill}"}, [],
+                          "refused for claude-code; see each host's action"))
+        self.assertEqual({path.name: path.read_bytes() for path in skill.parent.iterdir()}, {"SKILL.md": other})
 
     # What a plan to put a copy back adds: that takes a hard link, except on Windows, where it is a rename.
     by_hand = "move it back as SKILL.md yourself, or delete it"
@@ -680,33 +925,117 @@ class HostsTests(unittest.TestCase):
         skill, edit = self.home / SHARED / "SKILL.md", b"A saved edit of the earlier copy.\n"
         kept = skill.with_name(f"{hosts.KEPT}0123456789abcdef-SKILL.md")
         kept.write_bytes(edit)
-        note, link = f"; a copy of SKILL.md kept aside is at {kept}", os.link
+        note = f"; a copy of SKILL.md kept aside is at {kept}"
         full = f"[Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}"
 
-        def failing(source, target, *args, **kwargs):
-            if Path(source).name.startswith(hosts.STAGING) and Path(target) == skill:
-                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-            return link(source, target, *args, **kwargs)
-        for command, earlier, placement, actions in (  # The action in plan, in the preview, once applied.
-                ("install", False, link, ("unchanged", "unchanged", "unchanged")),
-                ("install", True, failing, ("update", "update", f"fail: {full}")),
-                ("install", True, link, ("update", "update", "update")),
-                ("uninstall", False, link, ("unchanged", "remove", "remove"))):
+        def failing(real):
+            """Placing the staged copy as SKILL.md fails, whichever call makes it: os.link, or os.rename on Windows."""
+            def place(source, target, *args, **kwargs):
+                if Path(source).name.startswith(hosts.STAGING) and Path(target) == skill:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                return real(source, target, *args, **kwargs)
+            return place
+        for command, earlier, fails, actions in (  # The action in plan, in the preview, once applied.
+                ("install", False, False, ("unchanged", "unchanged", "unchanged")),
+                ("install", True, True, ("update", "update", f"fail: {full}")),
+                ("install", True, False, ("update", "update", "update")),
+                ("uninstall", False, False, ("unchanged", "remove", "remove"))):
             with self.subTest(command=command, earlier=earlier, applied=actions[2]):
                 if earlier:
                     self.earlier(skill)
                 results = [hosts.plan(self.home, ["codex"]), hosts.run(self.home, command, ["codex"], False)[0]]
-                with mock.patch.object(os, "link", placement):
+                placement = (mock.patch.multiple(os, link=failing(os.link), rename=failing(os.rename)) if fails
+                             else contextlib.nullcontext())
+                with placement:
                     results.append(hosts.run(self.home, command, ["codex"], True)[0])
                 self.assertEqual([self.actions(result) for result in results],
                                  [{"codex": action + note} for action in actions])
                 self.assertEqual(kept.read_bytes(), edit)
         self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), [kept.name])
 
+    def test_a_copy_kept_aside_that_goes_after_the_run_acted_never_fails_what_was_done(self):
+        # Once this run has acted, another run takes its SKILL.md aside and drops that copy between this run's listing
+        # and its look at it: the copy is not named, the row keeps what was done, and the run succeeds. Any other error
+        # listing the copies then is noted beside the action, never in its place.
+        named, lstat, edit = hosts._named, os.lstat, b"A saved edit of the earlier copy.\n"
+        note = (f"; copies of SKILL.md kept aside could not be listed: [Errno {errno.EACCES}]"
+                f" {os.strerror(errno.EACCES)}: ")
+        for command, action in (("install", "install"), ("install", "update"), ("uninstall", "remove")):
+            for race in ("gone", "denied"):
+                with self.subTest(command=command, action=action, race=race):
+                    home = self.home / action / race
+                    skill = home / CLAUDE / "SKILL.md"
+                    (home / ".claude").mkdir(parents=True)
+                    if action == "install":  # Our exact text copied by hand: adopted.
+                        skill.parent.mkdir(parents=True)
+                        skill.write_bytes(hosts.SKILL)
+                        skill.chmod(0o600)
+                    elif action == "update":
+                        self.earlier(skill)
+                    else:
+                        hosts.install(home)
+                    kept = skill.with_name(f"{hosts.KEPT}0123456789abcdef-SKILL.md")
+                    kept.write_bytes(edit)
+                    goes, acted = skill.with_name(f"{hosts.KEPT}fedcba9876543210-SKILL.md"), []
+
+                    def after_the_act(home, rows, applied=False):
+                        if applied:  # Another run takes its SKILL.md aside here...
+                            acted.append(True)
+                            goes.write_bytes(hosts.SKILL)
+                        return named(home, rows, applied)
+
+                    def looked_at(path, *args, **kwargs):  # ...and drops it before this run looks at it.
+                        if acted and Path(path) == goes:
+                            if race == "denied":
+                                raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(goes))
+                            goes.unlink(missing_ok=True)
+                        return lstat(path, *args, **kwargs)
+                    with (mock.patch.object(hosts, "_named", after_the_act),
+                          mock.patch.object(os, "lstat", looked_at)):
+                        result, error = hosts.run(home, command, ["claude-code"], True)
+                    at = f"; a copy of SKILL.md kept aside is at {kept}"  # install's plan named it already.
+                    expected = (action + (at if command == "install" or race == "gone" else "")
+                                + (f"{note}{str(goes)!r}" if race == "denied" else ""))  # As OSError shows it.
+                    self.assertEqual((self.actions(result), error), ({"claude-code": expected}, None))
+                    self.assertEqual(result["written" if command == "install" else "removed"], [str(skill)])
+                    self.assertEqual(kept.read_bytes(), edit)
+                    if command == "install":
+                        self.assertEqual((skill.read_bytes(), hosts._recorded(skill.parent)),
+                                         (hosts.SKILL, hashlib.sha256(hosts.SKILL).hexdigest()))
+                    else:
+                        self.assertFalse(skill.exists())
+
+    def test_a_copy_kept_aside_that_cannot_be_listed_fails_its_row_before_the_run_acts(self):
+        # Before a run acts, the same error fails the row in plan and in each preview, as the applied run fails it: that
+        # settles the location first. It is never a note beside an action that will not be taken, and nothing changes.
+        self.roots(".claude")
+        hosts.install(self.home)
+        kept = self.home / CLAUDE / f"{hosts.KEPT}0123456789abcdef-SKILL.md"
+        kept.write_bytes(b"A saved edit of the earlier copy.\n")
+        before, lstat = self.snapshot(), os.lstat
+        failed = {"claude-code": f"fail: [Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: {str(kept)!r}"}
+
+        def denied(path, *args, **kwargs):
+            if Path(path) == kept:
+                raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(kept))
+            return lstat(path, *args, **kwargs)
+        with mock.patch.object(os, "lstat", denied):
+            results = [hosts.plan(self.home, ["claude-code"])]
+            for command in ("install", "uninstall"):
+                results.append(hosts.run(self.home, command, ["claude-code"], False)[0])
+                result, error = hosts.run(self.home, command, ["claude-code"], True)
+                self.assertEqual((result["written" if command == "install" else "removed"], error),
+                                 ([], "failed for claude-code; see each host's action"))
+                results.append(result)
+        self.assertEqual([self.actions(result) for result in results], [failed] * 5)
+        self.assertEqual(self.snapshot(), before)
+
     def test_a_backup_its_owner_named_is_never_taken_for_a_copy_kept_aside(self):
         # Only the name a run gives a copy it takes aside (the prefix, 16 lowercase hex digits, -SKILL.md) is one. Any
         # other, even with that prefix and our exact text, is the owner's: never put back, dropped or named.
-        for name in ("SKILL.md.bak", f"{hosts.KEPT}mine-SKILL.md", f"{hosts.KEPT}0123456789ABCDEF-SKILL.md"):
+        for name in ("SKILL.md.bak", f"{hosts.KEPT}mine-SKILL.md", f"{hosts.KEPT}0123456789ABCDEF-SKILL.md",
+                     f"{hosts.KEPT}0123456789abcdef-SKILL.md~", f"{hosts.KEPT}0123456789abcde-SKILL.md",
+                     f"{hosts.KEPT}0123456789abcdef0-SKILL.md"):
             for found in ("beside SKILL.md", "SKILL.md gone"):
                 with self.subTest(backup=name, found=found):
                     home = self.home / name / found

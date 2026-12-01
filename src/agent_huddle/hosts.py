@@ -21,8 +21,12 @@ NAME = "agent-huddle"
 # Written beside SKILL.md: the hash this installer wrote, so it replaces and removes nothing else.
 RECEIPT = ".agent-huddle-receipt.json"
 # Prefix of the file each write stages beside its target. One that a killed run left behind is ours: classification
-# ignores it, and the next install or uninstall deletes it.
+# ignores it, and the next install that writes, or uninstall, deletes it.
 STAGING = ".agent-huddle-staging-"
+# The whole name tempfile.mkstemp gives a copy _write stages: until its run deletes that name, a SKILL.md placed from it
+# has two. Only this name, beside SKILL.md and for the same file, is not counted against adopting it, and an applied
+# install deletes it even where SKILL.md is unchanged.
+STAGED_NAME = re.compile(re.escape(STAGING) + r"[a-z0-9_]{8}")
 # Prefix of the name a SKILL.md is taken aside under while its bytes are checked. A changed copy that cannot go back
 # stays under it. Never STAGING: leftovers are deleted, and this may be the owner's edit.
 KEPT = ".agent-huddle-kept-"
@@ -243,6 +247,85 @@ def _head(file):
         return stream.read(READ_LIMIT)
 
 
+def _left_by_us(file, found):
+    """The other names of the file `found` describes that a killed run left beside it: the staged copy it placed, or a
+    copy it put back, under the exact name it gave. Each is the same plain file, and the next applied run deletes it."""
+    left = []
+    for name in os.listdir(file.parent):
+        if STAGED_NAME.fullmatch(name) or KEPT_NAME.fullmatch(name):
+            try:
+                other = os.lstat(file.parent / name)
+            except FileNotFoundError:  # Gone since the listing: not discounted, so the count refuses.
+                continue
+            if stat.S_ISREG(other.st_mode) and os.path.samestat(other, found):
+                left.append(file.parent / name)
+    return left
+
+
+def _tidy(file):
+    """Delete each staged name a killed run left as another name of SKILL.md: it holds the very bytes in place, so
+    nothing is lost. A staged file that is not SKILL.md may be a concurrent run's, and stays."""
+    try:
+        found = os.lstat(file)
+    except FileNotFoundError:
+        return
+    for path in _left_by_us(file, found):
+        if STAGED_NAME.fullmatch(path.name):
+            path.unlink(missing_ok=True)
+
+
+def _adoption(file):
+    """What install may do with the SKILL.md there now: None when there is none, or a plain file without this release's
+    exact text (it is placed as usual); "" when that text is in a copy to adopt by writing only the receipt; else why
+    not.
+
+    One descriptor that never follows a link gives the kind, owner, names, mode and bytes, and the name must still be
+    that file: where nothing stops the open following a link (Windows), only the name shows one. The copy is the owner's
+    and is never changed: a chmod would reach every other name of it. So it is adopted only as a plain file of this
+    user's with one name that no one else may write: through a second name its text can change unseen. A name a killed
+    run of ours left beside it is not counted: plan only discounts it, and the applied run deletes it.
+    """
+    try:
+        fd = os.open(file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno == errno.ELOOP:  # What O_NOFOLLOW gives for a symlink.
+            return f"symlink in the path: {file}"
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        found, named = os.fstat(fd), os.lstat(file)
+        if stat.S_ISLNK(named.st_mode):  # Followed where there is no O_NOFOLLOW (Windows).
+            return f"symlink in the path: {file}"
+        if not os.path.samestat(named, found):  # The name leads elsewhere now: what was opened is not what is there.
+            return f"changed while it was checked: {file}"
+        if not stat.S_ISREG(found.st_mode):
+            return f"not a plain file: {file}"
+        if stream.read(READ_LIMIT) != SKILL:
+            return None
+    # Windows: st_uid is 0 and st_mode shows only the read-only flag. Who may write the file, by any of its names, is in
+    # its ACL, which this does not read, so only the kind and the bytes are checked there.
+    if os.name == "nt":
+        return ""
+    ours = f"{file} holds this release's skill but"
+    if found.st_uid != os.getuid():
+        return (f"{ours} another user owns it (uid {found.st_uid}); replace it with a copy of your own, then install"
+                " again")
+    others = found.st_nlink - 1  # The names that stand in the way: not one a killed run of ours left.
+    if others:
+        others -= len(_left_by_us(file, found))
+    if others < 0:  # One of ours was made after the open, so the count tells nothing.
+        return f"changed while it was checked: {file}"
+    if others:
+        names = "another name" if others == 1 else f"{others} other names"
+        return f"{ours} it has {names}; replace it with a plain copy, then install again"
+    if found.st_mode & 0o022:
+        mode = f"{stat.S_IMODE(found.st_mode):04o}"
+        return f"{ours} others may write it (mode {mode}); run chmod 600 {file}, then install again"
+    return ""
+
+
 def _reads_ours_at(home, host):
     """The first skills directory in this host's read order that holds a SKILL.md this installer wrote, edited or not."""
     return next((skills for skills in HOSTS[host][1] if not _blocked(home, skills)
@@ -326,11 +409,22 @@ def _interrupted(directory, prefix):
     return f"{prefix}{_at(left)}; inspect them, then move one back as SKILL.md and delete the others" if left else None
 
 
+def _still_aside(directory):
+    """Every copy kept aside here now. One that goes while it is listed (another run's, dropped) is not."""
+    try:
+        names = os.listdir(directory)
+    except (FileNotFoundError, NotADirectoryError):  # Removed with its last file.
+        return []
+    return sorted(directory / name for name in names
+                  if KEPT_NAME.fullmatch(name) and _is(directory / name, follow=False))
+
+
 def _named(home, rows, applied=False):
     """Add to each row the copies kept aside at its location that the run leaves there, unless it names them already.
 
     Before a row's run acts, that is every copy it would not put back or drop. A location whose copies cannot be listed
-    fails a row that acts, as the run would.
+    fails a row that acts, as the run would. Once the run has acted, it is every copy still there, and a listing error
+    is noted after the action, never put in its place: what was done is done.
     """
     for row in rows:
         if row["action"].startswith("skip: "):
@@ -339,13 +433,17 @@ def _named(home, rows, applied=False):
         try:
             if _blocked(home, file.parent.parent.relative_to(home)):
                 continue
-            back, drop, left = _aside(file.parent)
+            if applied:
+                left = _still_aside(file.parent)
+            else:
+                back, drop, left = _aside(file.parent)
+                if not _acts(row):
+                    left = [*([back] if back else []), *drop, *left]
         except OSError as error:
             if _acts(row):
-                row["action"] = f"fail: {error}"
+                row["action"] = (f"{row['action']}; copies of SKILL.md kept aside could not be listed: {error}"
+                                 if applied else f"fail: {error}")
             continue
-        if applied or not _acts(row):
-            left = [*([back] if back else []), *drop, *left]
         left = [path for path in left if str(path) not in row["action"]]
         if left:
             row["action"] += f"; {_at(left)}"
@@ -390,8 +488,10 @@ def _install_action(home, skills):
                                                 for entry in directory.iterdir())
             return UNRELATED if others else "install"
         data, recorded = _head(file), _recorded(directory)
-        if data == SKILL:  # Ours already; without its receipt an earlier install was interrupted.
-            return "unchanged" if recorded == _digest(SKILL) else "install"
+        if data == SKILL:  # Ours already; without its receipt an earlier install was interrupted, or it was copied.
+            if recorded == _digest(SKILL):
+                return "unchanged"
+            return f"refuse: {refused}" if (refused := _adoption(file)) else "install"
         if recorded is None:
             return UNRELATED
         return "update" if recorded == _digest(data) else "refuse: changed since it was installed"
@@ -574,6 +674,12 @@ def install(home: Path, names=None) -> dict:
         file = Path(row["skill_file"])
         if str(file) in failed and _acts(row):
             row["action"] = failed[str(file)]
+        if row["action"].split("; ", 1)[0] == "unchanged":  # An adoption killed before its staged name went leaves it.
+            try:
+                _tidy(file)
+            except OSError as error:
+                row["action"] = f"fail: {error}"
+            continue
         # Absent, unknown, refused or unreadable: nothing to write. What follows "; " names copies kept aside.
         if row["action"].split("; ", 1)[0] not in ("install", "update"):
             continue
@@ -586,15 +692,18 @@ def install(home: Path, names=None) -> dict:
                 # Our exact text (copied by hand, or a run killed before its receipt) needs only the receipt, our own
                 # file to replace: that takes no hard link, so a file system without them converges too. Otherwise
                 # the skill goes first, so a run killed before its receipt leaves what a rerun completes this way.
-                adopt = _is(file, stat.S_ISREG, follow=False) and _head(file) == SKILL
-                left = None if adopt else _write(home, file, SKILL, (_digest(SKILL), recorded))
-                if left is None:
+                refused = _adoption(file)
+                left = _write(home, file, SKILL, (_digest(SKILL), recorded)) if refused is None else None
+                if not refused and left is None:
                     receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
                     _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
                     for leftover in _leftovers(file.parent):
                         leftover.unlink(missing_ok=True)
             except OSError as error:  # Reported in its row; the other locations are still installed.
                 row["action"] = outcome[str(file)] = f"fail: {error}"
+                continue
+            if refused:  # Our exact text in a copy that cannot be vouched for as it is: nothing was written.
+                row["action"] = outcome[str(file)] = f"refuse: {refused}"
                 continue
             if left is not None:  # Saved there after the plan was made: it stays.
                 action = "refuse: changed since it was installed" if recorded else UNRELATED
