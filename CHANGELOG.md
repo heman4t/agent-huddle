@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**Changed**
+
+- [docs/ALTERNATIVES.md](docs/ALTERNATIVES.md) adds a re-check of the rival tools on 2026-12-02 and status notes
+  for 0.5.0. The README lists Python 3.14 among the CI platforms.
+
 ## 0.5.0 (2026-12-02)
 
 Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox format is unchanged.
