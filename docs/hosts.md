@@ -88,6 +88,13 @@ What the command promises, each pinned by a test:
   `fail: FOLDER is on a file system that makes no hard links (...), so the skill cannot be placed without risking
   an overwrite; nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there
   yourself`.
+- A run killed after taking `SKILL.md` aside leaves it as `.agent-huddle-kept-...-SKILL.md`. When that is the only
+  such copy, a plain file of yours, unedited (it matches the receipt, or this release's text), `install --yes` and
+  `uninstall --yes` first put it back, never over a file, and then decide as usual; `plan` says
+  `restore: PATH, kept aside by an interrupted run, goes back as SKILL.md first; ...` and writes nothing. Beside a
+  `SKILL.md`, a second name for it or an unedited copy of ours is deleted. Several copies, an edited one, or one
+  that is not a plain file of yours are left alone, and the row names each: `refuse: a copy kept aside by an
+  interrupted run is at PATH; inspect it, then move it back as SKILL.md or delete it` (`keep: ...` for uninstall).
 - A location that is refused, cannot be read or cannot be written gets a `fail:` or `refuse:` row; every
   other location is still handled, and the command exits 2. A presence check that cannot read a host's
   directory gives that host `"present": "unknown"` and a `fail:` row. A receipt that cannot be read fails its

@@ -268,6 +268,70 @@ def _leftovers(directory):
     return [entry for entry in directory.iterdir() if entry.name.startswith(STAGING)] if _is(directory, stat.S_ISDIR) else []
 
 
+def _aside(directory):
+    """What runs killed after taking SKILL.md aside left here: (the copy to put back, names to drop, copies to name).
+
+    A copy is ours unedited when it is a plain file of this user's whose bytes hash to its receipt's or to SKILL. With
+    SKILL.md gone, a lone such copy goes back and any other is the owner's to judge. Beside SKILL.md, a second name for
+    it or a copy of ours goes: what it held is in place, or a newer file took its place.
+    """
+    kept = sorted(entry for entry in directory.iterdir()
+                  if entry.name.startswith(KEPT)) if _is(directory, stat.S_ISDIR) else []
+    if not kept:
+        return None, [], []
+    try:
+        current = os.lstat(directory / "SKILL.md")
+    except FileNotFoundError:
+        current = None
+    known, user = {_digest(SKILL), _recorded(directory)}, getattr(os, "getuid", None)  # No owner to check on Windows.
+    ours = []
+    for path in kept:
+        found = os.lstat(path)
+        mine = stat.S_ISREG(found.st_mode) and (user is None or found.st_uid == user())
+        if current is not None and os.path.samestat(found, current) or mine and _digest(_head(path)) in known:
+            ours.append(path)
+    if current is not None:
+        return None, ours, []
+    return (kept[0], [], []) if ours == kept and len(kept) == 1 else (None, [], kept)
+
+
+def _interrupted(directory, prefix):
+    """The row for a SKILL.md that runs killed after taking it aside left there, or None; `prefix` refuses or keeps."""
+    back, _, left = _aside(directory)
+    if back is not None:
+        return (f"restore: {back}, kept aside by an interrupted run, goes back as SKILL.md first; then this location"
+                " is decided as usual")
+    if len(left) == 1:
+        return (f"{prefix}a copy kept aside by an interrupted run is at {left[0]}; inspect it, then move it back as"
+                " SKILL.md or delete it")
+    return (f"{prefix}copies kept aside by interrupted runs are at {', '.join(map(str, left))}; inspect them, then move"
+            " one back as SKILL.md and delete the others") if left else None
+
+
+def _acts(row):
+    """Whether a row's host is served at its location: one not present, or that could not be checked, is not."""
+    return not row["action"].startswith(("skip: ", "fail: "))
+
+
+def _settle(home, rows):
+    """What install and uninstall do first where a row acts: put back the copy an interrupted run kept aside, and drop
+    the names it left beside SKILL.md. Whether anything changed, and the fail: row of each location where it failed."""
+    changed, failed = False, {}
+    for file in dict.fromkeys(Path(row["skill_file"]) for row in rows if _acts(row)):
+        try:
+            if _blocked(home, file.parent.parent.relative_to(home)):
+                continue
+            back, drop, _ = _aside(file.parent)
+            changed = changed or back is not None or bool(drop)
+            for path in drop:
+                os.unlink(path)
+            if back is not None:
+                _restore(back, file)  # A file saved there meanwhile stays; so does the copy, for the next run.
+        except OSError as error:
+            failed[str(file)] = f"fail: {error}"
+    return changed, failed
+
+
 def _install_action(home, skills):
     try:
         blocked = _blocked(home, skills)
@@ -276,6 +340,9 @@ def _install_action(home, skills):
         directory = home / skills / NAME
         file = directory / "SKILL.md"
         if not _is(file):
+            interrupted = _interrupted(directory, "refuse: ")
+            if interrupted:
+                return interrupted
             others = _is(directory, stat.S_ISDIR) and any(entry.name != RECEIPT and not entry.name.startswith(STAGING)
                                                 for entry in directory.iterdir())
             return UNRELATED if others else "install"
@@ -296,6 +363,9 @@ def _uninstall_action(home, skills):
             return "keep: " + blocked
         directory = home / skills / NAME
         file, recorded = directory / "SKILL.md", _recorded(directory)
+        interrupted = None if _is(file) else _interrupted(directory, "keep: ")
+        if interrupted:
+            return interrupted
         if recorded is None:
             return "keep: not installed by agent-huddle" if _is(file) else "remove" if _leftovers(directory) else "absent"
         if _is(file) and _digest(_head(file)) != recorded:
@@ -445,9 +515,14 @@ def plan(home: Path, names=None, command: str = "plan") -> dict:
 
 def install(home: Path, names=None) -> dict:
     result = plan(home, names, "install")
+    changed, failed = _settle(home, result["hosts"])
+    if changed:  # What an interrupted run left is settled: each location is decided as usual.
+        result = plan(home, names, "install")
     written, outcome = [], {}
     for row in result["hosts"]:
         file = Path(row["skill_file"])
+        if str(file) in failed and _acts(row):
+            row["action"] = failed[str(file)]
         if row["action"] not in ("install", "update"):  # Absent, unknown, refused or unreadable: nothing to write.
             continue
         if str(file) in outcome:  # Another host's row for this location was already refused or failed.
@@ -474,13 +549,8 @@ def install(home: Path, names=None) -> dict:
     return {**result, "applied": True, "written": written}
 
 
-def uninstall(home: Path, names=None, remove: bool = False) -> dict:
-    """Remove only a skill whose bytes still match its receipt; everything else is reported and kept.
-
-    A copy is kept while a present host left out of `names` reads it now: where install would put that host's copy
-    does not matter, only which copy of ours comes first in its read order.
-    """
-    selected = _selected(names)
+def _removals(home, selected):
+    """Each selected host's uninstall row."""
     rows = []
     for host in selected:
         skills = HOSTS[host][1][0]
@@ -489,9 +559,25 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
             action = _kept(home, skills, selected)
         rows.append({"host": host, "action": action, "skill_file": str(home / skills / NAME / "SKILL.md"),
                      "location_serves": _readers(skills)})
+    return rows
+
+
+def uninstall(home: Path, names=None, remove: bool = False) -> dict:
+    """Remove only a skill whose bytes still match its receipt; everything else is reported and kept.
+
+    A copy is kept while a present host left out of `names` reads it now: where install would put that host's copy
+    does not matter, only which copy of ours comes first in its read order.
+    """
+    selected = _selected(names)
+    rows = _removals(home, selected)
+    changed, failed = _settle(home, rows) if remove else (False, {})
+    if changed:  # What an interrupted run left is settled: each location is decided as usual.
+        rows = _removals(home, selected)
     removed, outcome = [], {}
     for row in rows if remove else ():
         file = Path(row["skill_file"])
+        if str(file) in failed and _acts(row):
+            row["action"] = failed[str(file)]
         if row["action"] == "remove" and str(file) in outcome:  # Another host's row for it was kept or failed.
             row["action"] = outcome[str(file)]
         elif row["action"] == "remove" and str(file) not in removed:

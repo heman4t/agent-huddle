@@ -1,4 +1,5 @@
 """User-level host skill: a temporary HOME only; never a mailbox, a settings file or an MCP config."""
+import contextlib
 import errno
 import hashlib
 import json
@@ -466,6 +467,123 @@ class HostsTests(unittest.TestCase):
                     self.assertEqual((self.actions(result), result["written"], error),
                                      ({"claude-code": message}, [], "failed for claude-code; see each host's action"))
                     self.assertEqual(self.snapshot(), expected[0])  # No aside, staged or probe file; no new directory.
+
+    def interrupted(self, skill, name="0123456789abcdef"):
+        """What a run killed right after taking SKILL.md aside leaves: no SKILL.md, the copy under a kept name."""
+        kept = skill.with_name(f"{hosts.KEPT}{name}-SKILL.md")
+        skill.rename(kept)
+        return kept
+
+    def test_an_interrupted_run_is_completed_by_the_next_install_or_uninstall(self):
+        # Killed after its rename, an update leaves the earlier release's copy aside and an uninstall leaves ours. The
+        # next applied run puts the copy back, never over a file, then decides as usual; plan only says it would.
+        for case in ("an update", "an uninstall"):
+            for command in ("install", "uninstall"):
+                with self.subTest(interrupted=case, then=command):
+                    home = self.home / case / command
+                    skill = home / CLAUDE / "SKILL.md"
+                    (home / ".claude").mkdir(parents=True)
+                    if case == "an update":
+                        self.earlier(skill)
+                    else:
+                        hosts.install(home)
+                    kept = self.interrupted(skill)
+                    before = self.snapshot()
+                    restore = (f"restore: {kept}, kept aside by an interrupted run, goes back as SKILL.md first; then"
+                               " this location is decided as usual")
+                    previews = (hosts.plan(home, ["claude-code"]), hosts.run(home, command, ["claude-code"], False)[0])
+                    self.assertEqual([self.actions(result) for result in previews], [{"claude-code": restore}] * 2)
+                    self.assertEqual(self.snapshot(), before)
+                    result, error = hosts.run(home, command, ["claude-code"], True)
+                    if command == "uninstall":
+                        self.assertEqual((self.actions(result), result["removed"], error),
+                                         ({"claude-code": "remove"}, [str(skill)], None))
+                        self.assertFalse(skill.parent.exists())
+                        continue
+                    self.assertEqual((self.actions(result), error),
+                                     ({"claude-code": "update" if case == "an update" else "unchanged"}, None))
+                    self.assertEqual({path.name: path.read_bytes() for path in skill.parent.iterdir()},
+                                     {"SKILL.md": hosts.SKILL, hosts.RECEIPT: (json.dumps(
+                                         {"package": "agent-huddle", "schema": 1, "sha256": hashlib.sha256(
+                                             hosts.SKILL).hexdigest()}, indent=2) + "\n").encode()})
+
+    def test_a_name_a_killed_run_left_beside_skill_md_is_dropped(self):
+        # A second name for SKILL.md (killed between putting a copy back and deleting its kept name), or a copy of ours
+        # beside the SKILL.md that replaced it (killed before the copy taken aside went): applied runs drop only that.
+        for case in ("a second name", "a copy of ours"):
+            for command in ("install", "uninstall"):
+                with self.subTest(left=case, then=command):
+                    home = self.home / case / command
+                    skill = home / CLAUDE / "SKILL.md"
+                    (home / ".claude").mkdir(parents=True)
+                    kept = skill.with_name(f"{hosts.KEPT}0123456789abcdef-SKILL.md")
+                    if case == "a second name":
+                        hosts.install(home)
+                        os.link(skill, kept)
+                    else:
+                        kept.parent.mkdir(parents=True)
+                        kept.write_bytes(self.earlier(skill))
+                        skill.unlink()
+                        skill.write_bytes(hosts.SKILL)
+                    planned = "unchanged" if case == "a second name" else "install"
+                    before = self.snapshot()
+                    self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": planned})
+                    self.assertEqual(self.snapshot(), before)
+                    if case == "a copy of ours" and command == "uninstall":
+                        continue  # SKILL.md's text is not the one its receipt records until install completes it.
+                    result, error = hosts.run(home, command, ["claude-code"], True)
+                    self.assertEqual((self.actions(result), error),
+                                     ({"claude-code": planned if command == "install" else "remove"}, None))
+                    if command == "uninstall":
+                        self.assertFalse(skill.parent.exists())
+                    else:
+                        self.assertEqual(sorted(path.name for path in skill.parent.iterdir()),
+                                         sorted(["SKILL.md", hosts.RECEIPT]))
+                        self.assertEqual(skill.read_bytes(), hosts.SKILL)
+
+    def test_copies_kept_aside_that_cannot_be_told_ours_are_left_alone_and_named(self):
+        # With SKILL.md gone, only one unedited copy of ours, a plain file of this user's, goes back. Any other copy
+        # might be the owner's: nothing is written, and the row says where each is and what to do.
+        cases = ["edited", "several", "a directory"] + ([] if os.name == "nt" else ["a symlink", "another user's"])
+        for case in cases:
+            with self.subTest(kept=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                text = self.earlier(skill)
+                kept = [self.interrupted(skill)]
+                if case == "edited":
+                    kept[0].write_bytes(text + b"My own note.\n")
+                elif case == "several":
+                    kept.append(kept[0].with_name(f"{hosts.KEPT}fedcba9876543210-SKILL.md"))
+                    kept[1].write_bytes(text)
+                elif case == "a directory":
+                    kept[0].unlink()
+                    kept[0].mkdir()
+                elif case == "a symlink":
+                    elsewhere = home / "elsewhere.md"
+                    kept[0].rename(elsewhere)
+                    kept[0].symlink_to(elsewhere)
+                kept.sort()
+                if len(kept) == 1:
+                    note = (f"a copy kept aside by an interrupted run is at {kept[0]}; inspect it, then move it back as"
+                            " SKILL.md or delete it")
+                else:
+                    note = (f"copies kept aside by interrupted runs are at {kept[0]}, {kept[1]}; inspect them, then"
+                            " move one back as SKILL.md and delete the others")
+                before = self.snapshot()
+                owner = (mock.patch.object(os, "getuid", return_value=os.getuid() + 1) if case == "another user's"
+                         else contextlib.nullcontext())
+                with owner:
+                    refused = {"claude-code": "refuse: " + note}
+                    self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), refused)
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                    self.assertEqual((self.actions(result), error),
+                                     (refused, "refused for claude-code; see each host's action"))
+                    result, error = hosts.run(home, "uninstall", ["claude-code"], True)
+                    self.assertEqual((self.actions(result), result["removed"], error),
+                                     ({"claude-code": "keep: " + note}, [], None))
+                self.assertEqual(self.snapshot(), before)
 
     def test_uninstall_keeps_the_copy_an_unnamed_present_host_reads_now_wherever_the_plan_would_install_it(self):
         # Claude Code and Cursor: one copy, in ~/.claude/skills, serves both.
