@@ -72,7 +72,8 @@ What the command promises, each pinned by a test:
 - A host's own directory is never created. `~/.agents`, which belongs to no single host, is created when a
   host it serves is present.
 - Only `SKILL.md` and a receipt, `.agent-huddle-receipt.json`, are written: files 0600, new directories 0700.
-  No settings file and no MCP file is created or changed.
+  A copy you made that `install` adopts (below) keeps its own mode, so only one that no one else may write is
+  adopted. No settings file and no MCP file is created or changed.
 - A symlink anywhere on the way is refused. A skill of the same name that it did not install is refused and
   left byte for byte. Its own copy that you edited is refused as "changed since it was installed".
 - `install` is idempotent and replaces only a file whose bytes still match its receipt, which is how a later
@@ -81,9 +82,15 @@ What the command promises, each pinned by a test:
   receipt, this release's exact text may be a copy you made by hand, so `uninstall` keeps it: `keep: SKILL.md holds
   this release's exact text, but no receipt records that agent-huddle placed it (a copy made by hand, or an install
   interrupted before its receipt); run install to adopt it, or delete it yourself`. `install` adopts it by writing
-  the receipt, and `uninstall` then removes it. Both check the copy they have just taken aside with one rename, so
-  an edit saved after the plan was made goes back in place and its row says "changed since it was installed"; a
-  file saved there meanwhile is never overwritten. If a new `SKILL.md` was saved before an edited copy could go
+  only the receipt, and `uninstall` then removes it. The copy itself is never changed, not even its mode, since a
+  chmod would reach every other name of the file. So it is adopted only as a plain file of yours, with one name, that
+  no one else may write (on Windows, where those are ACLs, only its kind and bytes are checked). Otherwise nothing is
+  written, and the row says what to do: `refuse: PATH holds this release's skill but others may write it (mode
+  0666); run chmod 600 PATH, then install again`, `... but it has 2 names; replace it with a plain copy, then install
+  again` or `... but another user owns it (uid N); replace it with a copy of your own, then install again`.
+  `install` and `uninstall` both check the copy they have just taken aside with one rename, so an edit saved after
+  the plan was made goes back in place and its row says "changed since it was installed"; a file saved there
+  meanwhile is never overwritten. If a new `SKILL.md` was saved before an edited copy could go
   back, the edited copy stays beside it as `.agent-huddle-kept-...-SKILL.md`, and the row names it.
 - The new copy is placed with a hard link (on Windows, a rename), which never replaces a file, and the old copy is
   deleted only after that: a write that fails puts the old copy back, and if that fails too, its `fail:` row names
@@ -93,7 +100,8 @@ What the command promises, each pinned by a test:
   an overwrite; nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there
   yourself`. Do that (over an earlier release's copy too), then run `install --yes` again: a `SKILL.md` that holds
   exactly this release's text, with no receipt or an earlier one, needs only the receipt, which takes no hard link,
-  so it is written and the row says `install`; the next run says `unchanged`.
+  so it is written and the row says `install`; the next run says `unchanged`. The copy must be one that `install`
+  adopts, as above: `chmod 600` it if others may write it.
 - A run killed after taking `SKILL.md` aside, or a copy that could not go back, leaves it as
   `.agent-huddle-kept-` + 16 lowercase hex digits + `-SKILL.md`. Only that exact name counts: a backup you named
   yourself, even with that prefix, is never put back, deleted or listed. When `SKILL.md` is gone and such a copy is

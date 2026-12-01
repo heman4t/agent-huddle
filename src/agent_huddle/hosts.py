@@ -243,6 +243,46 @@ def _head(file):
         return stream.read(READ_LIMIT)
 
 
+def _adoption(file):
+    """What install may do with the SKILL.md there now: None when there is none, or a plain file without this release's
+    exact text (it is placed as usual); "" when that text is in a copy to adopt by writing only the receipt; else why
+    not.
+
+    One descriptor that never follows a link gives the kind, owner, names, mode and bytes. The copy is the owner's and
+    is never changed: a chmod would reach every other name of it. So it is adopted only as a plain file of this user's
+    with one name that no one else may write: through a second name its text can change unseen.
+    """
+    try:
+        fd = os.open(file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno == errno.ELOOP:  # What O_NOFOLLOW gives for a symlink.
+            return f"symlink in the path: {file}"
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode):
+            return f"not a plain file: {file}"
+        if stream.read(READ_LIMIT) != SKILL:
+            return None
+    # Windows: st_uid is 0 and st_mode shows only the read-only flag. Who may write the file, by any of its names, is in
+    # its ACL, which this does not read, so only the kind and the bytes are checked there.
+    if os.name == "nt":
+        return ""
+    ours = f"{file} holds this release's skill but"
+    if found.st_uid != os.getuid():
+        return (f"{ours} another user owns it (uid {found.st_uid}); replace it with a copy of your own, then install"
+                " again")
+    if found.st_nlink != 1:
+        return f"{ours} it has {found.st_nlink} names; replace it with a plain copy, then install again"
+    if found.st_mode & 0o022:
+        mode = f"{stat.S_IMODE(found.st_mode):04o}"
+        return f"{ours} others may write it (mode {mode}); run chmod 600 {file}, then install again"
+    return ""
+
+
 def _reads_ours_at(home, host):
     """The first skills directory in this host's read order that holds a SKILL.md this installer wrote, edited or not."""
     return next((skills for skills in HOSTS[host][1] if not _blocked(home, skills)
@@ -405,8 +445,10 @@ def _install_action(home, skills):
                                                 for entry in directory.iterdir())
             return UNRELATED if others else "install"
         data, recorded = _head(file), _recorded(directory)
-        if data == SKILL:  # Ours already; without its receipt an earlier install was interrupted.
-            return "unchanged" if recorded == _digest(SKILL) else "install"
+        if data == SKILL:  # Ours already; without its receipt an earlier install was interrupted, or it was copied.
+            if recorded == _digest(SKILL):
+                return "unchanged"
+            return f"refuse: {refused}" if (refused := _adoption(file)) else "install"
         if recorded is None:
             return UNRELATED
         return "update" if recorded == _digest(data) else "refuse: changed since it was installed"
@@ -601,15 +643,18 @@ def install(home: Path, names=None) -> dict:
                 # Our exact text (copied by hand, or a run killed before its receipt) needs only the receipt, our own
                 # file to replace: that takes no hard link, so a file system without them converges too. Otherwise
                 # the skill goes first, so a run killed before its receipt leaves what a rerun completes this way.
-                adopt = _is(file, stat.S_ISREG, follow=False) and _head(file) == SKILL
-                left = None if adopt else _write(home, file, SKILL, (_digest(SKILL), recorded))
-                if left is None:
+                refused = _adoption(file)
+                left = _write(home, file, SKILL, (_digest(SKILL), recorded)) if refused is None else None
+                if not refused and left is None:
                     receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
                     _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
                     for leftover in _leftovers(file.parent):
                         leftover.unlink(missing_ok=True)
             except OSError as error:  # Reported in its row; the other locations are still installed.
                 row["action"] = outcome[str(file)] = f"fail: {error}"
+                continue
+            if refused:  # Our exact text in a copy that cannot be vouched for as it is: nothing was written.
+                row["action"] = outcome[str(file)] = f"refuse: {refused}"
                 continue
             if left is not None:  # Saved there after the plan was made: it stays.
                 action = "refuse: changed since it was installed" if recorded else UNRELATED

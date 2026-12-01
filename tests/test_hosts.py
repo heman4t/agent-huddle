@@ -325,6 +325,7 @@ class HostsTests(unittest.TestCase):
                 if case == "copied by hand":
                     skill.parent.mkdir(parents=True)
                     skill.write_bytes(hosts.SKILL)
+                    skill.chmod(0o600)  # No one else may write it, whatever the umask: install adopts it.
                 else:
                     self.killed(home, "receipt")
                 before = self.snapshot()
@@ -536,7 +537,8 @@ class HostsTests(unittest.TestCase):
                 if case != "no receipt":
                     self.earlier(skill)
                 skill.parent.mkdir(parents=True, exist_ok=True)
-                skill.write_bytes(hosts.SKILL)  # Copied by hand.
+                skill.write_bytes(hosts.SKILL)  # Copied by hand, and no one else may write it, whatever the umask.
+                skill.chmod(0o600)
                 before, copied = self.snapshot(), os.stat(skill)
                 self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": "install"})
                 with mock.patch.object(os, "link", refused):
@@ -552,6 +554,92 @@ class HostsTests(unittest.TestCase):
                     self.assertEqual((self.actions(result), result["written"], error),
                                      ({"claude-code": "unchanged"}, [], None))
                     self.assertEqual(self.snapshot(), after)
+
+    @unittest.skipIf(os.name == "nt", "owner, link count and mode are POSIX checks: Windows checks kind and bytes")
+    def test_our_exact_text_is_adopted_only_from_a_private_plain_copy_and_is_never_changed(self):
+        # Adoption vouches for the owner's copy as it is, and a chmod would reach every other name of it: so it takes
+        # a plain file of this user's with one name that no one else may write. Anything else is refused with what to
+        # do, and left exactly as it is, without a receipt.
+        fstat, uid = os.fstat, os.getuid()
+
+        def another_owner(fd):
+            found = fstat(fd)
+            return mock.Mock(st_mode=found.st_mode, st_nlink=found.st_nlink, st_uid=found.st_uid + 1)
+        for case in ("mode 0666", "mode 0620", "a second name", "another user's"):
+            with self.subTest(case=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                skill.parent.mkdir(parents=True)
+                skill.write_bytes(hosts.SKILL)  # Copied by hand.
+                skill.chmod(int(case[-4:], 8) if case.startswith("mode") else 0o600)
+                if case == "a second name":
+                    os.link(skill, home / "SKILL.md.orig")
+                reason = {"mode 0666": f"others may write it (mode 0666); run chmod 600 {skill}",
+                          "mode 0620": f"others may write it (mode 0620); run chmod 600 {skill}",
+                          "a second name": "it has 2 names; replace it with a plain copy",
+                          "another user's": f"another user owns it (uid {uid + 1}); replace it with a copy of your own"}
+                refused = {"claude-code": f"refuse: {skill} holds this release's skill but {reason[case]}, then install"
+                                          " again"}
+                before, copied = self.snapshot(), os.stat(skill)
+                owner = (mock.patch.object(os, "fstat", another_owner) if case == "another user's"
+                         else contextlib.nullcontext())
+                with owner:
+                    self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), refused)
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                self.assertEqual((self.actions(result), result["written"], error),
+                                 (refused, [], "refused for claude-code; see each host's action"))
+                self.assertEqual(self.snapshot(), before)  # No receipt; every name, mode and byte as it was.
+                self.assertTrue(os.path.samestat(os.stat(skill), copied))
+                if case == "mode 0666":  # Done as the row says, the next install adopts the copy as it is.
+                    skill.chmod(0o600)
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                    self.assertEqual((self.actions(result), result["written"], error),
+                                     ({"claude-code": "install"}, [str(skill)], None))
+                    self.assertEqual(hosts._recorded(skill.parent), hashlib.sha256(hosts.SKILL).hexdigest())
+                    self.assertTrue(os.path.samestat(os.stat(skill), copied))
+                    self.assertEqual(os.stat(skill).st_mode & 0o777, 0o600)
+
+    @unittest.skipIf(os.name == "nt", "O_NOFOLLOW is POSIX: on Windows only the plan's look refuses a symlink")
+    def test_a_symlinked_skill_md_is_never_adopted_even_when_it_comes_after_the_plan(self):
+        # A symlink there when the plan looks is refused. One put there after the plan, as install opens the copy it
+        # would adopt, is never followed: nothing is written, and the link and its target stay as they are.
+        target = self.home / "elsewhere.md"
+        target.write_bytes(hosts.SKILL)  # Our exact text, private, one name: what adoption would vouch for.
+        target.chmod(0o600)
+        opened, planned = os.open, hosts.plan
+        for when in ("before the plan", "after the plan"):
+            with self.subTest(symlinked=when):
+                home = self.home / when
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                skill.parent.mkdir(parents=True)
+                if when == "before the plan":
+                    skill.symlink_to(target)
+                else:
+                    skill.write_bytes(hosts.SKILL)
+                    skill.chmod(0o600)
+                armed = []
+
+                def plan_then_arm(*args):
+                    result = planned(*args)
+                    armed.append(True)
+                    return result
+
+                def symlinked_as_opened(path, flags, *args, **kwargs):
+                    if armed and when == "after the plan" and Path(path) == skill and not skill.is_symlink():
+                        skill.unlink()
+                        skill.symlink_to(target)
+                    return opened(path, flags, *args, **kwargs)
+                with (mock.patch.object(hosts, "plan", plan_then_arm),
+                      mock.patch.object(os, "open", symlinked_as_opened)):
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                self.assertEqual((self.actions(result), result["written"], error),
+                                 ({"claude-code": f"refuse: symlink in the path: {skill}"}, [],
+                                  "refused for claude-code; see each host's action"))
+                self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), ["SKILL.md"])  # No receipt.
+                self.assertEqual(os.readlink(skill), str(target))
+                self.assertEqual((target.read_bytes(), target.stat().st_mode & 0o777), (hosts.SKILL, 0o600))
 
     # What a plan to put a copy back adds: that takes a hard link, except on Windows, where it is a rename.
     by_hand = "move it back as SKILL.md yourself, or delete it"
