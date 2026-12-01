@@ -57,7 +57,7 @@ A second project, or a change of roster, is an edit of `config.json` in the shap
 
 ```text
 agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id ID]
-    (--body TEXT | --body-file PATH) [--session SESSION] [--reply-to ID] [--ttl SECONDS]
+    (--body TEXT | --body-file PATH) [--session SESSION] [--reply-to ID [--complete]] [--ttl SECONDS]
 ```
 
 - `--id` names the message. Without it a random ID is made and printed. Reuse the same ID to retry: the
@@ -69,6 +69,12 @@ agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id I
 - `--session` is required when the sender is a channel seat.
 - `--reply-to ID` links a reply. The reply must reverse the original's sender and recipient, and stay on
   the same channel.
+- `--complete` (with `--reply-to` only) also acknowledges the original as completed, in the same transaction
+  as the reply. Only the original's recipient can reply, with its seat's `--session`. The original goes through
+  each step `ack` would take (queued to received, running, completed), each recorded as an acknowledgement.
+  If the original is already completed or failed, or expired before it was started, the command is refused
+  and nothing is sent. Expired work that was already running may still be completed, as with `ack`. A retry
+  of the same reply with `--complete` returns the stored reply and completes the original if it is still open.
 - `--ttl SECONDS` is the lifetime, more than 0 and at most 86,400, the default.
 
 Sender and recipient must differ and be on the same channel. Prints the stored message and `recipient_seat`:

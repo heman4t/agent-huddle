@@ -176,6 +176,9 @@ queued ──> received ──> running ──> completed
 
 `received` means "I have read it". `running` means "I have started the work". `completed` and `failed` record
 the actual outcome. A plain reply that needs no work still goes received, running, completed to close it.
+`send --reply-to ID --complete` does that in one step: the reply is stored and the original is acknowledged
+received, running and completed in the same transaction, or, if the original is already finished or expired,
+nothing happens at all.
 Sending a message, a notice, `watch` or reading the inbox changes no state. Acknowledging never runs anything:
 whether a message's request is authorized is for the owner to say, not the message.
 

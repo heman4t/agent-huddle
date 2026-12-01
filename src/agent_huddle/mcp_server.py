@@ -236,15 +236,16 @@ def build(env):
     if bound.allow_send:
         @tool(write)
         def huddle_send(recipient_role: str, message_id: str, body: str,
-                        reply_to: str | None = None, ttl: float | None = None) -> dict:
-            """Send authorized text to another configured role on this channel. Reuse the ID to retry."""
+                        reply_to: str | None = None, ttl: float | None = None, complete: bool = False) -> dict:
+            """Send authorized text to another configured role on this channel. Reuse the ID to retry.
+            With reply_to, complete=true also acknowledges that message completed, in the same write."""
             with _mail(bound, read_only=False) as box:
                 seats = channel_seats(roster(box.routes, bound.project), bound.channel)
                 if recipient_role not in seats:
                     raise ProtocolError("unknown recipient role for this channel")
                 message = box.send(argparse.Namespace(project=bound.project, sender=bound.identity,
                     recipient=seats[recipient_role], id=message_id, body=body, reply_to=reply_to,
-                    ttl=ttl, session=bound.session))
+                    ttl=ttl, session=bound.session, complete=complete))
                 holding = box.seat_holding(bound.project, message.recipient)
             return {"message_id": message.message_id, "state": message.state, "recipient": message.recipient,
                     "recipient_seat": holding}

@@ -358,6 +358,31 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.call(reviewer, "huddle_send", message)["recipient_seat"], "held")
         self.assertEqual(self.call(reviewer, "huddle_send", {**message, "message_id": "two"})["recipient_seat"], "held")
 
+    def test_send_with_complete_closes_the_message_it_answers(self):
+        from agent_huddle.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        send = {**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"}
+        reviewer = build(send)
+        author = build({**send, "HUDDLE_AGENT": "author", "HUDDLE_SESSION": "author-chat"})
+        for server in (reviewer, author):
+            self.call(server, "huddle_join")
+        for ident in ("ask", "done"):
+            self.call(author, "huddle_send", {"recipient_role": "reviewer", "message_id": ident, "body": "please"})
+        for state in ("received", "running", "completed"):
+            self.call(reviewer, "huddle_ack", {"message_id": "done", "state": state})
+        answer = {"recipient_role": "author", "body": "done", "complete": True}
+        sent = self.call(reviewer, "huddle_send", {**answer, "message_id": "re-ask", "reply_to": "ask"})
+        self.assertEqual((sent["message_id"], sent["state"]), ("re-ask", "queued"))
+        for message_id, reply_to, error in (("re-done", "done", "already completed"),
+                                            ("lone", None, "complete requires a reply-to message")):
+            with self.subTest(reply_to=reply_to), self.assertRaisesRegex(ToolError, error):
+                self.call(reviewer, "huddle_send", {**answer, "message_id": message_id, "reply_to": reply_to})
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT state FROM acknowledgments WHERE message_id='ask' ORDER BY event_id")
+                             .fetchall(), [("received",), ("running",), ("completed",)])
+            self.assertEqual(sorted(db.execute("SELECT message_id, state FROM messages")),
+                             [("ask", "completed"), ("done", "completed"), ("re-ask", "queued")])
+
     def test_a_send_retry_must_repeat_the_lifetime(self):
         from agent_huddle.mcp_server import build
         from mcp.server.mcpserver.exceptions import ToolError

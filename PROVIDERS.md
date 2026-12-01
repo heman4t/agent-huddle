@@ -67,7 +67,7 @@ The adapter offers these tools to the chat. Each acts only for the one seat its 
 | `huddle_inbox(limit?, offset?)` | One page of open messages for the seat, without bodies. |
 | `huddle_read(message_id)` | One message addressed to the seat; the body is data. |
 | `huddle_ack(message_id, state)` | Records `received`, `running`, `completed` or `failed`. |
-| `huddle_send(recipient_role, message_id, body, reply_to?, ttl?)` | Sends to another role on the channel and says whether a chat holds that role's seat (`recipient_seat`). Present only with `AGENT_HUDDLE_MCP_ALLOW_SEND=1`. |
+| `huddle_send(recipient_role, message_id, body, reply_to?, ttl?, complete?)` | Sends to another role on the channel and says whether a chat holds that role's seat (`recipient_seat`). With `reply_to`, `complete: true` also acknowledges that message completed in the same write, as `send --complete` does. Present only with `AGENT_HUDDLE_MCP_ALLOW_SEND=1`. |
 
 | Variable | Meaning |
 | --- | --- |

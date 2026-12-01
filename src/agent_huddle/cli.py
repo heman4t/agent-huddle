@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import Counter
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from .channels import MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting, parse_seat, prompt, roster
@@ -205,6 +205,9 @@ class Mailbox(ChannelStore):
             raise ProtocolError("sender and recipient must differ")
         if args.reply_to is not None:
             validate_id(args.reply_to)
+        complete = getattr(args, "complete", False)  # Programmatic callers may leave it out.
+        if complete and args.reply_to is None:
+            raise ProtocolError("complete requires a reply-to message")
         with self.transaction():
             self.require_session(args.project, args.sender, args.session)
             row = self.db.execute(
@@ -225,6 +228,8 @@ class Mailbox(ChannelStore):
                     args.sender, args.recipient, args.reply_to, args.body, existing.created_at + ttl
                 ):
                     raise ProtocolError("duplicate id has different payload")
+                if complete:
+                    self._complete(existing, time.time(), new=False)
                 return existing
             if args.reply_to is not None:
                 original = self.get(args.project, args.reply_to)
@@ -235,6 +240,8 @@ class Mailbox(ChannelStore):
                               args.reply_to, args.body, now, now + ttl, "queued", now)
             self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             tuple(asdict(message).values()))
+            if complete:  # A refusal rolls the reply back with it: both happen, or neither.
+                self._complete(message, now, new=True)
             return message
 
     def inbox(self, project: str, agent: str) -> list[Message]:
@@ -289,27 +296,41 @@ class Mailbox(ChannelStore):
         validate_route(self.routes, project, agent)
         with self.transaction():
             self.require_session(project, agent, session)
-            message = self.get(project, message_id)
-            if message.recipient != agent:
-                raise ProtocolError("only recipient may acknowledge")
-            if state == message.state:  # Repeating a state stays harmless, even once retired.
-                return message
-            if not message.body:
-                raise ProtocolError("message retired after retention; cannot acknowledge")
-            if state not in TRANSITIONS[message.state]:
-                raise ProtocolError(f"invalid transition {message.state} -> {state}")
-            if time.time() >= message.expires_at and state in ("received", "running"):
-                raise ProtocolError("expired message cannot be claimed or started")
-            now = time.time()
-            self.db.execute(
-                "UPDATE messages SET state = ?, updated_at = ? WHERE project = ? AND message_id = ?",
-                (state, now, project, message_id),
-            )
-            self.db.execute(
-                "INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?, ?, ?, ?, ?)",
-                (project, message_id, agent, state, now),
-            )
-            return self.get(project, message_id)
+            return self._acknowledge(self.get(project, message_id), agent, state, time.time())
+
+    def _acknowledge(self, message: Message, agent: str, state: str, now: float) -> Message:
+        """One step of the acknowledgement machine, inside the caller's write transaction."""
+        if message.recipient != agent:
+            raise ProtocolError("only recipient may acknowledge")
+        if state == message.state:  # Repeating a state stays harmless, even once retired.
+            return message
+        if not message.body:
+            raise ProtocolError("message retired after retention; cannot acknowledge")
+        if state not in TRANSITIONS[message.state]:
+            raise ProtocolError(f"invalid transition {message.state} -> {state}")
+        if now >= message.expires_at and state in ("received", "running"):
+            raise ProtocolError("expired message cannot be claimed or started")
+        self.db.execute(
+            "UPDATE messages SET state = ?, updated_at = ? WHERE project = ? AND message_id = ?",
+            (state, now, message.project, message.message_id),
+        )
+        self.db.execute(
+            "INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?, ?, ?, ?, ?)",
+            (message.project, message.message_id, agent, state, now),
+        )
+        return replace(message, state=state, updated_at=now)
+
+    def _complete(self, reply: Message, now: float, *, new: bool) -> None:
+        """Step the message a reply answers to completed, as its recipient, inside the reply's transaction.
+
+        A new reply never completes a message twice; a retry of the reply that completed it is harmless.
+        """
+        original = self.get(reply.project, reply.reply_to)
+        if original.state == "failed" or (new and original.state == "completed"):
+            raise ProtocolError(f"cannot complete the reply-to message: it is already {original.state}")
+        steps = ("queued", "received", "running", "completed")
+        for state in steps[steps.index(original.state) + 1:]:
+            original = self._acknowledge(original, reply.sender, state, now)
 
 
 def emit(value) -> None:
@@ -446,6 +467,8 @@ def parser() -> argparse.ArgumentParser:
     body.add_argument("--body-file", help="read the body verbatim as UTF-8 from PATH, or '-' for standard input")
     send.add_argument("--session", help="holding session for a channel seat")
     send.add_argument("--reply-to")
+    send.add_argument("--complete", action="store_true",
+                      help="with --reply-to: also acknowledge that message completed, in the same transaction")
     send.add_argument("--ttl", type=float, help="seconds until the message expires (default and maximum: 86400)")
     for name in ("inbox", "show", "ack", "watch", "notices"):
         sub = commands.add_parser(name)

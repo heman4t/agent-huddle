@@ -709,6 +709,81 @@ class HuddleTests(unittest.TestCase):
             db.execute("UPDATE messages SET updated_at = ? WHERE message_id = ?",
                        (time.time() - seconds, ident))
 
+    def history(self, ident):
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            return db.execute("SELECT agent, state FROM acknowledgments WHERE message_id = ? ORDER BY event_id",
+                              (ident,)).fetchall()
+
+    def reply(self, ident, to, *extra, ok=True):
+        return self.run_cli("send", "--project", "demo", "--sender", "claude", "--recipient", "codex", "--id", ident,
+                            "--reply-to", to, "--body", "done", *extra, ok=ok)
+
+    def test_reply_complete_steps_the_original_to_completed_with_the_reply(self):
+        for ident in ("queued", "received", "running"):
+            self.send(ident)
+        self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "received", "--state", "received")
+        for state in ("received", "running"):
+            self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "running", "--state", state)
+        for ident in ("queued", "received", "running"):
+            with self.subTest(original=ident):
+                answer = self.reply("re-" + ident, ident, "--complete")
+                self.assertEqual((answer["reply_to"], answer["state"], answer["recipient"]), (ident, "queued", "codex"))
+                self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", ident)["state"],
+                                 "completed")
+                # Each step the acknowledgement machine requires, once, by the original's recipient.
+                self.assertEqual(self.history(ident), [("claude", "received"), ("claude", "running"),
+                                                       ("claude", "completed")])
+                self.assertEqual(self.reply("re-" + ident, ident, "--complete"), answer)  # a retry changes nothing
+                self.assertEqual(len(self.history(ident)), 3)
+        self.assertEqual(self.run_cli("inbox", "--project", "demo", "--agent", "claude"), [])
+        self.assertEqual([r["message_id"] for r in self.run_cli("inbox", "--project", "demo", "--agent", "codex")],
+                         ["re-queued", "re-received", "re-running"])
+        # An earlier plain reply, retried with --complete, completes the original now.
+        self.send("later")
+        plain = self.reply("re-later", "later")
+        self.assertEqual(self.reply("re-later", "later", "--complete"), plain)
+        self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "later")["state"],
+                         "completed")
+
+    def test_reply_complete_refuses_and_sends_nothing(self):
+        def refused(ident, to, *extra):
+            before = self.history(to)
+            result = self.reply(ident, to, "--complete", *extra, ok=False)
+            self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", ident, ok=False)
+                             .returncode, 2)  # the reply was not stored
+            self.assertEqual(self.history(to), before)
+            return json.loads(result.stderr)["error"]
+        for ident in ("done", "rejected", "expired", "late", "claimed"):
+            self.send(ident, **({"ttl": "1"} if ident in ("expired", "late", "claimed") else {}))
+        self.finish("done")
+        self.finish("rejected", "failed")
+        self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "claimed", "--state", "received")
+        for state in ("received", "running"):
+            self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "late", "--state", state)
+        time.sleep(1.1)
+        for to, state in (("done", "completed"), ("rejected", "failed")):
+            with self.subTest(original=to):
+                self.assertEqual(refused("re-" + to, to), f"cannot complete the reply-to message: it is already {state}")
+        for to in ("expired", "claimed"):  # an expired message cannot be received or started, as with ack
+            with self.subTest(original=to):
+                self.assertEqual(refused("re-" + to, to), "expired message cannot be claimed or started")
+        self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "expired")["state"],
+                         "queued")
+        # Work already running may finish after it expired, as with ack.
+        self.reply("re-late", "late", "--complete")
+        self.assertEqual(self.history("late")[-1], ("claude", "completed"))
+        # Only the original's recipient can reply, and --complete needs a message to complete.
+        self.send("asked")
+        result = self.run_cli("send", "--project", "demo", "--sender", "gemini", "--recipient", "codex", "--id", "re-x",
+                              "--reply-to", "asked", "--body", "done", "--complete", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"], "reply must reverse original participants")
+        result = self.run_cli("send", "--project", "demo", "--sender", "claude", "--recipient", "codex", "--id", "lone",
+                              "--body", "done", "--complete", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"], "complete requires a reply-to message")
+        self.assertEqual(self.history("asked"), [])
+        self.assertEqual([r["message_id"] for r in self.run_cli("inbox", "--project", "demo", "--agent", "codex")],
+                         ["re-late"])
+
     def test_retention_removes_old_finished_content_but_keeps_the_ack_history(self):
         for ident, state in (("done", "completed"), ("error", "failed")):
             self.send(ident, body="temporary private message")

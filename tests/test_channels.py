@@ -81,6 +81,19 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(self.send("base", "builder", "reviewer")["recipient_seat"], "not_a_seat")
         self.assertNotIn("reviewer-session", json.dumps(retry))
 
+    def test_reply_complete_needs_the_recipient_seat_session(self):
+        self.join("builder", "design", "builder-session")
+        self.join("reviewer", "design", "reviewer-session")
+        self.send("ask", "builder-design", "reviewer-design", "--session", "builder-session")
+        for session in ([], ["--session", "builder-session"]):
+            self.send("answer", "reviewer-design", "builder-design", "--reply-to", "ask", "--complete", *session, code=2)
+        ask = self.cli("show", "--project", "demo", "--agent", "builder-design", "--id", "ask")
+        self.assertEqual(ask["state"], "queued")
+        self.send("answer", "reviewer-design", "builder-design", "--reply-to", "ask", "--complete",
+                  "--session", "reviewer-session")
+        ask = self.cli("show", "--project", "demo", "--agent", "builder-design", "--id", "ask")
+        self.assertEqual(ask["state"], "completed")
+
     def test_dynamic_seats_bind_writes_to_session_and_isolate_channels(self):
         self.join("builder", "topic-1", "a")
         self.join("builder", "topic-1", "a")
