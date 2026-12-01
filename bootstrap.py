@@ -206,8 +206,10 @@ def verified_environment(env, wheel, digest, reused):
     installed = env / ".complete.json"
     options = [str(python), "-I", "-B"]
     info = json.loads(run(options + ["-c", "import sys,sysconfig,json; print(json.dumps([sys.prefix,sysconfig.get_path('purelib')]))"]))
-    packages = Path(info[1]).resolve()
-    if Path(info[0]).resolve() != env.resolve() or not packages.is_relative_to(env.resolve()):
+    packages = Path(os.path.realpath(info[1]))
+    # By identity, as inside() compares: the interpreter reports these folders as the disk spells them, which on a
+    # case-insensitive one need not be the --install-dir's case. The prefix, never the python binary: venvs share one.
+    if not os.path.samefile(info[0], env) or not inside(packages, env):
         raise SetupError("interpreter/package directory does not belong to this installation")
     if not reused:
         run(options + ["-m", "pip", "--isolated", "--disable-pip-version-check", "install",
