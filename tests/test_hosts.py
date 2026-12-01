@@ -848,10 +848,37 @@ class HostsTests(unittest.TestCase):
                     else:
                         self.assertFalse(skill.exists())
 
+    def test_a_copy_kept_aside_that_cannot_be_listed_fails_its_row_before_the_run_acts(self):
+        # Before a run acts, the same error fails the row in plan and in each preview, as the applied run fails it: that
+        # settles the location first. It is never a note beside an action that will not be taken, and nothing changes.
+        self.roots(".claude")
+        hosts.install(self.home)
+        kept = self.home / CLAUDE / f"{hosts.KEPT}0123456789abcdef-SKILL.md"
+        kept.write_bytes(b"A saved edit of the earlier copy.\n")
+        before, lstat = self.snapshot(), os.lstat
+        failed = {"claude-code": f"fail: [Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: {str(kept)!r}"}
+
+        def denied(path, *args, **kwargs):
+            if Path(path) == kept:
+                raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(kept))
+            return lstat(path, *args, **kwargs)
+        with mock.patch.object(os, "lstat", denied):
+            results = [hosts.plan(self.home, ["claude-code"])]
+            for command in ("install", "uninstall"):
+                results.append(hosts.run(self.home, command, ["claude-code"], False)[0])
+                result, error = hosts.run(self.home, command, ["claude-code"], True)
+                self.assertEqual((result["written" if command == "install" else "removed"], error),
+                                 ([], "failed for claude-code; see each host's action"))
+                results.append(result)
+        self.assertEqual([self.actions(result) for result in results], [failed] * 5)
+        self.assertEqual(self.snapshot(), before)
+
     def test_a_backup_its_owner_named_is_never_taken_for_a_copy_kept_aside(self):
         # Only the name a run gives a copy it takes aside (the prefix, 16 lowercase hex digits, -SKILL.md) is one. Any
         # other, even with that prefix and our exact text, is the owner's: never put back, dropped or named.
-        for name in ("SKILL.md.bak", f"{hosts.KEPT}mine-SKILL.md", f"{hosts.KEPT}0123456789ABCDEF-SKILL.md"):
+        for name in ("SKILL.md.bak", f"{hosts.KEPT}mine-SKILL.md", f"{hosts.KEPT}0123456789ABCDEF-SKILL.md",
+                     f"{hosts.KEPT}0123456789abcdef-SKILL.md~", f"{hosts.KEPT}0123456789abcde-SKILL.md",
+                     f"{hosts.KEPT}0123456789abcdef0-SKILL.md"):
             for found in ("beside SKILL.md", "SKILL.md gone"):
                 with self.subTest(backup=name, found=found):
                     home = self.home / name / found
