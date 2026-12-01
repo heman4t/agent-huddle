@@ -230,9 +230,10 @@ Remove only what the owner names.
   removed and exits 2; add `--yes` to remove it. A file that was edited after it was installed, or
   that this tool did not install, is kept and reported. So is this release's text with no receipt
   beside it, which may be a copy you made by hand: `hosts install --yes` adopts it, and uninstall
-  then removes it. A copy others may write, or one with a second name (other than one an interrupted
-  install left beside it, which the next install deletes), is not adopted; the install row says what
-  to do. With `--host NAME`, a copy is kept when a
+  then removes it. If others can write the copy or it has another name beyond those an interrupted install
+  left for the same file, the install row explains the refusal. A refused copy keeps its staging name.
+  `hosts install --yes` removes that name when it adopts the copy or finds it unchanged.
+  With `--host NAME`, a copy is kept when a
   host you did not name, and that is present, reads it now (it is the first copy of ours in that
   host's reading order); the output names that host. When that cannot be checked, the copy is kept,
   its row says `fail: kept, ...` and the command exits 2. Each `agent-huddle` skill

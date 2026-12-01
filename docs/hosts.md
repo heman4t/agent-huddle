@@ -86,13 +86,15 @@ What the command promises, each pinned by a test:
   chmod would reach every other name of the file. So it is adopted only as a plain file of yours, with one name, that
   no one else may write (on Windows, where those are ACLs, only its kind and bytes are checked). A name that a run
   killed before deleting it left beside `SKILL.md` for the same file (its staged copy, `.agent-huddle-staging-` + 8
-  characters, or a copy it put back, named as below) is not counted, and `install --yes` deletes it, also once the
-  row says `unchanged` (that row leaves a staged file that is not `SKILL.md`: it may be another run's). Otherwise
-  nothing is written, and the row says what to do: `refuse: PATH holds this release's skill but others may write it
-  (mode 0666); run chmod 600 PATH, then install again`, `... but it has another name; replace it with a plain copy,
-  then install again` (or `N other names`, counting only the names that are not ours) or `... but another user owns
-  it (uid N); replace it with a copy of your own, then install again`.
-  A `SKILL.md` replaced while `install` checks it is refused too: `refuse: changed while it was checked: PATH`.
+  characters, or a copy it put back, named as below) is excluded from the count. `install --yes` removes the
+  staging name when it adopts the copy or finds it unchanged. For an unchanged copy, the installer preserves
+  a separate staged file that may belong to another run. A refused copy keeps its staging name. Its row reads
+  `refuse: PATH holds this release's skill but others may write it (mode 0666); run chmod 600 PATH, then install
+  again`, `... but it has another name; replace it with a plain copy, then install again` (or `N other names`,
+  counting only the names that are not ours), or `... but another user owns it (uid N); replace it with a copy
+  of your own, then install again`.
+  `refuse: changed while it was checked: PATH` can mean that `SKILL.md` was replaced or gained another name
+  during the check.
   `install` and `uninstall` both check the copy they have just taken aside with one rename, so an edit saved after
   the plan was made goes back in place and its row says "changed since it was installed"; a file saved there
   meanwhile is never overwritten. If a new `SKILL.md` was saved before an edited copy could go
