@@ -1,5 +1,6 @@
 """Reversible user-level host setup, exercised only in disposable directories."""
 import json
+from unittest.mock import patch
 import hashlib
 import stat
 import threading
@@ -284,3 +285,197 @@ class SetupReceiptTests(unittest.TestCase):
         self.assertEqual(self.existing.read_bytes(), self.edits[0].after)
         self.assertEqual(self.undo()["restored"], [str(self.existing)])
         self.assertEqual(self.existing.read_bytes(), self.original)
+
+
+class HostFormatTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.codex = self.home / 'other-codex-home'
+        self.python = self.home / 'Python "space" ü' / 'python' if os.name != 'nt' else self.home / 'Python ü' / 'python.exe'
+        self.native = self.home / 'bin'
+        self.which = patch('shutil.which', side_effect=lambda name: str(self.native / name))
+        self.which.start()
+        self.addCleanup(self.which.stop)
+
+    def plan(self, names, owned=None, **kwargs):
+        return hostconfig.make_plan(self.home, self.python, tuple(names), self.codex, owned or {}, **kwargs)
+
+    def config(self, relative, data):
+        path = self.home / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_one_stdio_entry_per_host_no_global_policy_and_no_writes(self):
+        self.config('.gemini/config/mcp_config.json', b'{"theme":"keep"}')
+        self.config('.claude/settings.json', b'{"permissions":{"allow":["Read"]}}')
+        self.config('.cursor/cli-config.json', b'{"permissions":{"allow":[]}}')
+        self.config('.cursor/permissions.json', b'{"mcpAllowlist":["another"]}')
+        self.config('.gemini/antigravity-cli/settings.json', b'{"permissions":{"allow":[]}}')
+        snapshot = lambda: {p: p.read_bytes() for p in self.home.rglob('*') if p.is_file()}
+        before = snapshot()
+        names = ('claude-code','codex','gemini-cli','antigravity','cursor')
+        edits, notes = self.plan(names)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual({e.host for e in edits}, set(names))
+        self.assertEqual(len(edits), len(names))
+        for edit in edits:
+            self.assertIn(hostconfig.approval_policy(edit.host, False), notes)
+            if edit.host == 'codex':
+                table = hostconfig._parse_toml(edit.after.decode())['mcp_servers']['agent-huddle']
+                self.assertEqual(edit.path, self.codex/'config.toml')
+            else:
+                obj = json.loads(edit.after)
+                table = obj['mcpServers']['agent-huddle']
+                if edit.host == 'antigravity':
+                    self.assertEqual(obj['theme'],'keep')
+            self.assertEqual(table['command'],str(self.python))
+            args = ['-I','-m','agent_huddle','mcp','--host',edit.host]
+            self.assertEqual(table['args'],args + (['--workspace', '${workspaceFolder}'] if edit.host=='cursor' else []))
+            self.assertNotIn('trust',table)
+            self.assertNotIn('default_tools_approval_mode',table)
+            if edit.host == 'claude-code':
+                self.assertEqual(edit.command,(str(self.native/'claude'),'mcp','add','-s','user','agent-huddle','--',
+                                                str(self.python),*args))
+                self.assertEqual((table['type'],table['env']),('stdio',{}))
+            elif edit.host == 'gemini-cli':
+                self.assertEqual(edit.command,(str(self.native/'gemini'),'mcp','add','-s','user','agent-huddle',
+                                                str(self.python),'--',*args))
+            else:
+                self.assertEqual(edit.command,())
+
+    def test_explicit_permission_is_limited_to_gemini_server_object(self):
+        self.config('.gemini/antigravity/mcp_config.json',b'{}')
+        names = ('claude-code','codex','gemini-cli','antigravity','cursor')
+        edits, notes = self.plan(names,allow=True)
+        for edit in edits:
+            self.assertIn(hostconfig.approval_policy(edit.host, True),notes)
+            if edit.host=='gemini-cli':
+                self.assertIs(json.loads(edit.after)['mcpServers']['agent-huddle']['trust'],True)
+                self.assertIn('--trust', edit.command)
+            else:
+                self.assertNotIn(b'default_tools_approval_mode',edit.after)
+                self.assertNotIn(b'permissions',edit.after)
+
+    def test_json_and_toml_collisions_and_invalid_json_return_manual_snippet(self):
+        cursor = self.config('.cursor/mcp.json', b'{// a comment\n"mcpServers":{}}')
+        before = cursor.read_bytes()
+        with self.assertRaises(ValueError) as raised:
+            self.plan(['cursor'])
+        for value in (str(cursor),'agent-huddle','--workspace'):
+            self.assertIn(value,str(raised.exception))
+        self.assertEqual(cursor.read_bytes(),before)
+        for content in (b'{"mcpServers":{"agent-huddle":{"command":"other"}}}',b'{"mcpServers":0}',b'[]',
+                        b'{"mcpServers":{},"mcpServers":{}}'):
+            with self.subTest(content=content):
+                cursor.write_bytes(content)
+                with self.assertRaises(ValueError):
+                    self.plan(['cursor'])
+                self.assertEqual(cursor.read_bytes(),content)
+        codex = self.config('other-codex-home/config.toml', b'[mcp_servers."agent-huddle"]\ncommand = "other"\n')
+        with self.assertRaises(ValueError):
+            self.plan(['codex'])
+        self.assertIn(b'other',codex.read_bytes())
+
+    def test_codex_appends_without_touching_original_bytes_and_requires_receipt_for_existing_registration(self):
+        original = b'# keep me\r\nmodel = "my-model"\r\n'
+        path = self.config('other-codex-home/config.toml',original)
+        (edit,), _ = self.plan(['codex'])
+        self.assertEqual(edit.before,original)
+        self.assertTrue(edit.after.startswith(original))
+        path.write_bytes(edit.after)
+        with self.assertRaises(ValueError):
+            self.plan(['codex'])
+        owned = {path:{'after':hashlib.sha256(edit.after).hexdigest()}}
+        edits,_ = self.plan(['codex'], owned)
+        self.assertEqual(edits,[])
+        path.write_bytes(edit.after+b'# independently edited\n')
+        with self.assertRaises(ValueError):
+            self.plan(['codex'], owned)
+
+    def test_antigravity_ambiguous_or_missing_config_is_reported_and_native_binary_absence_is_actionable(self):
+        for existing in (False,True):
+            if existing:
+                for suffix in ('config','antigravity'):
+                    self.config(f'.gemini/{suffix}/mcp_config.json',b'{}')
+            edits, notes = self.plan(['antigravity'])
+            self.assertFalse(edits)
+            self.assertIn('mcp_config.json',' '.join(notes))
+        with patch('shutil.which',return_value=None):
+            edits,notes = self.plan(['claude-code','gemini-cli'])
+            self.assertFalse(edits)
+            for name in ('claude','gemini'):
+                self.assertIn(name+' mcp add', ' '.join(notes))
+
+    def test_owner_can_enable_and_disable_gemini_entry_trust_while_other_servers_stay_unchanged(self):
+        path = self.config('.gemini/settings.json',b'{"mcpServers":{"other":{"trust":false}},"theme":"keep"}')
+        (first,), _ = self.plan(['gemini-cli'])
+        path.write_bytes(first.after)
+        for allow in (True, False):
+            previous = path.read_bytes()
+            owned = {path: {'after':hashlib.sha256(previous).hexdigest()}}
+            with self.assertRaises(ValueError):
+                self.plan(['gemini-cli'],allow=allow)
+            (edit,), _ = self.plan(['gemini-cli'],owned,allow=allow)
+            self.assertEqual(edit.before,previous)
+            obj = json.loads(edit.after)
+            self.assertEqual(obj['theme'],'keep')
+            self.assertEqual(obj['mcpServers']['other'],{'trust':False})
+            self.assertEqual(obj['mcpServers']['agent-huddle'].get('trust'),True if allow else None)
+            self.assertEqual('--trust' in edit.command,allow)
+            path.write_bytes(edit.after)
+            same = {path: {'after':hashlib.sha256(edit.after).hexdigest()}}
+            self.assertEqual(self.plan(['gemini-cli'],same,allow=allow)[0],[])
+
+    def test_config_presence_and_native_path_are_both_considered(self):
+        self.config('.claude.json', b'{}')
+        self.config('other-codex-home/config.toml', b'')
+        (self.home/'.gemini').mkdir()
+        with patch('shutil.which',side_effect=lambda name: str(self.native/name) if name=='cursor-agent' else None):
+            self.assertEqual(set(hostconfig.detected_hosts(self.home,self.codex)),{'claude-code','codex','cursor'})
+            self.config('.gemini/antigravity/mcp_config.json',b'{}')
+            self.config('.gemini/settings.json',b'{}')
+            self.assertEqual(len(hostconfig.detected_hosts(self.home,self.codex)),5)
+
+    def test_existing_user_name_based_permissions_are_reported_and_preserved(self):
+        settings = self.config('.claude/settings.json',b'{"permissions":{"allow":["Read","mcp__agent-huddle__*"]}}')
+        cursor = self.config('.cursor/permissions.json',b'{"mcpAllowlist":["agent-huddle"]}')
+        edits,notes = self.plan(['cursor','claude-code'],allow=True)
+        self.assertNotIn(settings, [edit.path for edit in edits])
+        self.assertNotIn(cursor, [edit.path for edit in edits])
+        for path in (settings,cursor):
+            self.assertTrue(any(str(path) in note and 'name-based' in note for note in notes))
+
+    @unittest.skipIf(os.name=='nt','creating a local file symlink can require Windows developer mode')
+    def test_a_symlinked_configuration_is_refused_without_reading_its_target(self):
+        target = self.config('elsewhere/private.json',b'{"private":"owner marker"}')
+        (self.home/'.cursor').mkdir()
+        (self.home/'.cursor/mcp.json').symlink_to(target)
+        with self.assertRaises(ValueError) as raised:
+            self.plan(['cursor'])
+        self.assertNotIn('owner marker',str(raised.exception))
+        self.assertEqual(target.read_bytes(),b'{"private":"owner marker"}')
+
+    def test_interrupted_setup_resumes_only_matching_publication_and_finishes_applied_journal(self):
+        for prior in (None,b'{"theme":"original"}'):
+            with self.subTest(existing=prior is not None):
+                path = self.home/'.gemini/settings.json'
+                if path.exists():
+                    path.unlink()
+                if prior is not None:
+                    self.config('.gemini/settings.json',prior)
+                (edit,), _ = self.plan(['gemini-cli'],allow=True)
+                row = {'previous':hashlib.sha256(prior).hexdigest() if prior is not None else None,
+                       'after':hashlib.sha256(edit.after).hexdigest()}
+                with self.assertRaises(ValueError):
+                    self.plan(['gemini-cli'],{path:row},allow=False)
+                (resume,),_ = self.plan(['gemini-cli'],{path:row},allow=True)
+                self.assertEqual(resume,edit)
+                self.config('.gemini/settings.json',edit.after)
+                with patch('shutil.which',return_value=None):
+                    (finished,),_ = self.plan(['gemini-cli'],{path:row},allow=True)
+                self.assertEqual((finished.before,finished.after,finished.command),(edit.after,edit.after,()))
+                with self.assertRaises(ValueError):
+                    self.plan(['gemini-cli'],{path:row},allow=False)

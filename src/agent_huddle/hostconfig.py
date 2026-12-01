@@ -1,5 +1,7 @@
 """Preview, verify and reverse the owner's user-scope MCP registrations."""
 from __future__ import annotations
+import shlex
+import shutil
 from contextlib import contextmanager, nullcontext
 import hashlib
 import re
@@ -326,3 +328,203 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
             if todo:
                 _save_setup_receipt(state, receipt)
     return report
+
+
+_HOST_CLIENTS = {"claude-code": ("claude",), "codex": ("codex",), "gemini-cli": ("gemini",),
+                 "antigravity": ("agy", "antigravity"), "cursor": ("cursor", "cursor-agent")}
+_CODEX_MARK = "# >>> agent-huddle setup"
+_CODEX_END = "# <<< agent-huddle setup"
+
+
+def detected_hosts(home, codex_home):
+    """Hosts with a user configuration, an identifiable data directory, or an installed application command."""
+    markers = {"claude-code": (home / ".claude", home / ".claude.json"), "codex": (codex_home,),
+               "gemini-cli": (home / ".gemini/settings.json", home / ".gemini/tmp"),
+               "antigravity": (home / ".gemini/config/mcp_config.json", home / ".gemini/antigravity",
+                               home / ".gemini/antigravity-cli"), "cursor": (home / ".cursor",)}
+    return tuple(name for name, clients in _HOST_CLIENTS.items()
+                 if any(p.exists() for p in markers[name]) or any(shutil.which(client) for client in clients))
+
+
+def approval_policy(name, allow=True):
+    """Describe the policy of a planned or verified registration, independent of the host's own consent UI."""
+    if name == "gemini-cli":
+        if allow:
+            return ("gemini-cli: trust is scoped to the registered server object. A workspace server of the same "
+                    "name replaces that object in Gemini CLI's settings merge.")
+        return "gemini-cli: Gemini CLI handles tool consent. The registration omits the optional trust setting."
+    if name == "codex":
+        return ("codex: use host-mediated tool approval. Codex merges project and user server fields, so "
+                "an automatic user approval could apply to a different executable.")
+    if name in ("claude-code", "cursor", "antigravity"):
+        return (f"{name}: review tool requests in the host. Persistent rules keyed only by server name "
+                "can also authorize a project server with the same name.")
+    raise ValueError(f"unknown setup host: {name}")
+
+
+def _formats_read(path, root):
+    """Read a plain config file below the chosen user root; a missing file is a normal first install."""
+    relative = path.relative_to(root)
+    current = root
+    for part in ("", *relative.parts):
+        current /= part
+        try:
+            mode = current.lstat().st_mode
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(mode) or (not stat.S_ISREG(mode) if current == path else not stat.S_ISDIR(mode)):
+            raise ValueError(f"inspect the nonstandard host configuration path: {current}")
+    return path.read_bytes()
+
+
+def _formats_json(data):
+    def pairs(items):
+        obj = {}
+        for key, value in items:
+            if key in obj:
+                raise ValueError("duplicate JSON key")
+            obj[key] = value
+        return obj
+
+    def constant(_):
+        raise ValueError("non-finite JSON number")
+
+    obj = json.loads(data.decode("utf-8-sig"), object_pairs_hook=pairs, parse_constant=constant)
+    if not isinstance(obj, dict):
+        raise ValueError("expected a JSON object")
+    return obj
+
+
+def _json_server(path, before, entry, owned):
+    snippet = json.dumps({"mcpServers": {"agent-huddle": entry}}, ensure_ascii=False, indent=2)
+    try:
+        obj = {} if before is None else _formats_json(before)
+        servers = obj.setdefault("mcpServers", {})
+        if not isinstance(servers, dict):
+            raise ValueError("mcpServers must be an object")
+        if "agent-huddle" in servers:
+            if not owned:
+                raise ValueError("an unowned agent-huddle registration already exists")
+            if servers["agent-huddle"] == entry:
+                return before
+            existing = servers["agent-huddle"]
+            # Switching the receipt-owned Gemini trust setting has no effect on its command or any other server.
+            if (not isinstance(existing, dict) or
+                    {k: v for k, v in existing.items() if k != "trust"} !=
+                    {k: v for k, v in entry.items() if k != "trust"}):
+                raise ValueError("the existing server uses a different registration")
+        servers["agent-huddle"] = entry
+        return (json.dumps(obj, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{path}: {error}. For manual registration, merge this entry:\n{snippet}") from None
+
+
+def _codex_server(path, before, entry, owned):
+    # TOML basic strings share JSON's escapes. Literal non-ASCII avoids UTF-16 surrogate escape pairs.
+    quoted = lambda value: json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+    block = (f'{_CODEX_MARK}\n[mcp_servers.agent-huddle]\ncommand = {quoted(entry["command"])}\n'
+             f'args = {quoted(entry["args"])}\n{_CODEX_END}\n')
+    try:
+        text = "" if before is None else before.decode("utf-8")
+        data = _parse_toml(text)
+        servers = data.get("mcp_servers", {})
+        if not isinstance(servers, dict):
+            raise ValueError("mcp_servers must be a table")
+        if "agent-huddle" in servers:
+            if owned and servers["agent-huddle"] == entry:
+                return before
+            raise ValueError("agent-huddle table already exists")
+        if _CODEX_MARK in text or _CODEX_END in text:
+            raise ValueError("an incomplete agent-huddle setup block exists")
+        after = text + ("\n" if text and not text.endswith("\n") else "") + block
+        if _parse_toml(after)["mcp_servers"]["agent-huddle"] != entry:
+            raise ValueError("generated TOML registration did not round-trip")
+        return after.encode("utf-8")
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{path}: {error}. For manual registration, review this block:\n{block}") from None
+
+
+def _existing_named_grants(home, host):
+    settings = {"claude-code": ((".claude/settings.json", "permissions"),),
+                "cursor": ((".cursor/cli-config.json", "permissions"), (".cursor/permissions.json", "mcpAllowlist")),
+                "antigravity": ((".gemini/antigravity-cli/settings.json", "permissions"),)}
+    notes = []
+    for relative, key in settings.get(host, ()):
+        path = home / relative
+        try:
+            before = _formats_read(path, home)
+            if before is None:
+                continue
+            rules = _formats_json(before).get(key, [])
+            if key == "permissions" and isinstance(rules, dict):
+                rules = rules.get("allow", [])
+            if not isinstance(rules, list):
+                raise ValueError("unrecognized permissions format")
+        except (ValueError, OSError, RecursionError):
+            notes.append(f"{host}: inspect existing tool permissions in {path} manually.")
+            continue
+        if any(isinstance(item, str) and ("agent-huddle" in item or item.lower() in (
+                "*", "mcp__*", "mcp(*)", "mcp(*:*)", "mcp(*/*)")) for item in rules):
+            notes.append(f"{host}: review the existing name-based permission in {path} before using project servers.")
+    return notes
+
+
+def make_plan(home, python, names, codex_home, owned, *, allow=False):
+    """Compute user-scoped registration edits. Neither external programs nor filesystem writes are used here."""
+    if not home.is_absolute() or not codex_home.is_absolute() or not python.is_absolute():
+        raise ValueError("home, Codex home and the adapter interpreter must be absolute paths")
+    edits, notes = [], []
+    selected = tuple(dict.fromkeys(names or detected_hosts(home, codex_home)))
+    paths = {"claude-code": home / ".claude.json", "gemini-cli": home / ".gemini/settings.json",
+             "codex": codex_home / "config.toml", "cursor": home / ".cursor/mcp.json"}
+    for host in selected:
+        if host not in _HOST_CLIENTS:
+            raise ValueError(f"unknown setup host: {host}")
+        if host == "antigravity":
+            candidates = [home / ".gemini" / location / "mcp_config.json" for location in ("config", "antigravity")]
+            present = [p for p in candidates if os.path.lexists(p)]
+            if len(present) != 1:
+                notes.append("antigravity: global MCP path unknown. Inspect the MCP manager to identify "
+                             + " or ".join(map(str, candidates)) + ".")
+                continue
+            path = present[0]
+        else:
+            path = paths[host]
+        root = codex_home if host == "codex" else home
+        before = _formats_read(path, root)
+        recorded = owned.get(path)
+        digest = hashlib.sha256(before).hexdigest() if before is not None else None
+        pending = recorded is not None and "previous" in recorded
+        if recorded is not None and digest != recorded["after"] and not (pending and digest == recorded["previous"]):
+            raise ValueError(f"receipt-owned configuration changed: {path}. Inspect it before setup.")
+        args = ["-I", "-m", "agent_huddle", "mcp", "--host", host]
+        if host == "cursor":
+            args.extend(["--workspace", "${workspaceFolder}"])
+        entry = {"command": str(python), "args": args}
+        command = ()
+        if host in ("claude-code", "gemini-cli"):
+            client = _HOST_CLIENTS[host][0]
+            binary = shutil.which(client)
+            if binary and not os.path.isabs(binary):
+                raise ValueError(f"{host}: resolve {client} from an absolute PATH entry before setup")
+            head = (binary or client, "mcp", "add", "-s", "user")
+            if host == "claude-code":
+                entry.update(type="stdio", env={})
+                command = (*head, "agent-huddle", "--", str(python), *args)
+            else:
+                if allow:
+                    head += ("--trust",)
+                    entry["trust"] = True
+                command = (*head, "agent-huddle", str(python), "--", *args)
+        after = (_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
+        if pending and hashlib.sha256(after).hexdigest() != recorded["after"]:
+            raise ValueError(f"setup was interrupted for {path}. Repeat with the same settings to finish it.")
+        if command and after != before and not binary:
+            notes.append(f"{host}: {client} CLI unavailable. After installing it, review and run {shlex.join(command)}.")
+            continue
+        if after != before or pending:
+            # The no-op completes a journal whose new bytes reached disk before the pending flag was cleared.
+            edits.append(Edit(path, before, after, host, command if after != before else ()))
+        notes.append(approval_policy(host, allow))
+        notes.extend(_existing_named_grants(home, host))
+    return edits, notes
