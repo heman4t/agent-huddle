@@ -178,6 +178,11 @@ class LegacyHandshakeTests(unittest.TestCase):
         result = by_id(exchange(initialize("2025-11-25"), request(2, "tools/call", {"name": "echo"})))[2]["result"]
         self.assertEqual(result["structuredContent"], {"arguments": {}, "meta": {}})
 
+    def test_tool_text_carries_non_ascii_characters_as_they_are(self):
+        call = request(2, "tools/call", {"name": "echo", "arguments": {"body": "नमस्ते café"}})
+        result = by_id(exchange(initialize("2025-11-25"), call))[2]["result"]
+        self.assertEqual(result["content"][0]["text"], '{"arguments": {"body": "नमस्ते café"}, "meta": {}}')
+
     def test_a_result_that_is_not_an_object_is_text_only(self):
         result = by_id(exchange(initialize("2025-11-25"), request(2, "tools/call", {"name": "listing"})))[2]["result"]
         self.assertEqual(result, {"content": [{"type": "text", "text": "[1, 2]"}], "isError": False})
