@@ -330,13 +330,15 @@ class HostsTests(unittest.TestCase):
     def test_only_names_a_killed_run_left_beside_skill_md_do_not_count_against_adopting_it(self):
         # A staged copy placed as SKILL.md, or a copy put back, keeps its own name until its run deletes it. Only such a
         # name beside SKILL.md, the exact one a run gives, for the same file, is discounted: the applied run deletes it.
-        # Any other name refuses as before: beside it, elsewhere, or a staging-like name that is not exactly ours.
+        # Any other name refuses as before: beside it, elsewhere, or a staging-like name that is not exactly ours. The
+        # refusal counts only those.
         staged, kept = f"{hosts.STAGING}abc_1234", f"{hosts.KEPT}0123456789abcdef-SKILL.md"
         elsewhere = ("../SKILL.md.orig", True)  # In ~/.claude/skills, outside the skill's own directory.
         cases = {  # The other names made, as (name beside SKILL.md, whether it is SKILL.md's own file).
             "a staged name": [(staged, True)], "a kept name": [(kept, True)],
             "its owner's name beside it": [("SKILL-copy.md", True)], "a name elsewhere": [elsewhere],
             "ours beside it and one elsewhere": [(staged, True), elsewhere],
+            "ours and its owner's beside it, and one elsewhere": [(staged, True), ("SKILL-copy.md", True), elsewhere],
             "a staged copy of another file and a name elsewhere": [(staged, False), elsewhere],
             **{f"a name like a staged one: {name}": [(name, True)] for name in (
                 f"{hosts.STAGING}abc_123", f"{hosts.STAGING}abc_12345", f"{hosts.STAGING}ABC_1234")}}
@@ -355,9 +357,9 @@ class HostsTests(unittest.TestCase):
                         (skill.parent / name).write_bytes(hosts.SKILL)
                 before, copied = self.snapshot(), os.stat(skill)
                 adopted = case in ("a staged name", "a kept name")
-                expected = "install" if adopted else (f"refuse: {skill} holds this release's skill but it has"
-                                                      f" {copied.st_nlink} names; replace it with a plain copy, then"
-                                                      " install again")
+                names = "2 other names" if "owner's beside it, and one" in case else "another name"
+                expected = "install" if adopted else (f"refuse: {skill} holds this release's skill but it has {names};"
+                                                      " replace it with a plain copy, then install again")
                 self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": expected})
                 self.assertEqual(self.snapshot(), before)  # plan discounts a name, and never deletes it.
                 result, error = hosts.run(home, "install", ["claude-code"], True)
@@ -369,6 +371,24 @@ class HostsTests(unittest.TestCase):
                 self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
                 self.assertTrue(os.path.samestat(os.stat(skill), copied))
                 self.assertEqual(os.stat(skill).st_nlink, 1)
+
+    @unittest.skipIf(os.name == "nt", "the link count is a POSIX check: Windows checks kind and bytes")
+    def test_a_skill_md_given_a_name_of_ours_as_it_is_checked_is_not_adopted(self):
+        # Names are discounted from the count the open file had. One of ours made after the open is one more than that
+        # count holds, so no number of other names can be told: it is refused as changed, never as a negative count.
+        skill = self.home / CLAUDE / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(hosts.SKILL)
+        skill.chmod(0o600)
+        os.link(skill, skill.with_name(f"{hosts.STAGING}abc_1234"))
+        fstat = os.fstat
+
+        def linked_once_opened(fd):
+            found = fstat(fd)
+            os.link(skill, skill.with_name(f"{hosts.STAGING}xyz_5678"))
+            return found
+        with mock.patch.object(os, "fstat", linked_once_opened):
+            self.assertEqual(hosts._adoption(skill), f"changed while it was checked: {skill}")
 
     def test_a_staged_name_left_beside_an_unchanged_skill_md_goes_when_install_is_applied(self):
         # An adoption writes the receipt, then deletes the staged name a killed run left as SKILL.md's second. Killed
@@ -395,7 +415,8 @@ class HostsTests(unittest.TestCase):
         self.assertEqual((self.actions(result), result["written"], error), ({"claude-code": "unchanged"}, [], None))
         self.assertEqual(sorted(path.name for path in skill.parent.iterdir()),
                          sorted(["SKILL.md", hosts.RECEIPT, theirs.name]))
-        self.assertEqual((os.stat(skill).st_nlink, skill.read_bytes(), theirs.read_bytes()), (1, hosts.SKILL, hosts.SKILL))
+        self.assertEqual((os.stat(skill).st_nlink, skill.read_bytes(), theirs.read_bytes()),
+                         (1, hosts.SKILL, hosts.SKILL))
 
     def test_an_update_killed_after_placing_skill_md_is_removed_by_uninstall(self):
         # Killed before the receipt is replaced: the receipt still records the earlier text, and SKILL.md holds this
@@ -681,7 +702,7 @@ class HostsTests(unittest.TestCase):
                     os.link(skill, home / "SKILL.md.orig")
                 reason = {"mode 0666": f"others may write it (mode 0666); run chmod 600 {skill}",
                           "mode 0620": f"others may write it (mode 0620); run chmod 600 {skill}",
-                          "a second name": "it has 2 names; replace it with a plain copy",
+                          "a second name": "it has another name; replace it with a plain copy",
                           "another user's": f"another user owns it (uid {uid + 1}); replace it with a copy of your own"}
                 refused = {"claude-code": f"refuse: {skill} holds this release's skill but {reason[case]}, then install"
                                           " again"}

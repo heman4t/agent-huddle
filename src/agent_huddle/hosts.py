@@ -312,8 +312,14 @@ def _adoption(file):
     if found.st_uid != os.getuid():
         return (f"{ours} another user owns it (uid {found.st_uid}); replace it with a copy of your own, then install"
                 " again")
-    if found.st_nlink != 1 and found.st_nlink - len(_left_by_us(file, found)) != 1:
-        return f"{ours} it has {found.st_nlink} names; replace it with a plain copy, then install again"
+    others = found.st_nlink - 1  # The names that stand in the way: not one a killed run of ours left.
+    if others:
+        others -= len(_left_by_us(file, found))
+    if others < 0:  # One of ours was made after the open, so the count tells nothing.
+        return f"changed while it was checked: {file}"
+    if others:
+        names = "another name" if others == 1 else f"{others} other names"
+        return f"{ours} it has {names}; replace it with a plain copy, then install again"
     if found.st_mode & 0o022:
         mode = f"{stat.S_IMODE(found.st_mode):04o}"
         return f"{ours} others may write it (mode {mode}); run chmod 600 {file}, then install again"
