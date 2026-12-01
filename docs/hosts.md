@@ -90,6 +90,7 @@ What the command promises, each pinned by a test:
   nothing is written, and the row says what to do: `refuse: PATH holds this release's skill but others may write it
   (mode 0666); run chmod 600 PATH, then install again`, `... but it has 2 names; replace it with a plain copy, then
   install again` or `... but another user owns it (uid N); replace it with a copy of your own, then install again`.
+  A `SKILL.md` replaced while `install` checks it is refused too: `refuse: changed while it was checked: PATH`.
   `install` and `uninstall` both check the copy they have just taken aside with one rename, so an edit saved after
   the plan was made goes back in place and its row says "changed since it was installed"; a file saved there
   meanwhile is never overwritten. If a new `SKILL.md` was saved before an edited copy could go

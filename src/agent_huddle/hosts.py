@@ -265,10 +265,11 @@ def _adoption(file):
     exact text (it is placed as usual); "" when that text is in a copy to adopt by writing only the receipt; else why
     not.
 
-    One descriptor that never follows a link gives the kind, owner, names, mode and bytes. The copy is the owner's and
-    is never changed: a chmod would reach every other name of it. So it is adopted only as a plain file of this user's
-    with one name that no one else may write: through a second name its text can change unseen. A name a killed run of
-    ours left beside it is not counted: plan only discounts it, and the applied run deletes it.
+    One descriptor that never follows a link gives the kind, owner, names, mode and bytes, and the name must still be
+    that file: where nothing stops the open following a link (Windows), only the name shows one. The copy is the owner's
+    and is never changed: a chmod would reach every other name of it. So it is adopted only as a plain file of this
+    user's with one name that no one else may write: through a second name its text can change unseen. A name a killed
+    run of ours left beside it is not counted: plan only discounts it, and the applied run deletes it.
     """
     try:
         fd = os.open(file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -280,7 +281,11 @@ def _adoption(file):
             return f"symlink in the path: {file}"
         raise
     with os.fdopen(fd, "rb") as stream:
-        found = os.fstat(fd)
+        found, named = os.fstat(fd), os.lstat(file)
+        if stat.S_ISLNK(named.st_mode):  # Followed where there is no O_NOFOLLOW (Windows).
+            return f"symlink in the path: {file}"
+        if not os.path.samestat(named, found):  # The name leads elsewhere now: what was opened is not what is there.
+            return f"changed while it was checked: {file}"
         if not stat.S_ISREG(found.st_mode):
             return f"not a plain file: {file}"
         if stream.read(READ_LIMIT) != SKILL:

@@ -640,7 +640,8 @@ class HostsTests(unittest.TestCase):
 
         def another_owner(fd):
             found = fstat(fd)
-            return mock.Mock(st_mode=found.st_mode, st_nlink=found.st_nlink, st_uid=found.st_uid + 1)
+            return mock.Mock(st_mode=found.st_mode, st_nlink=found.st_nlink, st_uid=found.st_uid + 1,
+                             st_ino=found.st_ino, st_dev=found.st_dev)  # Still the file its name leads to.
         for case in ("mode 0666", "mode 0620", "a second name", "another user's"):
             with self.subTest(case=case):
                 home = self.home / case
@@ -676,17 +677,18 @@ class HostsTests(unittest.TestCase):
                     self.assertTrue(os.path.samestat(os.stat(skill), copied))
                     self.assertEqual(os.stat(skill).st_mode & 0o777, 0o600)
 
-    @unittest.skipIf(os.name == "nt", "O_NOFOLLOW is POSIX: on Windows only the plan's look refuses a symlink")
+    @unittest.skipIf(os.name == "nt", "making a symlink takes a privilege on Windows")
     def test_a_symlinked_skill_md_is_never_adopted_even_when_it_comes_after_the_plan(self):
         # A symlink there when the plan looks is refused. One put there after the plan, as install opens the copy it
-        # would adopt, is never followed: nothing is written, and the link and its target stay as they are.
+        # would adopt, is never vouched for: nothing is written, and the link and its target stay as they are. Without
+        # O_NOFOLLOW (Windows) the open follows it, and the look at the name itself refuses it.
         target = self.home / "elsewhere.md"
         target.write_bytes(hosts.SKILL)  # Our exact text, private, one name: what adoption would vouch for.
         target.chmod(0o600)
         opened, planned = os.open, hosts.plan
-        for when in ("before the plan", "after the plan"):
-            with self.subTest(symlinked=when):
-                home = self.home / when
+        for when, nofollow in [(when, flag) for when in ("before the plan", "after the plan") for flag in (1, 0)]:
+            with self.subTest(symlinked=when, O_NOFOLLOW=bool(nofollow)):
+                home = self.home / when / str(nofollow)
                 skill = home / CLAUDE / "SKILL.md"
                 (home / ".claude").mkdir(parents=True)
                 skill.parent.mkdir(parents=True)
@@ -707,8 +709,9 @@ class HostsTests(unittest.TestCase):
                         skill.unlink()
                         skill.symlink_to(target)
                     return opened(path, flags, *args, **kwargs)
+                platform = contextlib.nullcontext() if nofollow else mock.patch.object(os, "O_NOFOLLOW", 0)
                 with (mock.patch.object(hosts, "plan", plan_then_arm),
-                      mock.patch.object(os, "open", symlinked_as_opened)):
+                      mock.patch.object(os, "open", symlinked_as_opened), platform):
                     result, error = hosts.run(home, "install", ["claude-code"], True)
                 self.assertEqual((self.actions(result), result["written"], error),
                                  ({"claude-code": f"refuse: symlink in the path: {skill}"}, [],
@@ -716,6 +719,36 @@ class HostsTests(unittest.TestCase):
                 self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), ["SKILL.md"])  # No receipt.
                 self.assertEqual(os.readlink(skill), str(target))
                 self.assertEqual((target.read_bytes(), target.stat().st_mode & 0o777), (hosts.SKILL, 0o600))
+
+    @unittest.skipIf(os.name == "nt", "Windows replaces no file that is open")
+    def test_a_skill_md_replaced_as_install_checks_it_is_not_adopted(self):
+        # install judges the copy it opened. A file saved in its place once it was opened is another file, and the name
+        # no longer leads to what was judged: nothing is written, and the file saved there stays.
+        skill, other = self.home / CLAUDE / "SKILL.md", b"# a skill saved meanwhile\n"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(hosts.SKILL)
+        skill.chmod(0o600)
+        fstat, planned, armed = os.fstat, hosts.plan, []
+
+        def plan_then_arm(*args):
+            result = planned(*args)
+            armed.append(True)
+            return result
+
+        def replaced_once_opened(fd):
+            found = fstat(fd)
+            if armed:
+                armed.clear()
+                saved = skill.with_name("saved.md")
+                saved.write_bytes(other)
+                os.replace(saved, skill)
+            return found
+        with (mock.patch.object(hosts, "plan", plan_then_arm), mock.patch.object(os, "fstat", replaced_once_opened)):
+            result, error = hosts.run(self.home, "install", ["claude-code"], True)
+        self.assertEqual((self.actions(result), result["written"], error),
+                         ({"claude-code": f"refuse: changed while it was checked: {skill}"}, [],
+                          "refused for claude-code; see each host's action"))
+        self.assertEqual({path.name: path.read_bytes() for path in skill.parent.iterdir()}, {"SKILL.md": other})
 
     # What a plan to put a copy back adds: that takes a hard link, except on Windows, where it is a rename.
     by_hand = "move it back as SKILL.md yourself, or delete it"
