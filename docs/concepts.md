@@ -188,10 +188,10 @@ repeating an acknowledgement is harmless. A message ID cannot be reused for diff
   extend it.
 - An expired message cannot be received or started. Work already running may finish, and a queued or received
   message can still be marked failed.
-- Ordinary commands retire bodies: a completed or failed message's body and acknowledgements 24 hours after its
-  last change, and a never-claimed queued body 24 hours after it expired. Received or running work is kept
-  even when expired. A retired message leaves a small record so its ID cannot be replayed and replies keep
-  their link.
+- Ordinary commands retire bodies: a completed or failed message's body 24 hours after its last change, and a
+  never-claimed queued body 24 hours after it expired. Received or running work is kept even when expired. A
+  retired message leaves a small record so its ID cannot be replayed and replies keep their link. Its
+  acknowledgements are kept too: they hold no body, only who set which state and when.
 
 ## Delivery is pull, not push
 

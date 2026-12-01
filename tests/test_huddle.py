@@ -670,16 +670,23 @@ class HuddleTests(unittest.TestCase):
             db.execute("UPDATE messages SET updated_at = ? WHERE message_id = ?",
                        (time.time() - seconds, ident))
 
-    def test_retention_removes_old_finished_content_and_acknowledgments(self):
+    def test_retention_removes_old_finished_content_but_keeps_the_ack_history(self):
         for ident, state in (("done", "completed"), ("error", "failed")):
             self.send(ident, body="temporary private message")
             self.finish(ident, state)
+        for ident in ("done", "error"):  # after both: any command runs retention
             self.age(ident, 86401)
-        self.run_cli("init")  # Routine huddle use must perform retention.
+        history ="SELECT message_id, agent, state, at FROM acknowledgments ORDER BY event_id"
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            before = db.execute(history).fetchall()
+        self.assertEqual(len(before), 6)
+        receipt = self.run_cli("init")  # Routine huddle use must perform retention.
+        self.assertEqual(receipt["retention"], {"retired_messages": 2, "removed_acknowledgments": 0})
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
             self.assertEqual(db.execute("SELECT body FROM messages").fetchall(),
                              [("",), ("",)])
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM acknowledgments").fetchone()[0], 0)
+            # The acknowledgements hold no body: who moved each message to which state, and when, stays on record.
+            self.assertEqual(db.execute(history).fetchall(), before)
         result = self.run_cli("show", "--project", "demo", "--agent", "codex",
                               "--id", "done", ok=False)
         self.assertIn("retired", json.loads(result.stderr)["error"])

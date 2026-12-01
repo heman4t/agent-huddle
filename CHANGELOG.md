@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
+
+**Changed**
+
+- Retention keeps a retired message's acknowledgements. It still clears the body 24 hours after the message
+  finished (or after a never-claimed message expired), but the record of who set which state and when stays.
+  The acknowledgements never held a body. The `retention` field of `init` keeps `removed_acknowledgments`, now
+  always 0.
+
 ## 0.5.0 (2026-12-02)
 
 Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox format is unchanged.

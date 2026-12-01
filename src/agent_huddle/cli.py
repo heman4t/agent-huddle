@@ -146,10 +146,13 @@ class Mailbox(ChannelStore):
             raise
 
     def retire_finished(self, *, project: str | None = None) -> RetentionResult:
-        """Drop content after 24h terminal age; retain routing/ID tombstones.
+        """Drop content after 24h terminal age; retain routing/ID tombstones and the ack history.
 
         Empty body is reserved for retirement: send never accepts an empty
         message. Keeping the row preserves foreign keys and prevents replay.
+        Acknowledgments hold no body, so they stay as the record of who moved
+        the message to which state and when; removed_acknowledgments is always 0
+        and stays in the result for callers that read it.
         A never-claimed queued message is retired 24h after it expired (it can
         no longer be claimed); received/running work is never retired.
         A project limits the pass to that project; None covers the whole store.
@@ -168,17 +171,12 @@ class Mailbox(ChannelStore):
                    WHERE state = 'queued' AND body != '' AND expires_at <= ? {scope}""",
                 (cutoff, *scoped),
             ).fetchall()
-            removed = 0
             for project, message_id in targets:
-                removed += self.db.execute(
-                    "DELETE FROM acknowledgments WHERE project = ? AND message_id = ?",
-                    (project, message_id),
-                ).rowcount
                 self.db.execute(
                     "UPDATE messages SET body = '' WHERE project = ? AND message_id = ?",
                     (project, message_id),
                 )
-            return RetentionResult(len(targets), removed)
+            return RetentionResult(len(targets), 0)
 
     def get(self, project: str, message_id: str) -> Message:
         validate_id(message_id)

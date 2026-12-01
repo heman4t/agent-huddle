@@ -302,7 +302,8 @@ class TransportTests(unittest.TestCase):
         self.call(author, "huddle_send", {"recipient_role": "reviewer", "message_id": "m2", "body": "next"})
         with closing(sqlite3.connect(database)) as db, db:
             self.assertEqual(db.execute("SELECT body FROM messages WHERE message_id='m1'").fetchone(), ("",))
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM acknowledgments WHERE message_id='m1'").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT state FROM acknowledgments WHERE message_id='m1' ORDER BY event_id")
+                             .fetchall(), [("received",), ("running",), ("completed",)])
         self.assertNotIn(b"retire-me", database.read_bytes())
 
     def test_mcp_retention_stays_in_the_bound_project_while_the_cli_retires_all(self):
