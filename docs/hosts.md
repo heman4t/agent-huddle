@@ -107,7 +107,9 @@ What the command promises, each pinned by a test:
   it`. Beside a `SKILL.md`, a second name for it or an unedited copy of ours is deleted. Every other copy is left
   alone, and every row for its location names it, in `plan` and when applied: with `SKILL.md` gone, `refuse: a copy
   of SKILL.md kept aside is at PATH; inspect it, then move it back as SKILL.md or delete it` (`keep: ...` for
-  uninstall); beside one, `; a copy of SKILL.md kept aside is at PATH` after the row's action.
+  uninstall); beside one, `; a copy of SKILL.md kept aside is at PATH` after the row's action. Once a run has acted,
+  its rows name the copies still there: one that another run drops meanwhile is not named, and if they cannot be
+  listed, the row keeps what it did and adds `; copies of SKILL.md kept aside could not be listed: ERROR`.
 - A location that is refused, cannot be read or cannot be written gets a `fail:` or `refuse:` row; every
   other location is still handled, and the command exits 2. A presence check that cannot read a host's
   directory gives that host `"present": "unknown"` and a `fail:` row. A receipt that cannot be read fails its

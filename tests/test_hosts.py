@@ -703,6 +703,58 @@ class HostsTests(unittest.TestCase):
                 self.assertEqual(kept.read_bytes(), edit)
         self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), [kept.name])
 
+    def test_a_copy_kept_aside_that_goes_after_the_run_acted_never_fails_what_was_done(self):
+        # Once this run has acted, another run takes its SKILL.md aside and drops that copy between this run's listing
+        # and its look at it: the copy is not named, the row keeps what was done, and the run succeeds. Any other error
+        # listing the copies then is noted beside the action, never in its place.
+        named, lstat, edit = hosts._named, os.lstat, b"A saved edit of the earlier copy.\n"
+        note = (f"; copies of SKILL.md kept aside could not be listed: [Errno {errno.EACCES}]"
+                f" {os.strerror(errno.EACCES)}: ")
+        for command, action in (("install", "install"), ("install", "update"), ("uninstall", "remove")):
+            for race in ("gone", "denied"):
+                with self.subTest(command=command, action=action, race=race):
+                    home = self.home / action / race
+                    skill = home / CLAUDE / "SKILL.md"
+                    (home / ".claude").mkdir(parents=True)
+                    if action == "install":  # Our exact text copied by hand: adopted.
+                        skill.parent.mkdir(parents=True)
+                        skill.write_bytes(hosts.SKILL)
+                        skill.chmod(0o600)
+                    elif action == "update":
+                        self.earlier(skill)
+                    else:
+                        hosts.install(home)
+                    kept = skill.with_name(f"{hosts.KEPT}0123456789abcdef-SKILL.md")
+                    kept.write_bytes(edit)
+                    goes, acted = skill.with_name(f"{hosts.KEPT}fedcba9876543210-SKILL.md"), []
+
+                    def after_the_act(home, rows, applied=False):
+                        if applied:  # Another run takes its SKILL.md aside here...
+                            acted.append(True)
+                            goes.write_bytes(hosts.SKILL)
+                        return named(home, rows, applied)
+
+                    def looked_at(path, *args, **kwargs):  # ...and drops it before this run looks at it.
+                        if acted and Path(path) == goes:
+                            if race == "denied":
+                                raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(goes))
+                            goes.unlink(missing_ok=True)
+                        return lstat(path, *args, **kwargs)
+                    with (mock.patch.object(hosts, "_named", after_the_act),
+                          mock.patch.object(os, "lstat", looked_at)):
+                        result, error = hosts.run(home, command, ["claude-code"], True)
+                    at = f"; a copy of SKILL.md kept aside is at {kept}"  # install's plan named it already.
+                    expected = (action + (at if command == "install" or race == "gone" else "")
+                                + (f"{note}'{goes}'" if race == "denied" else ""))
+                    self.assertEqual((self.actions(result), error), ({"claude-code": expected}, None))
+                    self.assertEqual(result["written" if command == "install" else "removed"], [str(skill)])
+                    self.assertEqual(kept.read_bytes(), edit)
+                    if command == "install":
+                        self.assertEqual((skill.read_bytes(), hosts._recorded(skill.parent)),
+                                         (hosts.SKILL, hashlib.sha256(hosts.SKILL).hexdigest()))
+                    else:
+                        self.assertFalse(skill.exists())
+
     def test_a_backup_its_owner_named_is_never_taken_for_a_copy_kept_aside(self):
         # Only the name a run gives a copy it takes aside (the prefix, 16 lowercase hex digits, -SKILL.md) is one. Any
         # other, even with that prefix and our exact text, is the owner's: never put back, dropped or named.

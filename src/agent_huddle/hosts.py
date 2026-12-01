@@ -326,11 +326,22 @@ def _interrupted(directory, prefix):
     return f"{prefix}{_at(left)}; inspect them, then move one back as SKILL.md and delete the others" if left else None
 
 
+def _still_aside(directory):
+    """Every copy kept aside here now. One that goes while it is listed (another run's, dropped) is not."""
+    try:
+        names = os.listdir(directory)
+    except (FileNotFoundError, NotADirectoryError):  # Removed with its last file.
+        return []
+    return sorted(directory / name for name in names
+                  if KEPT_NAME.fullmatch(name) and _is(directory / name, follow=False))
+
+
 def _named(home, rows, applied=False):
     """Add to each row the copies kept aside at its location that the run leaves there, unless it names them already.
 
     Before a row's run acts, that is every copy it would not put back or drop. A location whose copies cannot be listed
-    fails a row that acts, as the run would.
+    fails a row that acts, as the run would. Once the run has acted, it is every copy still there, and a listing error
+    is noted after the action, never put in its place: what was done is done.
     """
     for row in rows:
         if row["action"].startswith("skip: "):
@@ -339,13 +350,17 @@ def _named(home, rows, applied=False):
         try:
             if _blocked(home, file.parent.parent.relative_to(home)):
                 continue
-            back, drop, left = _aside(file.parent)
+            if applied:
+                left = _still_aside(file.parent)
+            else:
+                back, drop, left = _aside(file.parent)
+                if not _acts(row):
+                    left = [*([back] if back else []), *drop, *left]
         except OSError as error:
             if _acts(row):
-                row["action"] = f"fail: {error}"
+                row["action"] = (f"{row['action']}; copies of SKILL.md kept aside could not be listed: {error}"
+                                 if applied else f"fail: {error}")
             continue
-        if applied or not _acts(row):
-            left = [*([back] if back else []), *drop, *left]
         left = [path for path in left if str(path) not in row["action"]]
         if left:
             row["action"] += f"; {_at(left)}"
