@@ -751,6 +751,73 @@ class DiscoveryTests(unittest.TestCase):
                                  (*expected, 'Main.'))
 
     @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
+    def test_a_stale_worktree_registration_is_refused_not_routed_by_the_main_checkout(self):
+        # The worktree's entry in <main>/.git/worktrees is gone (pruned or moved): its .git file still names this
+        # checkout, so the join stops with the reason instead of quietly taking the main checkout's default channel.
+        from agent_huddle.discovery import worktree_holding
+        from agent_huddle.team import team_join
+        self.bind()
+        self.assertEqual(self.git('init', '-q').returncode, 0)
+        self.assertEqual(self.git('commit', '-q', '--allow-empty', '-m', 'init').returncode, 0)
+        lane = self.base / 'git-lane'
+        added = self.git('worktree', 'add', '-q', '--detach', str(lane))
+        self.assertEqual(added.returncode, 0, added.stderr)
+        (lane / 'src').mkdir()
+        self.assertEqual(worktree_holding(self.project, lane / 'src'), lane)  # control: registered, it routes there
+        metadata = self.project / '.git' / 'worktrees'
+        metadata.rename(metadata.with_name('saved-worktrees'))
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+            worktree_holding(self.project, lane / 'src')
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+            team_join(self.project, 'codex', 'stale-lane', None, path=lane / 'src')
+
+    def test_a_stale_registration_is_refused_however_the_main_checkout_is_spelled(self):
+        # The launcher may name the main checkout MAIN/ while git recorded main/: still this checkout's worktree.
+        from agent_huddle.discovery import worktree_holding
+        from agent_huddle.team import team_join
+        self.bind()
+        lane, _ = self.worktree()
+        main = self.other_spelling(self.project)
+        self.assertEqual(worktree_holding(main, lane / 'src'), lane)  # control: registered, it routes there
+        metadata = self.project / '.git' / 'worktrees'
+        metadata.rename(metadata.with_name('saved-worktrees'))
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+            worktree_holding(main, lane / 'src')
+        with self.assertRaisesRegex(ValueError, 'invalid linked worktree binding'):
+            team_join(main, 'codex', 'stale-spelled', None, path=lane / 'src')
+
+    def test_only_a_pointer_into_this_checkouts_worktrees_is_a_worktree_of_it(self):
+        from agent_huddle.discovery import worktree_holding
+        for name, relative, inside in (('absolute', False, False), ('relative', True, False), ('inside', False, True)):
+            lane, _ = self.worktree(relative, name, inside)
+            with self.subTest(worktree=name):
+                self.assertEqual(worktree_holding(self.project, lane / 'src'), lane)
+        other, pruned = self.base / 'other', self.base / 'pruned'
+        (other / '.git' / 'worktrees' / 'x').mkdir(parents=True)
+        (pruned / '.git').mkdir(parents=True)  # another checkout whose worktree entries are gone
+        (self.project / '.git' / 'modules' / 'sub' / 'worktrees' / 'x').mkdir(parents=True)
+        places = {
+            "another checkout's worktree": f'{other}/.git/worktrees/x',
+            "another checkout's pruned worktree": f'{pruned}/.git/worktrees/x',
+            'a missing checkout': f'{self.base}/foreign/.git/worktrees/x',
+            "a submodule of this checkout": f'{self.project}/.git/modules/sub',
+            "a worktree of this checkout's submodule": f'{self.project}/.git/modules/sub/worktrees/x',
+        }
+        for index, (case, pointer) in enumerate(places.items()):
+            place = self.base / f'place{index}'
+            (place / 'src').mkdir(parents=True)
+            (place / '.git').write_text(f'gitdir: {pointer}\n')
+            with self.subTest(case=case):
+                self.assertIsNone(worktree_holding(self.project, place / 'src'))
+        # A place whose pointer cannot be examined proves no worktree: routing never refuses a join.
+        place = self.base / 'unexaminable'
+        (place / 'src').mkdir(parents=True)
+        (place / '.git').write_text(f'gitdir: {other}/.git/worktrees/x\n')
+        for broken in (other / '.git', other / '.git' / 'worktrees'):
+            with self.subTest(broken=broken.name), self.unexaminable(broken):
+                self.assertIsNone(worktree_holding(self.project, place / 'src'))
+
+    @unittest.skipIf(shutil.which('git') is None, 'git is not installed')
     def test_real_git_worktrees_reach_the_main_team(self):
         # A hook or `git rebase --exec` exports GIT_DIR and GIT_INDEX_FILE; git must still act only on this repository.
         outer = self.base / 'outer'
@@ -758,15 +825,18 @@ class DiscoveryTests(unittest.TestCase):
             self.real_git_worktrees()
         self.assertFalse(outer.exists())
 
-    def real_git_worktrees(self):
-        result = self.bind()
+    def git(self, *args):
+        """Run git in the project with no user or system configuration and none of the caller's GIT_ variables."""
         home = self.base / 'git-home'
-        home.mkdir()
+        home.mkdir(exist_ok=True)
         env = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
         env.update(HOME=str(home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
-        def git(*args):
-            return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
-                                  cwd=self.project, env=env, capture_output=True, text=True)
+        return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                              cwd=self.project, env=env, capture_output=True, text=True)
+
+    def real_git_worktrees(self):
+        result = self.bind()
+        git = self.git
         self.assertEqual(git('init', '-q').returncode, 0)
         self.assertEqual(git('commit', '-q', '--allow-empty', '-m', 'init').returncode, 0)
         for options in ((), ('--relative-paths',)):

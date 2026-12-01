@@ -79,7 +79,10 @@ A worktree has no launcher of its own either. From inside the worktree, run the 
 `.agent-huddle/join.py` by its path: it joins the main checkout's team, and because the current directory lies
 in a linked worktree of that checkout, it routes by the worktree's brief. Each link is compared by the folder it
 names, not by its text, so a checkout or worktree reached under another spelling (letter case on a
-case-insensitive disk, say) is the same one; only the `.git` name git writes must match exactly.
+case-insensitive disk, say) is the same one; only the `.git` name git writes must match exactly. A place
+whose `.git` file names this checkout's `.git/worktrees/` must pass every check above, also when its entry
+there was pruned or moved: the join then stops with `invalid linked worktree binding` instead of taking the
+main checkout's default channel.
 
 ## The brief and routes
 

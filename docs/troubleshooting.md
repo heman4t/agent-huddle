@@ -44,9 +44,10 @@ this one. The project's launcher, `.agent-huddle/join.py`, has no such walk: it 
 team. A raw release folder is not a project.
 
 **`invalid linked worktree binding at PATH: ...`.** A linked worktree without its own binding points at a main
-checkout, and a pointer did not check out: a stale back link, a moved repository, a bare repository, a symlink
-or a file another account may write. `git worktree repair`, run in the worktree, rewrites stale links. Discovery
-never falls back to another binding. See [concepts.md](concepts.md#binding-and-discovery).
+checkout, and a pointer did not check out: a stale back link, a worktree entry that was pruned or moved, a
+moved repository, a bare repository, a symlink or a file another account may write. The main checkout's
+launcher, run in such a worktree, stops the same way. `git worktree repair`, run in the worktree, rewrites
+stale links. Discovery never falls back to another binding. See [concepts.md](concepts.md#binding-and-discovery).
 
 **`linked worktree changed since discovery: PATH`.** The worktree's link changed while the join ran. Run it
 again.

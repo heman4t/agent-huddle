@@ -229,10 +229,11 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
 def worktree_holding(directory: Path, location: Path) -> Path | None:
     """The linked worktree of directory's own checkout that location lies in; None when it lies in no such worktree.
 
-    Only a .git file that names this checkout's .git/worktrees/ counts, and that worktree must then pass every check
-    of linked_worktree(), or this raises. A place in another repository, or in none, is in no worktree of this one.
-    A place that cannot be examined (a symlink loop, a folder that cannot be searched, an unreadable .git file) proves
-    no worktree either: this only routes, and routing never refuses a join.
+    Only a .git file naming <dir>/worktrees/<name>, where <dir> is this checkout's .git by identity, counts; that
+    worktree must then pass every check of linked_worktree(), or this raises: also when its entry, or .git/worktrees/
+    itself, is gone (pruned or moved). A place in another repository, or in none, is in no worktree of this one.
+    A place that cannot be examined (a symlink loop, a folder that cannot be searched, an unreadable .git file or
+    pointer) proves no worktree either: this only routes, and routing never refuses a join.
     """
     checkout = next((part for part in (directory, *directory.parents) if _mode(part / ".git")), None)
     where = Path(os.path.realpath(location.expanduser()))
@@ -243,9 +244,13 @@ def worktree_holding(directory: Path, location: Path) -> Path | None:
             return None
         with (holder / ".git").open("rb") as inp:
             pointer = re.fullmatch("gitdir: ([^\x00\r\n]+)\n?", os.fsdecode(inp.read(_MAX_POINTER + 1)))
-        # By identity: a case-insensitive disk opens one folder under many spellings, git's and the caller's among them.
-        if pointer is None or not os.path.samestat(os.stat(Path(os.path.realpath(holder / pointer.group(1))).parent),
-                                                   os.stat(checkout / ".git" / "worktrees")):
+        if pointer is None:
+            return None
+        entry = Path(os.path.normpath(holder / pointer.group(1)))  # read as linked_worktree() reads it
+        # By identity, as a case-insensitive disk opens one folder under many spellings, git's and the caller's among
+        # them; and by the .git, which a stale registration keeps when its worktrees/ is gone.
+        if entry.parent.name != "worktrees" or not os.path.samestat(os.stat(entry.parent.parent),
+                                                                    os.stat(checkout / ".git")):
             return None
     except OSError:
         return None
