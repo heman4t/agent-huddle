@@ -771,8 +771,9 @@ class BootstrapTests(unittest.TestCase):
         (shadow / "__init__.py").write_text("raise ImportError('a shadowing checkout')\n", encoding="utf-8")
         for variables in ({"PYTHONHOME": str(self.work / "no such home")}, {"PYTHONPATH": str(shadow.parent)}):
             with self.subTest(variables=sorted(variables)), patch.dict(os.environ, variables):
-                fresh = self.call()  # A fresh install under the first; a reuse after it.
-                self.assertTrue(fresh["self_test_passed"])
+                self.target = self.work / f"install under {sorted(variables)[0]}"  # A fresh install under each.
+                fresh = self.call()
+                self.assertEqual((fresh["self_test_passed"], fresh["environment_reused"]), (True, False))
                 reused = self.call()
                 self.assertEqual((reused["environment_reused"], reused["python"]), (True, fresh["python"]))
         program = Path(fresh["python"]).parent / ("agent-huddle.exe" if os.name == "nt" else "agent-huddle")
