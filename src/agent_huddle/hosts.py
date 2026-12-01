@@ -23,6 +23,9 @@ RECEIPT = ".agent-huddle-receipt.json"
 # Prefix of the file each write stages beside its target. One that a killed run left behind is ours: classification
 # ignores it, and the next install or uninstall deletes it.
 STAGING = ".agent-huddle-staging-"
+# The whole name tempfile.mkstemp gives a copy _write stages: until its run deletes that name, a SKILL.md placed from it
+# has two. Only this name, beside SKILL.md and for the same file, is not counted against adopting it.
+STAGED_NAME = re.compile(re.escape(STAGING) + r"[a-z0-9_]{8}")
 # Prefix of the name a SKILL.md is taken aside under while its bytes are checked. A changed copy that cannot go back
 # stays under it. Never STAGING: leftovers are deleted, and this may be the owner's edit.
 KEPT = ".agent-huddle-kept-"
@@ -243,6 +246,20 @@ def _head(file):
         return stream.read(READ_LIMIT)
 
 
+def _left_by_us(file, found):
+    """How many other names of the file `found` describes a killed run left beside it: the staged copy it placed, or a
+    copy it put back, under the exact name it gave. Each is the same plain file, and the next applied run deletes it."""
+    count = 0
+    for name in os.listdir(file.parent):
+        if STAGED_NAME.fullmatch(name) or KEPT_NAME.fullmatch(name):
+            try:
+                other = os.lstat(file.parent / name)
+            except FileNotFoundError:  # Gone since the listing: not discounted, so the count refuses.
+                continue
+            count += stat.S_ISREG(other.st_mode) and os.path.samestat(other, found)
+    return count
+
+
 def _adoption(file):
     """What install may do with the SKILL.md there now: None when there is none, or a plain file without this release's
     exact text (it is placed as usual); "" when that text is in a copy to adopt by writing only the receipt; else why
@@ -250,7 +267,8 @@ def _adoption(file):
 
     One descriptor that never follows a link gives the kind, owner, names, mode and bytes. The copy is the owner's and
     is never changed: a chmod would reach every other name of it. So it is adopted only as a plain file of this user's
-    with one name that no one else may write: through a second name its text can change unseen.
+    with one name that no one else may write: through a second name its text can change unseen. A name a killed run of
+    ours left beside it is not counted: plan only discounts it, and the applied run deletes it.
     """
     try:
         fd = os.open(file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -275,7 +293,7 @@ def _adoption(file):
     if found.st_uid != os.getuid():
         return (f"{ours} another user owns it (uid {found.st_uid}); replace it with a copy of your own, then install"
                 " again")
-    if found.st_nlink != 1:
+    if found.st_nlink != 1 and found.st_nlink - _left_by_us(file, found) != 1:
         return f"{ours} it has {found.st_nlink} names; replace it with a plain copy, then install again"
     if found.st_mode & 0o022:
         mode = f"{stat.S_IMODE(found.st_mode):04o}"

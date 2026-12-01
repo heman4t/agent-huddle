@@ -45,8 +45,9 @@ class HostsTests(unittest.TestCase):
     def actions(self, result):
         return {row["host"]: row["action"] for row in result["hosts"]}
 
-    def cli(self, *args, code=0):
-        env = {**os.environ, "PYTHONPATH": str(SRC), "HOME": str(self.home), "USERPROFILE": str(self.home)}
+    def cli(self, *args, code=0, home=None):
+        home = home or self.home
+        env = {**os.environ, "PYTHONPATH": str(SRC), "HOME": str(home), "USERPROFILE": str(home)}
         run = subprocess.run([sys.executable, "-B", "-c", "from agent_huddle.cli import entrypoint; raise SystemExit(entrypoint())",
                               "hosts", *args], env=env, cwd=self.temp.name, capture_output=True, text=True, timeout=20)
         self.assertEqual(run.returncode, code, run.stdout + run.stderr)
@@ -258,7 +259,8 @@ class HostsTests(unittest.TestCase):
 
     def killed(self, home, step):
         """Run install in a child that dies like SIGKILL just before the call that makes this step, whichever of
-        os.link, os.rename and os.replace this platform makes it with: its staged file stays behind."""
+        os.link, os.rename and os.replace this platform makes it with: its staged file stays behind. "placed" dies just
+        after the call that places SKILL.md, before the staged name goes (on Windows, a rename took it already)."""
         code = ("import os, sys; from pathlib import Path; from agent_huddle import hosts\n"
                 "def step(source, target):\n"
                 "    source, target = Path(source).name, Path(target).name\n"
@@ -267,7 +269,9 @@ class HostsTests(unittest.TestCase):
                 "def dying(real):\n"
                 "    def place(source, target, *args, **kwargs):\n"
                 "        if step(source, target) == sys.argv[2]: os._exit(9)\n"
-                "        return real(source, target, *args, **kwargs)\n"
+                "        done = real(source, target, *args, **kwargs)\n"
+                "        if step(source, target) == 'skill' and sys.argv[2] == 'placed': os._exit(9)\n"
+                "        return done\n"
                 "    return place\n"
                 "os.link, os.rename, os.replace = dying(os.link), dying(os.rename), dying(os.replace)\n"
                 "hosts.install(Path(sys.argv[1]))\n")
@@ -293,6 +297,78 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(self.actions(hosts.uninstall(self.home, remove=True))["claude-code"], "remove")
         self.assertFalse(directory.exists())
         self.assertEqual(self.actions(hosts.install(self.home))["claude-code"], "install")
+
+    def test_an_install_killed_before_its_staged_name_goes_is_completed_by_the_next(self):
+        # Killed once SKILL.md is placed: where that is a hard link, the staged copy's name is still SKILL.md's second,
+        # and an update's copy taken aside is still there. The next install adopts the text, and deletes both names.
+        digest = hashlib.sha256(hosts.SKILL).hexdigest()
+        for case in ("a fresh install", "an update"):
+            with self.subTest(killed=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                if case == "an update":
+                    self.earlier(skill)
+                self.killed(home, "placed")
+                names = sorted(path.name for path in skill.parent.iterdir())
+                staged = [name for name in names if name.startswith(hosts.STAGING)]
+                self.assertEqual(skill.read_bytes(), hosts.SKILL)
+                self.assertEqual(len([name for name in names if hosts.KEPT_NAME.fullmatch(name)]), case == "an update")
+                if os.name != "nt":  # Placed by a hard link; on Windows by a rename, which took the staged name.
+                    (staged,) = staged
+                    self.assertTrue(hosts.STAGED_NAME.fullmatch(staged), staged)  # The name mkstemp gives here.
+                    self.assertTrue(os.path.samestat(os.lstat(skill.with_name(staged)), os.lstat(skill)))
+                for command in (("plan",), ("install", "--yes")):  # Each exits 0.
+                    run = self.cli(*command, "--host", "claude-code", home=home)
+                    self.assertEqual(json.loads(run.stdout)["hosts"][0]["action"], "install")
+                self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
+                self.assertEqual((hosts._recorded(skill.parent), os.stat(skill).st_nlink), (digest, 1))
+                self.cli("uninstall", "--yes", "--host", "claude-code", home=home)
+                self.assertFalse(skill.parent.exists())
+
+    @unittest.skipIf(os.name == "nt", "the link count is a POSIX check: Windows checks kind and bytes")
+    def test_only_names_a_killed_run_left_beside_skill_md_do_not_count_against_adopting_it(self):
+        # A staged copy placed as SKILL.md, or a copy put back, keeps its own name until its run deletes it. Only such a
+        # name beside SKILL.md, the exact one a run gives, for the same file, is discounted: the applied run deletes it.
+        # Any other name refuses as before: beside it, elsewhere, or a staging-like name that is not exactly ours.
+        staged, kept = f"{hosts.STAGING}abc_1234", f"{hosts.KEPT}0123456789abcdef-SKILL.md"
+        elsewhere = ("../SKILL.md.orig", True)  # In ~/.claude/skills, outside the skill's own directory.
+        cases = {  # The other names made, as (name beside SKILL.md, whether it is SKILL.md's own file).
+            "a staged name": [(staged, True)], "a kept name": [(kept, True)],
+            "its owner's name beside it": [("SKILL-copy.md", True)], "a name elsewhere": [elsewhere],
+            "ours beside it and one elsewhere": [(staged, True), elsewhere],
+            "a staged copy of another file and a name elsewhere": [(staged, False), elsewhere],
+            **{f"a name like a staged one: {name}": [(name, True)] for name in (
+                f"{hosts.STAGING}abc_123", f"{hosts.STAGING}abc_12345", f"{hosts.STAGING}ABC_1234")}}
+        for case, others in cases.items():
+            with self.subTest(case=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                skill.parent.mkdir(parents=True)
+                skill.write_bytes(hosts.SKILL)  # Copied by hand, or placed by a run killed before its receipt.
+                skill.chmod(0o600)
+                for name, same in others:
+                    if same:
+                        os.link(skill, skill.parent / name)
+                    else:
+                        (skill.parent / name).write_bytes(hosts.SKILL)
+                before, copied = self.snapshot(), os.stat(skill)
+                adopted = case in ("a staged name", "a kept name")
+                expected = "install" if adopted else (f"refuse: {skill} holds this release's skill but it has"
+                                                      f" {copied.st_nlink} names; replace it with a plain copy, then"
+                                                      " install again")
+                self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": expected})
+                self.assertEqual(self.snapshot(), before)  # plan discounts a name, and never deletes it.
+                result, error = hosts.run(home, "install", ["claude-code"], True)
+                self.assertEqual((self.actions(result), error), ({"claude-code": expected}, None if adopted else
+                                                                 "refused for claude-code; see each host's action"))
+                if not adopted:
+                    self.assertEqual(self.snapshot(), before)
+                    continue
+                self.assertEqual(sorted(path.name for path in skill.parent.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
+                self.assertTrue(os.path.samestat(os.stat(skill), copied))
+                self.assertEqual(os.stat(skill).st_nlink, 1)
 
     def test_an_update_killed_after_placing_skill_md_is_removed_by_uninstall(self):
         # Killed before the receipt is replaced: the receipt still records the earlier text, and SKILL.md holds this
