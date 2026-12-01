@@ -37,8 +37,8 @@ missing binding calls for one team setup, not a machine-wide mailbox search.
 Determine the project, roster, your assigned base identity, and a persistent local mailbox directory from the
 user's request or an existing generated context. Do not guess another session's identity. Resolve any missing
 assignment in one question. For an existing live installation, read [docs/upgrading.md](docs/upgrading.md).
-Choose a dedicated private install directory; reuse the same shared mailbox root across participants. Keep
-environments, contexts, session identifiers, databases, and backups out of source control.
+Choose a dedicated private install directory outside the project; reuse the same shared mailbox root across
+participants. Keep environments, contexts, session identifiers, databases, and backups out of source control.
 
 This example uses a new project called demo. Substitute real paths, names and your own stable session label.
 Run from the extracted bundle on the intended host:

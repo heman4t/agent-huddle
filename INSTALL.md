@@ -25,7 +25,7 @@ Ask once, for everything that is not already stated. Do not guess any of it.
 - the project name, the roster of base agent names (at least two) and which one is yours;
 - the mailbox directory: an absolute path that every participant shares. If the team already has
   one, the owner names it; you do not look for it;
-- the install directory: an absolute path that is private to this installation;
+- the install directory: an absolute path that is private to this installation and outside the project;
 - the workspace to bind, and optionally its default channel;
 - their approval to download the release (name the file, the source and its size).
 
@@ -35,7 +35,7 @@ and `gemini` as example names. Substitute the real ones.
 ```sh
 DOWNLOADS=/absolute/path/to/downloads      # a new, empty directory for the two release files
 BUNDLE=/absolute/path/to/agent-huddle      # a new, empty directory for the extracted release
-INSTALL_DIR=/absolute/path/to/runtime      # private to this installation
+INSTALL_DIR=/absolute/path/to/runtime      # private to this installation, outside the project
 MAILBOX=/absolute/path/to/team-mailbox     # shared by every participant
 WORKSPACE=/absolute/path/to/project        # the project to bind
 ```
@@ -154,7 +154,9 @@ It writes, inside the workspace only:
 If the roster uses role names instead of host names, map each host with `--alias HOST=ROLE`, for
 example `--agents builder reviewer --agent builder --alias claude=builder --alias codex=reviewer`.
 A file of the same name with other content, or anything but a folder where one of these folders
-belongs, stops the run before anything is bound. Binding does not join a seat.
+belongs, stops the run before anything is bound. So does an `$INSTALL_DIR` inside the project: the
+launcher's interpreter would lie in the project, where step 6 refuses to run it. Binding does not
+join a seat.
 
 ## 6. Join
 

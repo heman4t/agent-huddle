@@ -564,14 +564,32 @@ def publish_workspace_file(workspace, relative, value, *, guidance=False):
             stream.write(((b"\n\n" if current else b"") + value).replace(b"\n", newline))
 
 
-def bound_workspace(options, args):
-    """Resolve the workspace and check its default channel before any mailbox is written."""
-    resolver = inline("import sys,json; from pathlib import Path; from agent_huddle.discovery import workspace_root; "
-                      "from agent_huddle.channels import channel_seats; w=workspace_root(Path(sys.argv[1])); "
-                      "channel_seats(frozenset(sys.argv[3:]), sys.argv[2]) if sys.argv[2] else None; "
+def bound_workspace(wheel, args):
+    """Resolve the workspace and check its default channel before anything is written, so that the install directory is
+    judged against it first: the verified wheel's own code, loaded from the archive by its zip importer."""
+    resolver = inline("import sys,json,zipimport; from importlib.util import module_from_spec; "
+                      "s=zipimport.zipimporter(sys.argv[1]).find_spec('agent_huddle'); "
+                      "sys.modules['agent_huddle']=m=module_from_spec(s); s.loader.exec_module(m); "
+                      "from pathlib import Path; from agent_huddle.discovery import workspace_root; "
+                      "from agent_huddle.channels import channel_seats; w=workspace_root(Path(sys.argv[2])); "
+                      "channel_seats(frozenset(sys.argv[4:]), sys.argv[3]) if sys.argv[3] else None; "
                       "print(json.dumps(str(w)))")
-    argv = [str(args.bind_workspace.expanduser().absolute()), args.default_channel or "", *args.agents]
-    return Path(json.loads(run(options + ["-c", resolver, *argv])))
+    argv = [str(wheel), str(args.bind_workspace.expanduser().absolute()), args.default_channel or "", *args.agents]
+    return Path(json.loads(run([sys.executable, "-I", "-B", "-c", resolver, *argv])))
+
+
+def inside(path, folder):
+    """True when path, its symlinks resolved, is folder or lies in it. By os.stat identity, not text: realpath keeps the
+    case as typed, and a case-insensitive file system reaches one folder by several spellings."""
+    folder = os.stat(folder)
+    resolved = Path(os.path.realpath(path))
+    for ancestor in (resolved, *resolved.parents):
+        try:
+            if os.path.samestat(os.stat(ancestor), folder):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # Not made yet: it will lie where its nearest existing ancestor does.
+    return False
 
 
 def _mode(path, follow=False):
@@ -697,11 +715,18 @@ def setup(args):
     root = Path(os.path.realpath((args.root if args.root is not None else target / "mailbox").expanduser()))
     if target.is_relative_to(root) or any(root.is_relative_to(target / name) for name in ("venv", "envs", "contexts")):
         raise SetupError("mailbox must be separate from install, environments, and contexts")
+    workspace = None if args.bind_workspace is None else bound_workspace(wheel, args)
+    # Agents refuse a launcher whose interpreter lies in the project, as that runs the project's own files. Decided
+    # before the runtime, the mailbox or the binding is written. Its folder: a venv's python links to the base one.
+    python = target / "envs" / f"{VERSION}-{digest}" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if workspace is not None and (inside(target, workspace) or inside(python.parent, workspace)):
+        raise SetupError(f"--install-dir {target} would give the launcher the interpreter {python}, inside the "
+                         f"project being bound, {workspace}; agents refuse to run a launcher whose interpreter is in "
+                         "the project, so choose an --install-dir outside it")
     with installation_lock(target):
         options, reused = runtime(target, wheel, digest)
         cli = options + ["-m", "agent_huddle"]
         prefix = cli + ["--root", str(root)]
-        workspace = None if args.bind_workspace is None else bound_workspace(options, args)
         configure_mailbox(prefix, options, root, args)
         route = ["--project", args.project, "--agent", identity]
         sid = [] if args.session is None else ["--session", args.session]

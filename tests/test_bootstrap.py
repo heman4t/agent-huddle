@@ -79,6 +79,18 @@ def launcher_0_4_0(python):
     return LAUNCHER_0_4_0.replace("PYTHON_PATH", repr(str(python))).encode("utf-8")
 
 
+def entries(folder):
+    """Every entry under folder, and folder itself, with its type, size and modification time, symlinks not followed:
+    equal before and after a run only when that run wrote nothing there."""
+    found = [(".", *(lambda s: (s.st_mode, s.st_size, s.st_mtime_ns))(os.lstat(folder)))]
+    for top, folders, files in os.walk(folder):
+        for name in folders + files:
+            status = os.lstat(os.path.join(top, name))
+            found.append((os.path.relpath(os.path.join(top, name), folder), status.st_mode, status.st_size,
+                          status.st_mtime_ns))
+    return sorted(found)
+
+
 class BootstrapTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="agent huddle install ")
@@ -499,6 +511,72 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn("Traceback", error)
         self.assertNotIn("\n", error)
         self.assertFalse(self.mail.exists())
+
+    def refusal(self, target, workspace):
+        """The error a bind gives for an install directory whose interpreter would lie in the project."""
+        target = Path(os.path.realpath(target))
+        digest = hashlib.sha256(self.wheel.read_bytes()).hexdigest()
+        python = target / "envs" / f"0.5.0-{digest}" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        return (f"--install-dir {target} would give the launcher the interpreter {python}, inside the project being "
+                f"bound, {Path(os.path.realpath(workspace))}; agents refuse to run a launcher whose interpreter is in "
+                "the project, so choose an --install-dir outside it")
+
+    def test_a_bind_refuses_an_install_directory_inside_the_project_before_writing_anything(self):
+        # Every agent stops before a launcher whose interpreter lies in the project, so bootstrap must not write one.
+        # It is judged by the folder the binding lands in, not the path as typed, and nothing at all is written first:
+        # no runtime, no mailbox, no binding.
+        bootstrap = self.module()
+        repo = self.work / "Project"
+        (repo / "component").mkdir(parents=True)
+        (repo / "build").mkdir()
+        self.git("init", "-q", str(repo))
+        unpacked = repo / "agent-huddle-0.5.0"  # the release unpacked in the project, run with its default install dir
+        shutil.copytree(self.bundle, unpacked)
+        cases = {"the default, in a release unpacked in the project": (unpacked, None, repo),
+                 "in the repository, bound from a folder of it": (self.bundle, repo / "tools" / "runtime",
+                                                                  repo / "component")}
+        alias = self.work / "PROJECT"
+        if os.path.lexists(alias) and os.path.samefile(alias, repo):  # realpath keeps the case as typed
+            cases["the project spelled in another case"] = (self.bundle, alias / "runtime", repo)
+        if os.name != "nt":  # creating a symlink needs a privilege on Windows
+            linked = self.work / "linked install"  # an installation outside whose envs folder is a link into the project
+            linked.mkdir()
+            (linked / ".bootstrap-owner.json").write_text(json.dumps(bootstrap.OWNER), encoding="utf-8")
+            (linked / "envs").symlink_to(repo / "build", target_is_directory=True)
+            cases["outside, with its envs folder a link into the project"] = (self.bundle, linked, repo)
+        for name, (bundle, target, workspace) in cases.items():
+            with self.subTest(install=name):
+                install = bundle / ".huddle-local" if target is None else target
+
+                def written():
+                    return entries(repo), entries(install) if os.path.lexists(install) else None
+
+                before = written()
+                argv = [sys.executable, "-I", str(bundle / "bootstrap.py"), "--root", str(self.mail), "--project",
+                        "demo", "--agent", "writer", "--agents", "writer", "reader", "--bind-workspace", str(workspace)]
+                if target is not None:
+                    argv[3:3] = ["--install-dir", str(target)]
+                run = subprocess.run(argv, cwd=self.work, capture_output=True, text=True, timeout=100)
+                self.assertEqual((run.returncode, run.stdout), (2, ""), run.stdout + run.stderr)
+                self.assertEqual(json.loads(run.stderr), {"ready": False, "error": self.refusal(install, repo)})
+                self.assertEqual(written(), before)
+                self.assertFalse(self.mail.exists())
+
+    def test_an_install_directory_beside_the_project_binds_and_one_inside_it_installs_but_never_binds(self):
+        repo = self.work / "project"
+        repo.mkdir()
+        self.git("init", "-q", str(repo))
+        self.target = self.work / "project-runtime"  # beside the project, though its name begins with the project's
+        launch = Path(self.call("--bind-workspace", str(repo))["workspace_binding"]["launcher"])
+        self.assertTrue(launch.read_text(encoding="utf-8").startswith("# Generated by Agent Huddle"))
+        # Without --bind-workspace no launcher is written: an install directory anywhere works as before.
+        self.target = repo / ".huddle-local"
+        self.assertTrue(self.call()["self_test_passed"])
+        # Binding with that installation, as 0.4.0 allowed, is refused and leaves it and the project as they were.
+        before = entries(repo)
+        error = self.call("--bind-workspace", str(repo), ok=False)["error"]
+        self.assertEqual(error, self.refusal(self.target, repo))
+        self.assertEqual(entries(repo), before)
 
     def module(self):
         spec = importlib.util.spec_from_file_location("bootstrap_under_test", self.bundle / "bootstrap.py")

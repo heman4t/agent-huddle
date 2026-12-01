@@ -144,6 +144,12 @@ ran. Compare it with what you want to keep, move your changes elsewhere, remove 
 name of a folder bootstrap writes into: `.agent-huddle`, `.agents`, `.agents/skills` or
 `.agents/skills/agent-huddle`. Nothing was bound. Move it elsewhere and run bootstrap again.
 
+**`--install-dir DIR would give the launcher the interpreter PYTHON, inside the project being bound, ...`.** The
+install directory is in the project, for example `.huddle-local` of a release unpacked there, and every agent
+refuses a launcher whose interpreter lies in the project. Nothing was written. Run bootstrap again with an
+`--install-dir` outside the project; an installation that already sits in the project stays as it was
+([upgrading.md](upgrading.md#an-install-directory-inside-the-project)).
+
 **A run that was killed, or a file system without hard links.** Bootstrap writes each new file whole under a
 hidden temporary name beside it, `.NAME.agent-huddle-<random>.tmp`, then links it to its name (on Windows, renames
 it), which never replaces a file and never leaves part of one. A run killed at that moment can leave the temporary

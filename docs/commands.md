@@ -315,7 +315,10 @@ mailbox only when `--root` is new. An existing mailbox is checked read-only and 
 roster is refused. Running it again reuses the environment and changes nothing.
 
 - `--install-dir` defaults to `.huddle-local` inside the unpacked release and `--root` to `INSTALL_DIR/mailbox`.
-  Always pass both, outside the unpacked release, so an upgrade does not leave them behind.
+  Always pass both, outside the unpacked release, so an upgrade does not leave them behind. With
+  `--bind-workspace`, the install directory must also be outside the project: agents refuse a launcher whose
+  interpreter lies in the project, so a bind whose interpreter would lie in the folder it binds stops with
+  exit 2 before anything is written.
 - `--project`, `--agent` and `--agents` name the project, your own base name and the whole roster.
 - `--channel` and `--session`, together, prepare `join`/`leave` commands for that seat in the context file.
 - `--bind-workspace` binds a project: it writes `.agent-huddle/team.json`, the launcher

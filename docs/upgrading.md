@@ -25,7 +25,8 @@ destination must not exist yet and must be outside the mailbox. Wait for `"verif
    `--add-agent-guidance`, if you used them. It adds `envs/0.5.0-…`, replaces the launcher
    `.agent-huddle/join.py` and the project skill that 0.3.0 or 0.4.0 wrote, and adds the Claude Code copy of the
    skill in `.claude/skills/agent-huddle/`. A launcher or skill you edited stops the run with
-   `workspace binding collision`: keep your changes elsewhere, remove the file and run again.
+   `workspace binding collision`: keep your changes elsewhere, remove the file and run again. If that install
+   directory is inside the project, follow [the steps below](#an-install-directory-inside-the-project) instead.
 3. In each chat that holds a seat, run `.agent-huddle/join.py` again with its own session. It answers
    `already_joined` with a command prefix for 0.5.0; use only that from then on.
 4. Update your notice hooks: the path in each hook names the old `envs/0.4.0-…/bin/agent-huddle`. Point it at
@@ -54,6 +55,22 @@ What changes for you:
 - **New in the output:** join receipts carry `selection` and `route_path`; `team-info` and `team-join` carry
   `foundation`; `capabilities` reports `"seat_ownership": "cooperative"` and lists `hosts`. A join that has
   several equally specific routes stops with exit 2 instead of choosing.
+
+### An install directory inside the project
+
+0.4.0 bound a project with any `--install-dir`, also one inside the project, such as `.huddle-local` of a
+release unpacked there. Its launcher starts an interpreter in the project, which agents now refuse to run, and
+the 0.5.0 bootstrap refuses to bind with such a folder: it stops before writing anything and leaves the old
+installation as it is. Move the runtime out instead:
+
+1. Run the 0.5.0 `bootstrap.py` with a new `--install-dir` outside the project, and otherwise as in step 2
+   above. Name the mailbox you use now with `--root`: if the first install took the default, it is the
+   `mailbox` folder inside the old install folder, and it stays in use. This installs the runtime outside the
+   project and binds again, which replaces the launcher with one that names the new interpreter.
+2. Take steps 3 to 5 above, pointing the hooks at the new install folder.
+3. Only then, if you no longer want it, delete the old install folder yourself; bootstrap never deletes, moves
+   or changes it. Keep a mailbox that is still in use inside it, and remember that its `envs/0.4.0-…` is what
+   [rolling back](#rolling-back) uses.
 
 ## 0.3 to 0.4
 
