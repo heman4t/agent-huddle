@@ -776,6 +776,21 @@ class SetupCommandTests(unittest.TestCase):
                 self.setup_command(**flags)
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_check_reads_large_owner_configs_and_refuses_ambiguous_json(self):
+        path = self.home / ".cursor/mcp.json"
+        path.parent.mkdir()
+        server = {"command": sys.executable, "args": ["-I", "-m", "agent_huddle", "mcp", "--host", "cursor",
+                                                     "--workspace", "${workspaceFolder}"]}
+        entry = json.dumps({"agent-huddle": server})
+        path.write_text(json.dumps({"mcpServers": {"agent-huddle": server}, "history": "x" * (1 << 20)}))
+        with mock.patch.object(hostconfig, "_check_stdio", new_callable=mock.AsyncMock, return_value="test") as call:
+            report = self.setup_command(check=True)
+            self.assertTrue(report["ok"], report["hosts"])
+            self.assertEqual(call.await_count, 1)
+            path.write_text('{"mcpServers": {}, "mcpServers": ' + entry + '}')
+            self.assertFalse(self.setup_command(check=True)["ok"])
+            self.assertEqual(call.await_count, 1)
+
     def test_unavailable_requested_host_is_reported_as_unconfigured(self):
         with mock.patch("shutil.which", return_value=None):
             report = self.setup_command(("gemini-cli",), yes=True)

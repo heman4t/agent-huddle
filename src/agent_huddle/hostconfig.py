@@ -369,6 +369,15 @@ _CODEX_MARK = "# >>> agent-huddle setup"
 _CODEX_END = "# <<< agent-huddle setup"
 
 
+def _user_config_paths(home, codex_home):
+    """Only these user-scope files may carry a managed registration."""
+    return {"claude-code": (home / ".claude.json",),
+            "gemini-cli": (home / ".gemini/settings.json",),
+            "codex": (codex_home / "config.toml",),
+            "cursor": (home / ".cursor/mcp.json",),
+            "antigravity": (home / ".gemini/config/mcp_config.json", home / ".gemini/antigravity/mcp_config.json")}
+
+
 def detected_hosts(home, codex_home):
     """Hosts with a user configuration, an identifiable data directory, or an installed application command."""
     markers = {"claude-code": (home / ".claude", home / ".claude.json"), "codex": (codex_home,),
@@ -387,8 +396,9 @@ def approval_policy(name, allow=True):
                     "name replaces that object in Gemini CLI's settings merge.")
         return "gemini-cli: Gemini CLI handles tool consent. The registration omits the optional trust setting."
     if name == "codex":
-        return ("codex: use host-mediated tool approval. Codex merges project and user server fields, so "
-                "an automatic user approval could apply to a different executable.")
+        return ("codex: no automatic approval added. Project settings can inherit a server's approval for another "
+                "executable. Use the host approval prompt when available; write tools may be unavailable when "
+                "prompts are disabled.")
     if name in ("claude-code", "cursor", "antigravity"):
         return (f"{name}: review tool requests in the host. Persistent rules keyed only by server name "
                 "can also authorize a project server with the same name.")
@@ -508,13 +518,12 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
         raise ValueError("home, Codex home and the adapter interpreter must be absolute paths")
     edits, notes = [], []
     selected = tuple(dict.fromkeys(names or detected_hosts(home, codex_home)))
-    paths = {"claude-code": home / ".claude.json", "gemini-cli": home / ".gemini/settings.json",
-             "codex": codex_home / "config.toml", "cursor": home / ".cursor/mcp.json"}
+    paths = _user_config_paths(home, codex_home)
     for host in selected:
         if host not in _HOST_CLIENTS:
             raise ValueError(f"unknown setup host: {host}")
         if host == "antigravity":
-            candidates = [home / ".gemini" / location / "mcp_config.json" for location in ("config", "antigravity")]
+            candidates = paths[host]
             present = [p for p in candidates if os.path.lexists(p)]
             if len(present) != 1:
                 notes.append("antigravity: global MCP path unknown. Inspect the MCP manager to identify "
@@ -522,7 +531,7 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
                 continue
             path = present[0]
         else:
-            path = paths[host]
+            path = paths[host][0]
         root = codex_home if host == "codex" else home
         before = _formats_read(path, root)
         recorded = owned.get(path)
@@ -565,13 +574,12 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
 
 _CHECK_PROJECT_FILES = {"claude-code": ".mcp.json", "codex": ".codex/config.toml", "cursor": ".cursor/mcp.json",
                         "gemini-cli": ".gemini/settings.json", "antigravity": ".agents/mcp_config.json"}
-_CHECK_USER_FILES = {"claude-code": ".claude.json", "cursor": ".cursor/mcp.json",
-                     "gemini-cli": ".gemini/settings.json"}
 _CHECK_LIMIT = 1 << 20
 
 
-def _check_entry(path):
+def _check_entry(path, *, project=False):
     """Read only the registration's own scope. An unparseable file cannot prove the name is absent."""
+    _setup_path(path)
     try:
         kind = path.lstat().st_mode
     except FileNotFoundError:
@@ -579,11 +587,10 @@ def _check_entry(path):
     if not stat.S_ISREG(kind):
         raise ValueError("configuration is not a regular file")
     with path.open("rb") as stream:
-        data = stream.read(_CHECK_LIMIT + 1)
-    if len(data) > _CHECK_LIMIT:
+        data = stream.read(_CHECK_LIMIT + 1) if project else stream.read()
+    if project and len(data) > _CHECK_LIMIT:
         raise ValueError("configuration exceeds 1 MiB")
-    text = data.decode("utf-8")
-    parsed = _parse_toml(text) if path.suffix == ".toml" else json.loads(text)
+    parsed = _parse_toml(data.decode("utf-8")) if path.suffix == ".toml" else _formats_json(data)
     key = "mcp_servers" if path.suffix == ".toml" else "mcpServers"
     if not isinstance(parsed, dict) or not isinstance(parsed.get(key, {}), dict):
         raise ValueError("invalid server registration table")
@@ -612,7 +619,7 @@ def _shadow_files(workspace, names):
             try:
                 if path.parent != directory and path.parent.is_symlink():
                     raise ValueError("project config directory is a symlink")
-                if _check_entry(path) is not None:
+                if _check_entry(path, project=True) is not None:
                     shadowed.append(path)
             except (OSError, ValueError, RecursionError):
                 unexamined.append(path)
@@ -714,17 +721,13 @@ async def _check_stdio(command, args, home, workspace, codex_home):
 
 
 def _check_user_path(home, codex_home, name):
-    if name == "codex":
-        return codex_home / "config.toml"
-    if name == "antigravity":
-        paths = [home / ".gemini" / sub / "mcp_config.json" for sub in ("config", "antigravity")]
-        present = [p for p in paths if p.is_file()]
-        if len(present) > 1:
-            raise _CheckFailure("ambiguous_config", "multiple Antigravity registration files exist")
-        return present[0] if present else paths[0]
-    if name not in _CHECK_USER_FILES:
+    candidates = _user_config_paths(home, codex_home).get(name)
+    if not candidates:
         raise _CheckFailure("unsupported_host", "this host has no supported user registration")
-    return home / _CHECK_USER_FILES[name]
+    present = [path for path in candidates if os.path.lexists(path)]
+    if len(present) > 1:
+        raise _CheckFailure("ambiguous_config", "multiple user registration files exist for this host")
+    return present[0] if present else candidates[0]
 
 
 def check_setup(home: Path, workspace: Path, python: Path, names: tuple, codex_home: Path) -> dict:
@@ -822,9 +825,8 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
     key = config / "agent-huddle" / "machine.key"
     _setup_path(state)
     _setup_path(key)
-    paths = {key, codex_home / "config.toml", home / ".claude.json", home / ".gemini/settings.json",
-             home / ".cursor/mcp.json", home / ".gemini/antigravity/mcp_config.json",
-             home / ".gemini/config/mcp_config.json"}
+    paths = {p for candidates in _user_config_paths(home, codex_home).values() for p in candidates}
+    paths.add(key)
     if undo:
         result = undo_edits(state, yes=yes, home=home, allowed_paths=paths)
         return {"operation": "undo", "applied": yes, "ok": not result["kept"], "result": result}
