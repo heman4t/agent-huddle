@@ -820,14 +820,14 @@ class HuddleTests(unittest.TestCase):
         for to, state in (("done", "completed"), ("rejected", "failed")):
             with self.subTest(original=to):
                 self.assertEqual(refused("re-" + to, to), f"cannot complete the reply-to message: it is already {state}")
-        for to in ("expired", "claimed"):  # an expired message cannot be received or started, as with ack
+        # An expired original is refused whatever its state, running work included: the sender stopped waiting.
+        for to, state in (("expired", "queued"), ("claimed", "received"), ("late", "running")):
             with self.subTest(original=to):
-                self.assertEqual(refused("re-" + to, to), "expired message cannot be claimed or started")
-        self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "expired")["state"],
-                         "queued")
-        # Work already running may finish after it expired, as with ack.
-        self.reply("re-late", "late", "--complete")
-        self.assertEqual(self.history("late")[-1], ("claude", "completed"))
+                self.assertEqual(refused("re-" + to, to), "cannot complete the reply-to message: it has expired")
+                self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", to)["state"],
+                                 state)
+        # ack still records how expired running work ended, as a step of its own.
+        self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "late", "--state", "completed")
         # Only the original's recipient can reply, and --complete needs a message to complete.
         self.send("asked")
         result = self.run_cli("send", "--project", "demo", "--sender", "gemini", "--recipient", "codex", "--id", "re-x",
@@ -837,8 +837,7 @@ class HuddleTests(unittest.TestCase):
                               "--body", "done", "--complete", ok=False)
         self.assertEqual(json.loads(result.stderr)["error"], "complete requires a reply-to message")
         self.assertEqual(self.history("asked"), [])
-        self.assertEqual([r["message_id"] for r in self.run_cli("inbox", "--project", "demo", "--agent", "codex")],
-                         ["re-late"])
+        self.assertEqual(self.run_cli("inbox", "--project", "demo", "--agent", "codex"), [])
 
     def test_retention_removes_old_finished_content_but_keeps_the_ack_history(self):
         for ident, state in (("done", "completed"), ("error", "failed")):

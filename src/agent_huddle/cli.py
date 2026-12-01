@@ -327,11 +327,15 @@ class Mailbox(ChannelStore):
     def _complete(self, reply: Message, now: float, *, new: bool) -> None:
         """Step the message a reply answers to completed, as its recipient, inside the reply's transaction.
 
-        A new reply never completes a message twice; a retry of the reply that completed it is harmless.
+        Only an open message that has not expired: an expired one's sender stopped waiting, and how expired running
+        work ended is for ack alone to record. A new reply never completes a message twice; a retry of the reply that
+        completed it is harmless.
         """
         original = self.get(reply.project, reply.reply_to)
         if original.state == "failed" or (new and original.state == "completed"):
             raise ProtocolError(f"cannot complete the reply-to message: it is already {original.state}")
+        if original.state != "completed" and now >= original.expires_at:
+            raise ProtocolError("cannot complete the reply-to message: it has expired")
         steps = ("queued", "received", "running", "completed")
         for state in steps[steps.index(original.state) + 1:]:
             original = self._acknowledge(original, reply.sender, state, now)
