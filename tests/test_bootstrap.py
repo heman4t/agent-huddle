@@ -996,8 +996,8 @@ class BootstrapTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "Windows publishes by rename, which needs no hard link")
     def test_without_hard_links_required_files_are_created_exclusively_and_the_claude_copy_is_skipped(self):
-        # Where the file system refuses os.link, a required file is created exclusively, never over a file. The
-        # optional Claude Code copy is not written, and says why; the bind still exits 0.
+        # Where the file system refuses os.link, a required file, team-bind's team.json too, is created exclusively,
+        # never over a file. The optional Claude Code copy is not written, and says why; a first bind still exits 0.
         bootstrap = self.module()
         theirs = b"# saved by the owner a moment ago\n"
 
@@ -1036,25 +1036,64 @@ class BootstrapTests(unittest.TestCase):
                         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
                     self.assertEqual([path for path in repo.rglob("*") if path.is_file() and path != target], [])
 
-        repo = self.work / "no links bound"
-        repo.mkdir()
-        self.git("init", "-q", str(repo))
-        argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail), "--project", "demo",
-                "--agent", "writer", "--agents", "writer", "reader",
-                "--bind-workspace", str(repo), "--add-agent-guidance"]
-        refuse = patch.object(bootstrap.os, "link", side_effect=OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP)))
-        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as out, \
-                redirect_stderr(io.StringIO()) as err, refuse:
-            self.assertEqual(bootstrap.main(), 0, err.getvalue())
-        binding = json.loads(out.getvalue())["workspace_binding"]
-        self.assertIsNone(binding["claude_skill"])
-        self.assertEqual(binding["claude_skill_note"], no_link_note(repo.resolve()))
-        self.assertFalse(os.path.lexists(repo / ".claude"))
-        self.assertTrue(bootstrap.generated_launcher((repo / ".agent-huddle" / "join.py").read_bytes()))
-        for relative, data in ((".agents/skills/agent-huddle/SKILL.md", bootstrap.BOUND_SKILL),
-                               ("CLAUDE.md", b"@AGENTS.md\n"), ("AGENTS.md", bootstrap.GUIDANCE),
-                               ("GEMINI.md", bootstrap.GUIDANCE)):
-            self.assertEqual((repo / relative).read_bytes(), data, relative)
+        # A first bind, team.json included: team-bind runs in the installed runtime, which refuses hard links as well.
+        from agent_huddle.discovery import discover
+        run, mail = bootstrap.run, os.path.realpath(self.mail)
+        bound = {"version": 1, "root": mail, "project": "demo", "default_channel": None, "aliases": {}}
+        owners = json.dumps({**bound, "aliases": {"codex": "reader"}}).encode()
+
+        def team_bind_without_links(code, saved):
+            """bootstrap.run, with os.link in team-bind's own process refused (after saved is written there, if any)."""
+            snippet = "\n".join([
+                "import os, runpy", f"saved = {saved!r}", "def link(source, destination, *args, **kwargs):",
+                "    if saved is not None:", "        with open(destination, 'xb') as out:",
+                "            out.write(saved)", f"    raise OSError({code}, os.strerror({code}))",
+                "os.link = link", "runpy.run_module('agent_huddle', run_name='__main__', alter_sys=True)"])
+
+            def patched(argv):
+                if "team-bind" in argv:
+                    at = argv.index("-m")
+                    argv = [*argv[:at], "-c", snippet, *argv[at + 2:]]
+                return run(argv)
+            return patched
+
+        for code, saved in ((errno.ENOTSUP, None), (errno.EPERM, None), (errno.ENOTSUP, owners)):
+            with self.subTest(errno=errno.errorcode[code], saved=saved is not None):
+                repo = self.work / f"no links bound {errno.errorcode[code]} {saved is not None}"
+                repo.mkdir()
+                self.git("init", "-q", str(repo))
+                team = repo / ".agent-huddle" / "team.json"
+                argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail),
+                        "--project", "demo", "--agent", "writer", "--agents", "writer", "reader",
+                        "--bind-workspace", str(repo), "--add-agent-guidance"]
+                refuse = patch.object(bootstrap.os, "link", side_effect=OSError(code, os.strerror(code)))
+                team_bind = patch.object(bootstrap, "run", team_bind_without_links(code, saved))
+                with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as out, \
+                        redirect_stderr(io.StringIO()) as err, refuse, team_bind:
+                    status = bootstrap.main()
+                if saved is not None:  # Kept byte for byte and refused as a different binding; nothing else written.
+                    self.assertEqual(status, 2)
+                    self.assertIn("a different team binding already exists here", json.loads(err.getvalue())["error"])
+                    self.assertEqual(team.read_bytes(), saved)
+                    self.assertEqual(sorted(path.name for path in repo.iterdir()), [".agent-huddle", ".git"])
+                    self.assertEqual(sorted(path.name for path in team.parent.iterdir()), ["team.json"])
+                    continue
+                self.assertEqual(status, 0, err.getvalue())
+                self.assertEqual(json.loads(team.read_bytes()), bound)  # Complete: any shorter part is not JSON.
+                self.assertEqual(team.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(discover(repo)["team_file"], str(team.resolve()))
+                binding = json.loads(out.getvalue())["workspace_binding"]
+                self.assertIsNone(binding["claude_skill"])
+                self.assertEqual(binding["claude_skill_note"], no_link_note(repo.resolve()))
+                self.assertFalse(os.path.lexists(repo / ".claude"))
+                self.assertTrue(bootstrap.generated_launcher((repo / ".agent-huddle" / "join.py").read_bytes()))
+                for relative, data in ((".agents/skills/agent-huddle/SKILL.md", bootstrap.BOUND_SKILL),
+                                       ("CLAUDE.md", b"@AGENTS.md\n"), ("AGENTS.md", bootstrap.GUIDANCE),
+                                       ("GEMINI.md", bootstrap.GUIDANCE)):
+                    self.assertEqual((repo / relative).read_bytes(), data, relative)
+                self.assertEqual(sorted(path.name for path in team.parent.iterdir()), ["join.py", "team.json"])
+        from agent_huddle.discovery import _NO_HARD_LINKS
+        self.assertEqual(_NO_HARD_LINKS, bootstrap.NO_HARD_LINKS)  # Two copies: bootstrap cannot import the package.
 
     def test_a_claude_code_path_that_cannot_be_examined_is_named_as_the_cause_on_every_python(self):
         # From Python 3.14 Path.exists() and is_*() answer False for any OSError, so an entry that cannot be examined

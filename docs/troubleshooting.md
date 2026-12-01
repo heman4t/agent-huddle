@@ -150,13 +150,22 @@ it), which never replaces a file and never leaves part of one. A run killed at t
 file behind, after the link a second name for the same file that `git add -A` would pick up. Bootstrap removes only
 the temporary file its own run made, since another bind may be writing one beside the same file. Instead, the next
 bind lists each one it finds in `leftover_files`, with a `leftover_note`: delete them once no bind is running.
-A folder on a file system without hard links (some network shares, FAT and
-exFAT drives) cannot publish that way. There the optional Claude Code copy is not written, `claude_skill_note`
-says why, and the binding goes on; copy `.agents/skills/agent-huddle/SKILL.md` into
-`.claude/skills/agent-huddle/` yourself if you want it. The other files are created in place instead, which
-never replaces a file either, but a run killed while it writes one leaves it partial, and the next run stops with
-`workspace binding collision` for it: inspect and preserve any user content before removing a confirmed partial
-generated file, then run bootstrap again.
+A folder on a file system without hard links (some network shares, FAT and exFAT drives) cannot publish that way.
+On a first bind there, `team-bind` creates `.agent-huddle/team.json` in place instead, and bootstrap every other
+new file but one; creating a file in place never replaces a file either. The one is the optional Claude Code copy:
+it is not written, `claude_skill_note` says why, and the binding completes with exit 0. Copy
+`.agents/skills/agent-huddle/SKILL.md` into `.claude/skills/agent-huddle/` yourself if you want it. A rebind there
+leaves `team.json` and each file already bound as it is, replaces a launcher that an earlier version or install
+directory wrote whole and by rename (which needs no hard link), creates any missing file in place as a first bind
+does, and skips a missing Claude Code copy again with its note. A run killed while it creates a file in place
+leaves part of it, and the next run stops on it: with `invalid workspace team descriptor PATH: ...` for
+`team.json` (as `team-info` and every join do) and with `workspace binding collision` for any other file. Inspect
+and preserve any user content before removing a confirmed partial generated file, then run bootstrap again.
+
+**`invalid workspace team descriptor PATH: ...`.** The binding at PATH, `.agent-huddle/team.json`, is not a
+complete descriptor: empty or cut short by a bind killed while it created the file in place (see above), or
+edited by hand. Nothing joins or binds through it, and nothing rewrites it. Inspect and preserve any user content
+before removing a confirmed partial generated file, then bind again.
 
 **`a different team binding already exists here; refusing to overwrite it`.** The project is bound to another
 mailbox or project. To move it, delete `.agent-huddle/team.json` after every chat has left, then bind again.

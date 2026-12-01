@@ -453,7 +453,8 @@ def collision(path):
 # What os.link raises where the file system has no hard links, rather than a failed write: EPERM (Linux), ENOTSUP
 # (macOS), EOPNOTSUPP (network and FUSE mounts), EMLINK (one name per file), ENOSYS (no link operation). The source
 # is the staged file this run just made in the same folder, so here they cannot mean a directory, another owner's
-# file or another device. Windows publishes by rename and never needs this.
+# file or another device. Windows publishes by rename and never needs this. discovery.py keeps an identical copy,
+# _NO_HARD_LINKS, for team-bind's team.json: keep the two the same.
 NO_HARD_LINKS = frozenset(getattr(errno, name) for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EMLINK", "ENOSYS")
                           if hasattr(errno, name))
 

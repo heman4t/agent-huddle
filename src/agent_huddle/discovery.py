@@ -1,6 +1,7 @@
 """Local, read-only discovery of an explicitly bound workspace; no global registry."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -22,6 +23,10 @@ _MAX_POINTER = 4096
 _MAX_CONFIG = 64 * 1024
 _HEADER = re.compile(r'\[([A-Za-z0-9.-]+)(\s+"(?:[^"\\]|\\.)*")?\][ \t]*(?:[#;].*)?')
 _BARE = re.compile(r"bare(?:[ \t]*=[ \t]*(true|yes|on|1|false|no|off|0))?[ \t]*(?:[#;].*)?", re.I | re.A)
+# What os.link raises where the file system has no hard links. The same set as NO_HARD_LINKS in bootstrap.py, which
+# explains each errno; keep the two copies identical (bootstrap cannot import this package).
+_NO_HARD_LINKS = frozenset(getattr(errno, name) for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EMLINK", "ENOSYS")
+                           if hasattr(errno, name))
 
 
 def _mode(path: Path, follow: bool = False) -> int:
@@ -252,9 +257,12 @@ def _read(team_file: Path) -> dict:
         raise ProtocolError("workspace descriptor exceeds 64 KiB")
     if nesting(data) > MAX_NESTING:
         raise ProtocolError("workspace descriptor is nested too deeply")
-    obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+    try:  # Named, as a bind killed while it created team.json in place (no hard links) leaves part of one.
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+    except ValueError as error:
+        raise ProtocolError(f"invalid workspace team descriptor {team_file}: {error}") from error
     if not isinstance(obj, dict) or set(obj) != _KEYS or type(obj["version"]) != int or obj["version"] != 1:
-        raise ProtocolError("invalid workspace team descriptor: expected version 1 and its exact fields")
+        raise ProtocolError(f"invalid workspace team descriptor {team_file}: expected version 1 and its exact fields")
     return obj
 
 
@@ -375,7 +383,8 @@ def workspace_root(workspace: Path) -> Path:
 
 
 def bind(workspace: Path, root: Path, project: str, default_channel: str | None, aliases: dict[str, str]) -> dict:
-    """Publish a complete descriptor once; concurrent binders cannot overwrite it."""
+    """Publish a complete descriptor once (without hard links, one a killed run may leave partial); concurrent binders
+    cannot overwrite it."""
     directory = workspace_root(workspace)
     team_file = directory / _TEAM
     actual = _plain(root)
@@ -403,10 +412,24 @@ def bind(workspace: Path, root: Path, project: str, default_channel: str | None,
             out.write(payload)
             out.flush()
             os.fsync(out.fileno())
-        try:
-            os.link(name, team_file)
+        try:  # os.link, or os.rename on Windows, as bootstrap's publish_new(): neither ever replaces a file.
+            (os.rename if os.name == "nt" else os.link)(name, team_file)
+            return resolved
         except FileExistsError:
             return existing()
+        except OSError as error:
+            if os.name == "nt" or error.errno not in _NO_HARD_LINKS:
+                raise
     finally:
         Path(name).unlink(missing_ok=True)
+    # No hard links (some network shares, FAT, exFAT): create it exclusively, never over a file. A run killed while it
+    # writes leaves part of one, which the next discover() or bind() reports as an invalid descriptor by its path.
+    try:
+        fd = os.open(team_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    except FileExistsError:
+        return existing()
+    with os.fdopen(fd, "wb") as out:
+        out.write(payload)
+        out.flush()
+        os.fsync(out.fileno())
     return resolved

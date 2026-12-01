@@ -199,7 +199,9 @@ project, an optional default channel and provider aliases. `--alias codex=review
 bound, a symlink in the path is refused, and a different existing binding is never overwritten. The folder
 bound is the first, from DIR upward, that holds `.agent-huddle/team.json`, the launcher `.agent-huddle/join.py`
 or `.git`; without one, DIR itself. `bootstrap.py --bind-workspace` runs this for you and adds the launcher and
-the skill.
+the skill. On a file system without hard links (some network shares, FAT and exFAT drives) `team.json` is created
+in place, still never over a file; a run killed while it writes leaves part of one, which later binds, `team-info`
+and joins refuse as `invalid workspace team descriptor PATH` (see [troubleshooting.md](troubleshooting.md)).
 
 ### `agent-huddle team-info`
 

@@ -1,7 +1,8 @@
 """Workspace discovery tests use independent synthetic projects and disposable mail."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -281,6 +282,80 @@ class DiscoveryTests(unittest.TestCase):
         before = self.marker.read_bytes()
         self.assertEqual(select(winner),winner)
         self.assertEqual(self.marker.read_bytes(),before)
+
+    @unittest.skipIf(os.name == 'nt', 'Windows publishes by rename, which needs no hard link')
+    def test_without_hard_links_a_first_bind_creates_the_descriptor_in_place_never_over_a_file(self):
+        # Some network shares, FAT and exFAT refuse os.link. team-bind then creates team.json exclusively, whole and
+        # 0600; a binding the owner saves there just before is kept byte for byte and refused as a different one.
+        from agent_huddle.cli import entrypoint
+        self.bind()
+        linked = self.marker.read_bytes()
+        theirs = json.dumps({'version': 1, 'root': '.mail', 'project': 'demo', 'default_channel': None,
+                             'aliases': {}}).encode()
+        argv = ['agent-huddle', '--root', str(self.mail), 'team-bind', '--workspace', str(self.sub),
+                '--project', 'demo', '--default-channel', 'build', '--alias', 'codex=planner']
+        for code, saved in ((errno.ENOTSUP, None), (errno.EPERM, None), (errno.ENOTSUP, theirs), (errno.EIO, None)):
+            with self.subTest(errno=errno.errorcode[code], saved=saved is not None):
+                shutil.rmtree(self.marker.parent)
+
+                def refused(source, destination, *args, code=code, saved=saved, **kwargs):
+                    if saved is not None:  # The owner saves a binding of their own just before publication.
+                        Path(destination).write_bytes(saved)
+                    raise OSError(code, os.strerror(code))
+
+                with patch('agent_huddle.discovery.os.link', refused), patch('sys.argv', argv), \
+                        redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    status = entrypoint()
+                if code == errno.EIO:  # Any other failure is not a missing hard link: it stops, and nothing is left.
+                    self.assertEqual(status, 2)
+                    self.assertEqual(json.loads(err.getvalue()), {'error': str(OSError(code, os.strerror(code)))})
+                    self.assertEqual(list(self.marker.parent.iterdir()), [])
+                    continue
+                self.assertEqual(sorted(path.name for path in self.marker.parent.iterdir()), ['team.json'])
+                if saved is not None:
+                    self.assertEqual(status, 2)
+                    self.assertIn('a different team binding already exists here', json.loads(err.getvalue())['error'])
+                    self.assertEqual(self.marker.read_bytes(), saved)
+                    continue
+                self.assertEqual(status, 0, err.getvalue())
+                self.assertEqual(self.marker.read_bytes(), linked)
+                self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(out.getvalue()), self.discover())
+
+    @unittest.skipIf(os.name == 'nt', 'Windows publishes by rename, which needs no hard link')
+    def test_a_descriptor_a_killed_run_left_partial_is_reported_as_invalid_by_its_path(self):
+        # Created in place where there are no hard links, team.json is partial when the run is killed while it writes.
+        # The next discovery or bind stops on it, names it, and leaves it as it is.
+        self.bind()
+        complete = self.marker.read_bytes()
+        self.marker.unlink()
+        fdopen = os.fdopen
+
+        class Killed(io.BufferedWriter):
+            def write(self, data):
+                super().write(data[:len(data) // 2])
+                self.flush()
+                raise KeyboardInterrupt
+
+        def opened(fd, mode):  # The staged copy is written whole; the descriptor created in place is killed.
+            in_place = os.path.lexists(self.marker) and os.path.samestat(os.fstat(fd), os.stat(self.marker))
+            return Killed(io.FileIO(fd, 'w')) if in_place else fdopen(fd, mode)
+
+        with patch('agent_huddle.discovery.os.link', side_effect=OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))), \
+                patch('agent_huddle.discovery.os.fdopen', opened), self.assertRaises(KeyboardInterrupt):
+            self.bind()
+        self.assertEqual(sorted(path.name for path in self.marker.parent.iterdir()), ['team.json'])
+        partial = self.marker.read_bytes()
+        self.assertEqual(partial, complete[:len(complete) // 2])
+        for left in (partial, b''):  # b'': killed before it wrote anything
+            self.marker.write_bytes(left)
+            for step in (self.discover, self.bind):
+                with self.subTest(size=len(left), step=step.__name__):
+                    with self.assertRaises(ValueError) as raised:
+                        step()
+                    self.assertTrue(str(raised.exception).startswith(
+                        f'invalid workspace team descriptor {self.marker}: '), raised.exception)
+                    self.assertEqual(self.marker.read_bytes(), left)
 
     def test_unknown_worktree_and_duplicate_key_descriptor_are_rejected(self):
         with self.assertRaisesRegex(ValueError,'bind'):
