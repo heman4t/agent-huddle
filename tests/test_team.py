@@ -179,6 +179,18 @@ class FoundationTests(TeamCase):
         self.assertIn("unknown key", info["foundation"]["error"])
         self.assertEqual(self.mailbox_files(), before)
 
+    def test_a_brief_that_is_not_an_object_is_invalid_not_absent(self):
+        self.bind()
+        path = self.brief()
+        for raw in ("null", "[]", "0", '"text"'):  # null too: an existing file is never a missing one
+            with self.subTest(raw):
+                path.write_text(raw)
+                run = self.cli("team-info")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                found = json.loads(run.stdout)["foundation"]
+                self.assertEqual(found, {**ABSENT, "status": "invalid", "notice": NOTICE,
+                                         "error": "brief file must be an object"})
+
     def test_team_info_works_before_the_mailbox_database_exists(self):
         registration = self.bind()
         brief = self.brief()

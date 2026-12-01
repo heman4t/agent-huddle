@@ -25,6 +25,7 @@ _MAX_CHANNELS = 64
 _MAX_ITEMS = 32
 _MAX_TEXT = 2000
 _MAX_NAME = 200
+_ABSENT = object()  # _load's answer for no brief file: None is what a file holding the JSON null parses to
 
 
 def brief_directory(registration: dict) -> Path | None:
@@ -97,7 +98,7 @@ def _relative(value, name) -> tuple[str, ...]:
 
 
 def _load(directory: Path):
-    """The brief's parsed JSON, or None when this workspace has none."""
+    """The brief's parsed JSON, or _ABSENT when this workspace has none."""
     path = directory / BRIEF
     chain = (path.parent.parent, path.parent, path)
     for part in chain:  # _mode, not Path.exists/is_*: from Python 3.14 they answer False to every OSError
@@ -105,7 +106,7 @@ def _load(directory: Path):
         if stat.S_ISLNK(mode):
             raise ProtocolError("symlink in the brief path: " + part.relative_to(directory).as_posix())
     if not mode:
-        return None
+        return _ABSENT
     # The rule discovery applies to team.json: another account must not be able to plant or edit it.
     for part in chain:
         if not _private(part):
@@ -190,7 +191,7 @@ def foundation(directory: Path | None, agents, allowed=None) -> dict:
         return found
     try:
         obj = _load(directory)
-        if obj is None:
+        if obj is _ABSENT:
             return found
         brief = _validate(obj, directory, agents)
         brief["channels"] = [c for c in brief["channels"] if allowed is None or c["name"] in allowed]
