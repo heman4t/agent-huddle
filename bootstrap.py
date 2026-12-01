@@ -503,7 +503,12 @@ def publish_new(path, data, required=True):
     that os.link, or on Windows os.rename, then names path. Neither ever replaces a file, so a run killed at any moment
     leaves no file at path. Never os.replace: it would discard a file the owner saved there in that instant. Without
     hard links a required file is created exclusively, never over a file either, but a run killed while it writes, or
-    a write that fails (a full disk, EIO), leaves a partial one that the next bind reports as a collision."""
+    a write that fails (a full disk, EIO), leaves at path part of it or none, and after a failed write, flush or fsync
+    perhaps all of it, so that it looks complete. The next bind refuses a partial launcher or skill as a collision.
+    Not so a partial AGENTS.md, CLAUDE.md or GEMINI.md without the complete opening marker: preflight() takes it as the
+    owner's text and the guidance is appended after it, so a CLAUDE.md cut short before its @AGENTS.md line ends
+    without that import, and Claude Code stops loading AGENTS.md. One holding the opening marker but not the whole
+    block is refused as a collision."""
     fd, staged = stage(path)
     try:
         with os.fdopen(fd, "wb") as stream:

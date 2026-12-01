@@ -187,16 +187,25 @@ it is not written, `claude_skill_note` says why, and the binding completes with 
 leaves `team.json` and each file already bound as it is, replaces a launcher that an earlier version or install
 directory wrote whole and by rename (which needs no hard link), creates any missing file in place as a first bind
 does, and skips a missing Claude Code copy again with its note. A run killed while it creates a file in place, or
-a write there that fails (a full drive, an I/O error), leaves part of it, and the next run stops on it: with
-`invalid workspace team descriptor PATH: ...` for `team.json` (as `team-info` and every join do) and with
-`workspace binding collision` for any other file. Inspect and preserve any user content before removing a
-confirmed partial generated file, then run bootstrap again.
+a write there that fails (a full drive, an I/O error), leaves part of it or none; after a failed write, flush or
+fsync the file may even look complete. The next run stops on a partial `team.json` with `invalid workspace team
+descriptor PATH: ...` (as `team-info` and every join do), and on a partial launcher or project skill with
+`workspace binding collision`. An instructions file is the exception: the next run takes an `AGENTS.md`,
+`CLAUDE.md` or `GEMINI.md` that lacks the complete opening marker `<!-- agent-huddle:workspace-join:start -->` as
+your own text and appends the guidance after it. A `CLAUDE.md` left empty, or cut short before its `@AGENTS.md`
+line (such as `@AGEN`), then ends without that import, and Claude Code stops loading `AGENTS.md`. One that holds
+the opening marker but not the whole marked block is refused as a collision. So before you bind again, inspect
+each file a killed or failed bind created and preserve any user content: delete the file if it holds only part of
+what bootstrap writes, then run bootstrap again. If a rerun already appended the guidance to such a `CLAUDE.md`,
+put the line `@AGENTS.md` in place of the fragment.
 
 **`PATH was created but not completely written ([Errno N] ...); inspect it, ...`.** On a file system without hard
 links a bind created PATH in place, and writing it then failed, for example `[Errno 28] No space left on device`
-on a full drive. The part written, or nothing, is at PATH. The bind removes nothing, since another program may
-have written there after any check it could make. Free the space or fix the drive, inspect PATH and preserve any
-user content, delete it if it is only the partial generated file, then bind again.
+on a full drive. The part written, or nothing, is at PATH, and it may even look complete, as when only the fsync
+failed. The bind removes nothing, since another program may have written there after any check it could make. Free
+the space or fix the drive. Before you bind again, inspect PATH and preserve any user content, and delete it if it
+holds only part of what bootstrap writes: a rerun can take a partial `AGENTS.md`, `CLAUDE.md` or `GEMINI.md` as
+your own text (see above).
 
 **`invalid workspace team descriptor PATH: ...`.** The binding at PATH, `.agent-huddle/team.json`, is not a
 complete descriptor: empty or cut short by a bind killed while it created the file in place, or whose write there

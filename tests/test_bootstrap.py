@@ -1397,6 +1397,82 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual((repo / ".agents/skills/agent-huddle/SKILL.md").read_bytes(), bootstrap.BOUND_SKILL)
         self.assertEqual(json.loads(out)["workspace_binding"]["launcher"], str(launcher))
 
+    @unittest.skipIf(os.name == "nt", "Windows publishes by rename, which needs no hard link")
+    def test_without_hard_links_a_failed_fsync_leaves_a_whole_file_that_a_rerun_keeps(self):
+        # The write can fail after every byte reached the file, so the file the error names may look complete.
+        bootstrap = self.module()
+        relative, data, publish_file = self.publications(bootstrap)[0][1:]  # The launcher.
+        repo = self.work / "failed fsync"
+        repo.mkdir()
+        target, real_fsync = repo / relative, os.fsync
+        no_links = patch.object(bootstrap.os, "link", side_effect=OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP)))
+
+        def fsync(fd):  # Only the file created in place fails; the staged copy is fsynced before the link.
+            if os.path.lexists(target) and os.path.samestat(os.fstat(fd), os.stat(target)):
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_fsync(fd)
+
+        with no_links, patch.object(bootstrap.os, "fsync", fsync), self.assertRaises(bootstrap.SetupError) as raised:
+            publish_file(repo)
+        self.assertTrue(str(raised.exception).startswith(f"{target} was created but not completely written ([Errno "
+                                                         f"{errno.EIO}]"), raised.exception)
+        self.assertEqual(target.read_bytes(), data)
+        with no_links:
+            self.assertIsNone(publish_file(repo))
+        self.assertEqual(target.read_bytes(), data)
+
+    def test_a_partial_instructions_file_is_the_owners_text_to_a_rerun_unless_it_holds_the_opening_marker(self):
+        # A bind killed while it creates an instructions file in place, or whose write there fails, leaves part of it.
+        # preflight() takes AGENTS.md, CLAUDE.md or GEMINI.md without the complete opening marker as the owner's text,
+        # so a rerun appends the guidance after the fragment, and a CLAUDE.md cut short before its import ends without
+        # it. One holding the opening marker but not the whole block is refused. docs/troubleshooting.md says so.
+        bootstrap = self.module()
+        guidance, created = bootstrap.GUIDANCE, b"@AGENTS.md\n"  # What a bind creates as AGENTS.md, and as CLAUDE.md.
+        repo = self.work / "partial instructions"
+        repo.mkdir()
+        for relative, data in (("AGENTS.md", guidance), ("GEMINI.md", guidance), ("CLAUDE.md", created)):
+            path = repo / relative
+            for end in range(len(data)):  # Every part of the file as a bind creates it.
+                part = data[:end]
+                with self.subTest(file=relative, part=part):
+                    path.write_bytes(part)
+                    if bootstrap.BEGIN_GUIDANCE in part:
+                        with self.assertRaises(bootstrap.SetupError) as raised:
+                            bootstrap.publish_workspace_file(repo, relative, guidance, guidance=True)
+                        self.assertEqual(str(raised.exception), str(bootstrap.collision(path)))
+                        self.assertEqual(path.read_bytes(), part)
+                    elif part.strip() == bootstrap.CLAUDE_IMPORT:  # "@AGENTS.md" without its newline imports.
+                        bootstrap.publish_workspace_file(repo, relative, guidance, guidance=True)
+                        self.assertEqual(path.read_bytes(), part)
+                    else:
+                        bootstrap.publish_workspace_file(repo, relative, guidance, guidance=True)
+                        self.assertEqual(path.read_bytes(), part + (b"\n\n" if part else b"") + guidance)
+
+        # Through a rerun: CLAUDE.md as a failed in-place write leaves it (half of "@AGENTS.md\n"), or empty.
+        for part in (b"@AGEN", b""):
+            with self.subTest(claude=part):
+                repo = self.work / f"partial claude {len(part)}"
+                repo.mkdir()
+                self.git("init", "-q", str(repo))
+                (repo / "CLAUDE.md").write_bytes(part)
+                self.call("--bind-workspace", str(repo), "--add-agent-guidance")
+                claude = (repo / "CLAUDE.md").read_bytes()
+                self.assertEqual(claude, part + (b"\n\n" if part else b"") + guidance)
+                self.assertNotIn(bootstrap.CLAUDE_IMPORT, [line.strip() for line in claude.split(b"\n")])
+                # The documented repair: the line @AGENTS.md in place of the fragment, which a rebind keeps.
+                (repo / "CLAUDE.md").write_bytes(created + claude[len(part):])
+                self.call("--bind-workspace", str(repo), "--add-agent-guidance")
+                self.assertEqual((repo / "CLAUDE.md").read_bytes(), created + claude[len(part):])
+        # A file holding only the opening marker stops the bind before anything in the project is written.
+        repo = self.work / "opening marker only"
+        repo.mkdir()
+        self.git("init", "-q", str(repo))
+        (repo / "AGENTS.md").write_bytes(bootstrap.BEGIN_GUIDANCE)
+        error = self.call("--bind-workspace", str(repo), "--add-agent-guidance", ok=False)["error"]
+        self.assertEqual(error, str(bootstrap.collision(repo.resolve() / "AGENTS.md")))
+        self.assertEqual((repo / "AGENTS.md").read_bytes(), bootstrap.BEGIN_GUIDANCE)
+        self.assertEqual(sorted(path.name for path in repo.iterdir()), [".git", "AGENTS.md"])
+
     def test_a_claude_code_path_that_cannot_be_examined_is_named_as_the_cause_on_every_python(self):
         # From Python 3.14 Path.exists() and is_*() answer False for any OSError, so an entry that cannot be examined
         # would pass for a missing one: the note would name a later failure, or the copy would be written over it.
