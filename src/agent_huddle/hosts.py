@@ -5,6 +5,7 @@ Host settings, MCP configuration and mailboxes are never opened; registration is
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -25,6 +26,10 @@ STAGING = ".agent-huddle-staging-"
 # stays under it. Never STAGING: leftovers are deleted, and this may be the owner's edit.
 KEPT = ".agent-huddle-kept-"
 UNRELATED = "refuse: an unrelated skill of the same name is there"
+# What link(2) says where the file system makes no hard links: EPERM on Linux (FAT, for one), ENOTSUP on macOS (FAT,
+# exFAT, SMB), EOPNOTSUPP from some network file systems, EMLINK where a file may have only one name. A placement
+# there could only rename over SKILL.md, which may discard a file saved meanwhile, so the location is refused instead.
+NO_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK}
 
 # The single source of the skill text; plugins/agent-huddle/skills/agent-huddle/SKILL.md is a byte-identical copy.
 SKILL = b"""---
@@ -300,23 +305,54 @@ def _uninstall_action(home, skills):
         return f"fail: {error}"
 
 
+def _place(source, target):
+    """Give the file at `source` the name `target`, never over a file there: FileExistsError if one is. A hard link
+    keeps the source name; Windows has os.rename, which never replaces there, and the source name goes."""
+    if os.name == "nt":
+        os.rename(source, target)
+    else:
+        os.link(source, target)
+
+
 def _restore(aside, file):
-    """Put a copy taken aside back, never over a file saved there meanwhile; where the copy is now."""
+    """Put a copy taken aside back, never over a file saved there meanwhile; where the copy is now. One that cannot go
+    back stays aside, and the error names it."""
     try:
-        os.link(aside, file)
+        _place(aside, file)
     except FileExistsError:
         return aside
-    os.unlink(aside)
+    except OSError as error:
+        raise OSError(f"{file.name} is kept as {aside}: it could not be put back ({error})") from error
+    Path(aside).unlink(missing_ok=True)  # On Windows it moved.
     return file
+
+
+def _linkable(file, staged):
+    """Raise, before the file is touched, where its file system makes no hard links (NO_LINKS): found by giving the
+    staged copy a second name, a leftover that the next run deletes if this one is killed."""
+    probe = file.with_name(f"{STAGING}{secrets.token_hex(8)}")
+    try:
+        os.link(staged, probe)
+    except OSError as error:
+        if error.errno not in NO_LINKS:
+            raise
+        raise OSError(f"{file.parent} is on a file system that makes no hard links ([Errno {error.errno}]"
+                      f" {error.strerror}), so the skill cannot be placed without risking an overwrite; nothing was"
+                      " changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there yourself"
+                      ) from error
+    os.unlink(probe)
 
 
 def _swap(file, digests, staged=None):
     """Remove the file, or with `staged` link that in its place, only while its bytes hash to one of `digests`.
 
     The bytes checked are the ones a single rename took aside, so an edit saved after any earlier check goes back, and
-    a file saved in the place meanwhile is never overwritten. None when done; otherwise where the copy found there is
-    now: the file, or the name it stays under when a new file took its place first.
+    a file saved in the place meanwhile is never overwritten. The copy taken aside goes only once the new one is in
+    place; a placement that fails puts it back, or names where it stays. None when done; otherwise where the copy found
+    there is now: the file, or the name it stays under when a new file took its place first.
     """
+    if staged is not None and os.name != "nt":
+        _linkable(file, staged)
     aside = file.with_name(f"{KEPT}{secrets.token_hex(8)}-{file.name}")
     try:
         os.rename(file, aside)
@@ -330,13 +366,24 @@ def _swap(file, digests, staged=None):
             raise
         if not ours:
             return _restore(aside, file)
-        os.unlink(aside)
+    left = None
     if staged is not None:
         try:
-            os.link(staged, file)
-        except FileExistsError:
-            return file
-    return None
+            _place(staged, file)
+        except FileExistsError:  # Saved there meanwhile: theirs stays.
+            left = file
+        except OSError as error:
+            if aside is not None:
+                try:
+                    back = _restore(aside, file)
+                except OSError as kept:
+                    raise OSError(f"{error}; {kept}") from error
+                if back == aside:  # Saved there meanwhile: theirs stays, and ours, checked unchanged, goes.
+                    os.unlink(aside)
+            raise
+    if aside is not None:  # Checked unchanged, and no longer needed.
+        os.unlink(aside)
+    return left
 
 
 def _left(action, file, left):
@@ -345,22 +392,32 @@ def _left(action, file, left):
 
 
 def _write(home, file, data, digests=None):
-    """Write through a copy staged beside the file: over whatever is there, or with `digests` only as _swap allows."""
-    directory = home
+    """Write through a copy staged beside the file: over whatever is there, or with `digests` only as _swap allows.
+    Directories made for it go again when it fails, so a refused location is left as it was."""
+    directory, made = home, []
     for part in file.parent.relative_to(home).parts:
         directory = directory / part
         if not _is(directory, stat.S_ISDIR):
             directory.mkdir(mode=0o700)
-    fd, staged = tempfile.mkstemp(dir=directory, prefix=STAGING)  # Created 0600.
+            made.append(directory)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        if digests is not None:
-            return _swap(file, digests, staged)
-        os.replace(staged, file)
-        return None
-    finally:
-        Path(staged).unlink(missing_ok=True)
+        fd, staged = tempfile.mkstemp(dir=directory, prefix=STAGING)  # Created 0600.
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            if digests is not None:
+                return _swap(file, digests, staged)
+            os.replace(staged, file)
+            return None
+        finally:
+            Path(staged).unlink(missing_ok=True)
+    except OSError:
+        for directory in reversed(made):  # Only while empty: anything saved there meanwhile keeps its directory.
+            try:
+                directory.rmdir()
+            except OSError:
+                break
+        raise
 
 
 def plan(home: Path, names=None, command: str = "plan") -> dict:

@@ -81,6 +81,13 @@ What the command promises, each pinned by a test:
   back in place and its row says "changed since it was installed"; a file saved there meanwhile is never
   overwritten. If a new `SKILL.md` was saved before an edited copy could go back, the edited copy stays beside it
   as `.agent-huddle-kept-...-SKILL.md`, and the row names it.
+- The new copy is placed with a hard link (on Windows, a rename), which never replaces a file, and the old copy is
+  deleted only after that: a write that fails puts the old copy back, and if that fails too, its `fail:` row names
+  where the old copy is kept. A skills folder on a file system without hard links (FAT, exFAT, some network drives)
+  is refused before `SKILL.md` is touched, since a rename that replaces could discard a file saved at that moment:
+  `fail: FOLDER is on a file system that makes no hard links (...), so the skill cannot be placed without risking
+  an overwrite; nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there
+  yourself`.
 - A location that is refused, cannot be read or cannot be written gets a `fail:` or `refuse:` row; every
   other location is still handled, and the command exits 2. A presence check that cannot read a host's
   directory gives that host `"present": "unknown"` and a `fail:` row. A receipt that cannot be read fails its

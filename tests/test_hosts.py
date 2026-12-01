@@ -1,4 +1,5 @@
 """User-level host skill: a temporary HOME only; never a mailbox, a settings file or an MCP config."""
+import errno
 import hashlib
 import json
 import os
@@ -269,7 +270,7 @@ class HostsTests(unittest.TestCase):
     def test_a_killed_install_leaves_nothing_that_is_refused_later(self):
         self.roots(".claude")
         directory = self.home / CLAUDE
-        for at in (1, 2):  # Killed while replacing SKILL.md, then while replacing its receipt.
+        for at in (1, 2, 3):  # Killed at the hard-link check, while placing SKILL.md, then while replacing its receipt.
             with self.subTest(killed_at=at):
                 self.killed(self.home, at)
                 self.assertEqual(len([path for path in directory.iterdir() if path.name not in ("SKILL.md", hosts.RECEIPT)]), 1)
@@ -397,6 +398,74 @@ class HostsTests(unittest.TestCase):
                 self.assertEqual((skill.read_bytes(), kept.read_bytes()), (new, edit))
                 self.assertFalse(kept.name.startswith(hosts.STAGING))  # Never deleted as a leftover.
                 self.assertEqual(hosts._leftovers(skill.parent), [])
+
+    @unittest.skipIf(os.name == "nt", "Windows places with os.rename, which never replaces, not os.link")
+    def test_a_placement_that_fails_leaves_the_previous_skill_in_place(self):
+        # The new copy is linked in before the old one goes. A link that fails puts the old copy back; one that cannot
+        # go back either is named in the row; a SKILL.md saved meanwhile is never replaced.
+        link, saved, full = os.link, b"Saved there meanwhile.\n", f"[Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}"
+        for case in ("put back", "cannot go back", "saved meanwhile"):
+            with self.subTest(case=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                earlier = self.earlier(skill)
+                before = {path.name: path.read_bytes() for path in skill.parent.iterdir()}
+
+                def failing(source, target, *args, **kwargs):
+                    name = Path(source).name
+                    if Path(target) == skill and (name.startswith(hosts.STAGING) or
+                                                  case == "cannot go back" and name.startswith(hosts.KEPT)):
+                        if case == "saved meanwhile":
+                            skill.write_bytes(saved)
+                        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                    return link(source, target, *args, **kwargs)
+                with mock.patch.object(os, "link", failing):
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                self.assertEqual((result["written"], error), ([], "failed for claude-code; see each host's action"))
+                after = {path.name: path.read_bytes() for path in skill.parent.iterdir()}
+                if case == "cannot go back":
+                    (kept,) = [path for path in skill.parent.iterdir() if path.name.startswith(hosts.KEPT)]
+                    self.assertEqual(self.actions(result), {"claude-code": f"fail: {full}; SKILL.md is kept as {kept}:"
+                                                                           f" it could not be put back ({full})"})
+                    self.assertEqual(after, {hosts.RECEIPT: before[hosts.RECEIPT], kept.name: earlier})
+                else:
+                    self.assertEqual(self.actions(result), {"claude-code": f"fail: {full}"})
+                    self.assertEqual(after, {**before, "SKILL.md": saved} if case == "saved meanwhile" else before)
+
+    @unittest.skipIf(os.name == "nt", "Windows places with os.rename, which never replaces, not os.link")
+    def test_a_file_system_without_hard_links_is_refused_before_anything_is_changed(self):
+        # There a placement could only replace, and might discard a SKILL.md saved meanwhile. The check links the staged
+        # copy to a second name before SKILL.md is touched; the row says what to do instead.
+        planned, other = hosts.plan, b"# a skill its owner saved after the plan\n"
+        for code in sorted({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK}):  # One errno on Linux.
+            for found in ("nothing", "our earlier copy", "a file saved after the plan"):
+                with self.subTest(errno=errno.errorcode[code], found=found):
+                    home = self.home / errno.errorcode[code] / found
+                    skill = home / CLAUDE / "SKILL.md"
+                    (home / ".claude").mkdir(parents=True)
+                    if found == "our earlier copy":
+                        self.earlier(skill)
+                    expected = [self.snapshot()]
+
+                    def save_after_plan(*args):
+                        result = planned(*args)
+                        skill.parent.mkdir(parents=True)
+                        skill.write_bytes(other)
+                        expected[0] = self.snapshot()
+                        return result
+
+                    def refused(*args, **kwargs):
+                        raise OSError(code, os.strerror(code))
+                    with (mock.patch.object(hosts, "plan", save_after_plan if found.startswith("a file") else planned),
+                          mock.patch.object(os, "link", refused)):
+                        result, error = hosts.run(home, "install", ["claude-code"], True)
+                    message = (f"fail: {skill.parent} is on a file system that makes no hard links ([Errno {code}]"
+                               f" {os.strerror(code)}), so the skill cannot be placed without risking an overwrite;"
+                               " nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the"
+                               " release there yourself")
+                    self.assertEqual((self.actions(result), result["written"], error),
+                                     ({"claude-code": message}, [], "failed for claude-code; see each host's action"))
+                    self.assertEqual(self.snapshot(), expected[0])  # No aside, staged or probe file; no new directory.
 
     def test_uninstall_keeps_the_copy_an_unnamed_present_host_reads_now_wherever_the_plan_would_install_it(self):
         # Claude Code and Cursor: one copy, in ~/.claude/skills, serves both.
