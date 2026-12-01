@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import stat
 import tempfile
@@ -25,6 +26,11 @@ STAGING = ".agent-huddle-staging-"
 # Prefix of the name a SKILL.md is taken aside under while its bytes are checked. A changed copy that cannot go back
 # stays under it. Never STAGING: leftovers are deleted, and this may be the owner's edit.
 KEPT = ".agent-huddle-kept-"
+# The whole name _swap gives a copy it takes aside. Only that is one: a backup the owner named, even with the prefix,
+# is never put back, deleted or listed.
+KEPT_NAME = re.compile(re.escape(KEPT) + r"[0-9a-f]{16}-SKILL\.md")
+# What to do with a copy kept aside that cannot go back by itself: putting it back takes a hard link (but on Windows).
+BY_HAND = "move it back as SKILL.md yourself, or delete it"
 UNRELATED = "refuse: an unrelated skill of the same name is there"
 # What link(2) says where the file system makes no hard links: EPERM on Linux (FAT, for one), ENOTSUP on macOS (FAT,
 # exFAT, SMB), EOPNOTSUPP from some network file systems, EMLINK where a file may have only one name. A placement
@@ -269,14 +275,15 @@ def _leftovers(directory):
 
 
 def _aside(directory):
-    """What runs killed after taking SKILL.md aside left here: (the copy to put back, names to drop, copies to name).
+    """The copies of SKILL.md that runs took aside and left here: (the one to put back, names to drop, copies to leave).
 
-    A copy is ours unedited when it is a plain file of this user's whose bytes hash to its receipt's or to SKILL. With
-    SKILL.md gone, a lone such copy goes back and any other is the owner's to judge. Beside SKILL.md, a second name for
-    it or a copy of ours goes: what it held is in place, or a newer file took its place.
+    A run killed after its rename leaves one, and so does a copy that could not go back. A copy is ours unedited when
+    it is a plain file of this user's whose bytes hash to its receipt's or to SKILL. With SKILL.md gone, a lone such
+    copy goes back. Beside SKILL.md, a second name for it or a copy of ours goes: what it held is in place, or a newer
+    file took its place. Any other copy is the owner's to judge.
     """
     kept = sorted(entry for entry in directory.iterdir()
-                  if entry.name.startswith(KEPT)) if _is(directory, stat.S_ISDIR) else []
+                  if KEPT_NAME.fullmatch(entry.name)) if _is(directory, stat.S_ISDIR) else []
     if not kept:
         return None, [], []
     try:
@@ -291,21 +298,52 @@ def _aside(directory):
         if current is not None and os.path.samestat(found, current) or mine and _digest(_head(path)) in known:
             ours.append(path)
     if current is not None:
-        return None, ours, []
+        return None, ours, [path for path in kept if path not in ours]
     return (kept[0], [], []) if ours == kept and len(kept) == 1 else (None, [], kept)
 
 
+def _at(paths):
+    """Where copies of SKILL.md kept aside are, in words that do not guess how they came there."""
+    if len(paths) == 1:
+        return f"a copy of SKILL.md kept aside is at {paths[0]}"
+    return f"copies of SKILL.md kept aside are at {', '.join(map(str, paths))}"
+
+
 def _interrupted(directory, prefix):
-    """The row for a SKILL.md that runs killed after taking it aside left there, or None; `prefix` refuses or keeps."""
+    """The row for a SKILL.md gone with copies kept aside in its place, or None; `prefix` refuses or keeps."""
     back, _, left = _aside(directory)
-    if back is not None:
-        return (f"restore: {back}, kept aside by an interrupted run, goes back as SKILL.md first; then this location"
-                " is decided as usual")
+    if back is not None:  # plan cannot tell whether the file system makes hard links, and must write nothing to learn.
+        links = "" if os.name == "nt" else (  # There it is a rename.
+            f"; putting it back needs hard links: on a file system without them, {BY_HAND}")
+        return f"restore: {_at([back])}; it goes back as SKILL.md first, then this location is decided as usual{links}"
     if len(left) == 1:
-        return (f"{prefix}a copy kept aside by an interrupted run is at {left[0]}; inspect it, then move it back as"
-                " SKILL.md or delete it")
-    return (f"{prefix}copies kept aside by interrupted runs are at {', '.join(map(str, left))}; inspect them, then move"
-            " one back as SKILL.md and delete the others") if left else None
+        return f"{prefix}{_at(left)}; inspect it, then move it back as SKILL.md or delete it"
+    return f"{prefix}{_at(left)}; inspect them, then move one back as SKILL.md and delete the others" if left else None
+
+
+def _named(home, rows, applied=False):
+    """Add to each row the copies kept aside at its location that the run leaves there, unless it names them already.
+
+    Before a row's run acts, that is every copy it would not put back or drop. A location whose copies cannot be listed
+    fails a row that acts, as the run would.
+    """
+    for row in rows:
+        if row["action"].startswith("skip: "):
+            continue
+        file = Path(row["skill_file"])
+        try:
+            if _blocked(home, file.parent.parent.relative_to(home)):
+                continue
+            back, drop, left = _aside(file.parent)
+        except OSError as error:
+            if _acts(row):
+                row["action"] = f"fail: {error}"
+            continue
+        if applied or not _acts(row):
+            left = [*([back] if back else []), *drop, *left]
+        left = [path for path in left if str(path) not in row["action"]]
+        if left:
+            row["action"] += f"; {_at(left)}"
 
 
 def _acts(row):
@@ -392,6 +430,9 @@ def _restore(aside, file):
     except FileExistsError:
         return aside
     except OSError as error:
+        if error.errno in NO_LINKS and os.name != "nt":
+            raise OSError(f"{_at([aside])}; putting it back needs hard links, which this file system does not make"
+                          f" ({error}): {BY_HAND}") from error
         raise OSError(f"{file.name} is kept as {aside}: it could not be put back ({error})") from error
     Path(aside).unlink(missing_ok=True)  # On Windows it moved.
     return file
@@ -510,6 +551,7 @@ def plan(home: Path, names=None, command: str = "plan") -> dict:
                       _unknown(host) if found == "unknown" else "skip: host not present",
             "skill_file": str(home / skills / NAME / "SKILL.md"),
             "location_serves": _readers(skills), "mcp_registration": MCP[host]})
+    _named(home, rows)
     return {"command": command, "applied": False, "hosts": rows, "mcp_note": MCP_NOTE}
 
 
@@ -523,7 +565,8 @@ def install(home: Path, names=None) -> dict:
         file = Path(row["skill_file"])
         if str(file) in failed and _acts(row):
             row["action"] = failed[str(file)]
-        if row["action"] not in ("install", "update"):  # Absent, unknown, refused or unreadable: nothing to write.
+        # Absent, unknown, refused or unreadable: nothing to write. What follows "; " names copies kept aside.
+        if row["action"].split("; ", 1)[0] not in ("install", "update"):
             continue
         if str(file) in outcome:  # Another host's row for this location was already refused or failed.
             row["action"] = outcome[str(file)]
@@ -546,6 +589,7 @@ def install(home: Path, names=None) -> dict:
                 row["action"] = outcome[str(file)] = _left(action, file, left)
                 continue
             written.append(str(file))
+    _named(home, result["hosts"], applied=True)  # A row the run rewrote names them again.
     return {**result, "applied": True, "written": written}
 
 
@@ -599,6 +643,7 @@ def uninstall(home: Path, names=None, remove: bool = False) -> dict:
             except OSError:
                 pass  # The owner's other files stay, and so does their directory.
             removed.append(str(file))
+    _named(home, rows, applied=remove)
     return {"command": "uninstall", "applied": remove, "hosts": rows, "removed": removed}
 
 

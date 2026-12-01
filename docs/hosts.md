@@ -88,13 +88,20 @@ What the command promises, each pinned by a test:
   `fail: FOLDER is on a file system that makes no hard links (...), so the skill cannot be placed without risking
   an overwrite; nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there
   yourself`.
-- A run killed after taking `SKILL.md` aside leaves it as `.agent-huddle-kept-...-SKILL.md`. When that is the only
-  such copy, a plain file of yours, unedited (it matches the receipt, or this release's text), `install --yes` and
-  `uninstall --yes` first put it back, never over a file, and then decide as usual; `plan` says
-  `restore: PATH, kept aside by an interrupted run, goes back as SKILL.md first; ...` and writes nothing. Beside a
-  `SKILL.md`, a second name for it or an unedited copy of ours is deleted. Several copies, an edited one, or one
-  that is not a plain file of yours are left alone, and the row names each: `refuse: a copy kept aside by an
-  interrupted run is at PATH; inspect it, then move it back as SKILL.md or delete it` (`keep: ...` for uninstall).
+- A run killed after taking `SKILL.md` aside, or a copy that could not go back, leaves it as
+  `.agent-huddle-kept-` + 16 lowercase hex digits + `-SKILL.md`. Only that exact name counts: a backup you named
+  yourself, even with that prefix, is never put back, deleted or listed. When `SKILL.md` is gone and such a copy is
+  the only one, a plain file of yours, unedited (it matches the receipt, or this release's text), `install --yes`
+  and `uninstall --yes` first put it back, never over a file, and then decide as usual; `plan` says
+  `restore: a copy of SKILL.md kept aside is at PATH; it goes back as SKILL.md first, ...` and writes nothing.
+  Putting it back takes a hard link, and `plan` cannot tell whether the file system makes them, so its row adds
+  `putting it back needs hard links: on a file system without them, move it back as SKILL.md yourself, or delete
+  it`; there the applied run fails the location with `fail: a copy of SKILL.md kept aside is at PATH; putting it
+  back needs hard links, which this file system does not make (...): move it back as SKILL.md yourself, or delete
+  it`. Beside a `SKILL.md`, a second name for it or an unedited copy of ours is deleted. Every other copy is left
+  alone, and every row for its location names it, in `plan` and when applied: with `SKILL.md` gone, `refuse: a copy
+  of SKILL.md kept aside is at PATH; inspect it, then move it back as SKILL.md or delete it` (`keep: ...` for
+  uninstall); beside one, `; a copy of SKILL.md kept aside is at PATH` after the row's action.
 - A location that is refused, cannot be read or cannot be written gets a `fail:` or `refuse:` row; every
   other location is still handled, and the command exits 2. A presence check that cannot read a host's
   directory gives that host `"present": "unknown"` and a `fail:` row. A receipt that cannot be read fails its
