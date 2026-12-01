@@ -1,11 +1,17 @@
 """MCP over stdio with the standard library only: newline-delimited JSON-RPC 2.0 on stdin and stdout.
 
-The caller passes the tool table; this module owns only the wire. A legacy client opens with `initialize`
-(2025-06-18 or 2025-11-25) and the process keeps the negotiated version. Bad input gets a JSON-RPC error and the
-next line is served. Nothing is written to stderr.
+The caller passes the tool table; this module owns only the wire. It is dual-era, which the 2026-07-28 versioning
+page allows: a legacy client opens with `initialize` (2025-06-18 or 2025-11-25) and the process keeps the negotiated
+version; a modern client (2026-07-28) names the version in every request's `_meta`, may ask `server/discover` first,
+and is served request by request with no handshake. Bad input gets a JSON-RPC error and the next line is served.
+Nothing is written to stderr.
 
-Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle (initialize, version negotiation)
-and https://modelcontextprotocol.io/specification/2025-11-25/basic/transports (stdio framing).
+Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle (initialize, version negotiation),
+https://modelcontextprotocol.io/specification/2025-11-25/basic/transports (stdio framing),
+https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning (per-request version, -32022, dual-era),
+https://modelcontextprotocol.io/specification/2026-07-28/basic/index (`_meta` keys, `resultType`, error codes),
+https://modelcontextprotocol.io/specification/2026-07-28/server/discover and
+https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching (`ttlMs`, `cacheScope`).
 """
 from __future__ import annotations
 
@@ -18,11 +24,21 @@ from typing import Any, BinaryIO
 from . import __version__
 
 LEGACY_VERSIONS = ("2025-11-25", "2025-06-18")  # newest first: the counter-offer for any other requested version
+MODERN_VERSIONS = ("2026-07-28",)
 SERVER_INFO = {"name": "agent-huddle", "version": __version__}
 CAPABILITIES = {"tools": {"listChanged": False}}
 MAX_LINE = 1 << 20  # bytes in one message, newline excluded; a longer line is refused unread
 
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS = -32700, -32600, -32601, -32602
+UNSUPPORTED_VERSION = -32022  # MCP's UnsupportedProtocolVersion (2026-07-28)
+
+# Reserved `_meta` keys. A request carrying the version key is modern; the server stamps its identity on modern results.
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+CLIENT_CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
+# Required on the cacheable results (server/discover, tools/list): immediately stale and never shared, because the
+# tool table and instructions belong to one installation and may change between calls.
+CACHE_HINTS = {"ttlMs": 0, "cacheScope": "private"}
 
 
 class ToolError(Exception):
@@ -100,17 +116,44 @@ class _Server:
         meta = params.get("_meta", {})
         if not isinstance(meta, dict):
             raise RpcError(INVALID_PARAMS, "Invalid params: _meta is an object")
+        if VERSION_KEY in meta:
+            return self.modern(method, params, meta)
         if method == "initialize":
             return self.initialize(params)
         if method == "ping":
             return {}
-        if method not in ("tools/list", "tools/call"):
+        if method not in ("tools/list", "tools/call", "server/discover"):
             raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
-        if self.legacy is None:
-            raise RpcError(INVALID_PARAMS, "Invalid params: send initialize first")
+        if method == "server/discover" or self.legacy is None:
+            # Neither era: no handshake yet and no version in _meta, which a modern request must carry.
+            raise RpcError(INVALID_PARAMS, f"Invalid params: {method} needs {VERSION_KEY} in _meta"
+                           + ("" if method == "server/discover" else ", or initialize first"))
         if method == "tools/list":
             return {"tools": [tool.listing() for tool in self.tools.values()]}
         return self.call(params, meta)
+
+    def modern(self, method: str, params: dict, meta: dict) -> dict:
+        """A 2026-07-28 request, served on its own: it names its version and capabilities, and needs no handshake."""
+        version = meta[VERSION_KEY]
+        if not isinstance(version, str):
+            raise RpcError(INVALID_PARAMS, f"Invalid params: {VERSION_KEY} is a string")
+        if version not in MODERN_VERSIONS:  # Handshake-era versions are negotiated by initialize, never per request.
+            raise RpcError(UNSUPPORTED_VERSION, "Unsupported protocol version",
+                           {"supported": [*MODERN_VERSIONS, *LEGACY_VERSIONS], "requested": version})
+        if not isinstance(meta.get(CLIENT_CAPABILITIES_KEY), dict):
+            raise RpcError(INVALID_PARAMS, f"Invalid params: _meta needs {CLIENT_CAPABILITIES_KEY}")
+        if method == "server/discover":
+            result = {"supportedVersions": [*MODERN_VERSIONS, *LEGACY_VERSIONS], "capabilities": CAPABILITIES}
+            if self.instructions is not None:
+                result["instructions"] = self.instructions
+            result.update(CACHE_HINTS)
+        elif method == "tools/list":
+            result = {"tools": [tool.listing() for tool in self.tools.values()], **CACHE_HINTS}
+        elif method == "tools/call":
+            result = self.call(params, meta)
+        else:  # ping and initialize are not 2026-07-28 methods
+            raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
+        return {"resultType": "complete", **result, "_meta": {SERVER_INFO_KEY: SERVER_INFO}}
 
     def initialize(self, params: dict) -> dict:
         requested = params.get("protocolVersion")

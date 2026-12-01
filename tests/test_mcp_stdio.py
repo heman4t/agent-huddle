@@ -67,6 +67,18 @@ def request(mid, method, params=None):
     return message
 
 
+MODERN_META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+               "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "0"},
+               "io.modelcontextprotocol/clientCapabilities": {}}
+SERVER_STAMP = {"io.modelcontextprotocol/serverInfo": {"name": "agent-huddle", "version": __version__}}
+EVERY_VERSION = ["2026-07-28", "2025-11-25", "2025-06-18"]
+
+
+def modern(mid, method, params=None, meta=MODERN_META):
+    """A 2026-07-28 request: no handshake, the version and capabilities in its own _meta."""
+    return request(mid, method, {**(params or {}), "_meta": dict(meta)})
+
+
 def exchange(*messages, tools=TOOLS, instructions=None):
     """Feed each message as one line (bytes go as they are), until EOF; return the response objects in output order."""
     lines = [m if isinstance(m, bytes) else json.dumps(m).encode() + b"\n" for m in messages]
@@ -242,6 +254,65 @@ class ProtocolErrorTests(unittest.TestCase):
         self.assertEqual(self.answer(b"\n", b"   \r\n", b"\t\n"), [])
 
 
+class ModernEraTests(unittest.TestCase):
+    """2026-07-28: no handshake; each request names its version, and the same process still serves legacy clients."""
+
+    def test_server_discover_lists_every_version_and_marks_the_result_uncacheable(self):
+        [reply] = exchange(modern(1, "server/discover"), instructions="Call huddle_info first.")
+        self.assertEqual(reply["result"], {
+            "resultType": "complete", "supportedVersions": EVERY_VERSION, "capabilities": {"tools": {"listChanged": False}},
+            "instructions": "Call huddle_info first.", "ttlMs": 0, "cacheScope": "private", "_meta": SERVER_STAMP})
+
+    def test_a_modern_tools_list_needs_no_initialize_and_carries_the_cache_hints(self):
+        [reply] = exchange(modern(1, "tools/list"), tools=TOOLS[:1])
+        self.assertEqual(reply["result"], {"resultType": "complete", "tools": [TOOLS[0].listing()], "ttlMs": 0,
+                                           "cacheScope": "private", "_meta": SERVER_STAMP})
+
+    def test_a_modern_tools_call_is_complete_and_its_handler_sees_the_request_meta(self):
+        meta = {**MODERN_META, "threadId": "t-2"}
+        replies = by_id(exchange(modern(1, "tools/call", {"name": "echo", "arguments": {"a": 1}}, meta=meta),
+                                 modern(2, "tools/call", {"name": "refuse"})))
+        called = replies[1]["result"]
+        self.assertEqual((called["resultType"], called["isError"], called["_meta"]), ("complete", False, SERVER_STAMP))
+        self.assertEqual(called["structuredContent"], {"arguments": {"a": 1}, "meta": meta})
+        self.assertNotIn("ttlMs", called)
+        refused = replies[2]["result"]
+        self.assertEqual((refused["resultType"], refused["isError"]), ("complete", True))
+
+    def test_an_unsupported_version_is_minus_32022_naming_the_supported_ones(self):
+        for method in ("server/discover", "tools/list", "tools/call", "no/such-method"):
+            for version in ("1900-01-01", "2025-11-25"):  # a handshake-era version never travels in _meta
+                with self.subTest(method=method, version=version):
+                    meta = {**MODERN_META, "io.modelcontextprotocol/protocolVersion": version}
+                    [reply] = exchange(modern(1, method, {"name": "echo"}, meta=meta))
+                    self.assertEqual(reply["error"], {"code": -32022, "message": "Unsupported protocol version",
+                                                      "data": {"supported": EVERY_VERSION, "requested": version}})
+
+    def test_a_modern_request_without_its_required_meta_is_invalid_params(self):
+        version = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+        metas = [version, {**version, "io.modelcontextprotocol/clientCapabilities": []},
+                 {**MODERN_META, "io.modelcontextprotocol/protocolVersion": 20260728}]
+        replies = exchange(*(modern(n, "tools/list", meta=meta) for n, meta in enumerate(metas)))
+        self.assertEqual([(r["id"], r["error"]["code"]) for r in replies], [(0, -32602), (1, -32602), (2, -32602)])
+
+    def test_server_discover_without_a_version_is_invalid_params_in_either_era(self):
+        replies = exchange(request(1, "server/discover"), initialize("2025-11-25", mid=2), request(3, "server/discover"))
+        self.assertEqual([(r["id"], r.get("error", {}).get("code")) for r in replies], [(1, -32602), (2, None), (3, -32602)])
+
+    def test_ping_and_initialize_are_not_modern_methods(self):
+        replies = exchange(modern(1, "ping"), modern(2, "initialize", initialize("2025-11-25")["params"]))
+        self.assertEqual([(r["id"], r["error"]["code"]) for r in replies], [(1, -32601), (2, -32601)])
+
+    def test_one_process_serves_both_eras_request_by_request(self):
+        replies = by_id(exchange(initialize("2025-06-18"), request(2, "tools/list"), modern(3, "tools/list"),
+                                 request(4, "tools/call", {"name": "echo"}), modern(5, "tools/call", {"name": "echo"}),
+                                 tools=TOOLS[:1]))
+        for legacy in (2, 4):
+            self.assertFalse({"resultType", "ttlMs", "cacheScope", "_meta"} & set(replies[legacy]["result"]))
+        for current in (3, 5):
+            self.assertEqual(replies[current]["result"]["resultType"], "complete")
+
+
 @unittest.skipUnless(HAS_SDK, "install the optional [mcp] SDK extra for the conformance tests")
 class SdkConformanceTests(unittest.TestCase):
     """The official SDK client against this stdlib server, as hosts run it: a child process on stdio."""
@@ -251,10 +322,10 @@ class SdkConformanceTests(unittest.TestCase):
                                        env={"PYTHONPATH": str(SRC), "PYTHONDONTWRITEBYTECODE": "1"})
         return Client(params, mode=mode)
 
-    def test_legacy_mode_negotiates_2025_11_25_and_calls_a_tool(self):
+    def check(self, mode, version):
         async def check():
-            async with self.connect("legacy") as client:
-                self.assertEqual(client.protocol_version, "2025-11-25")
+            async with self.connect(mode) as client:
+                self.assertEqual(client.protocol_version, version)
                 self.assertEqual(client.server_info.name, "agent-huddle")
                 self.assertEqual([t.name for t in (await client.list_tools()).tools], ["echo", "fail"])
                 called = await client.call_tool("echo", {"channel": "work"})
@@ -264,6 +335,12 @@ class SdkConformanceTests(unittest.TestCase):
                 self.assertTrue(failed.is_error)
                 self.assertEqual(failed.content[0].text, "message unavailable")
         asyncio.run(check())
+
+    def test_legacy_mode_negotiates_2025_11_25_and_calls_a_tool(self):
+        self.check("legacy", "2025-11-25")
+
+    def test_auto_mode_probes_server_discover_and_stays_on_2026_07_28(self):
+        self.check("auto", "2026-07-28")
 
 
 if __name__ == "__main__":
