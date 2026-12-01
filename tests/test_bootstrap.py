@@ -177,6 +177,28 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("unowned", self.call(ok=False)["error"])
         self.assertEqual(sorted(p.name for p in self.target.iterdir()), ["unrelated"])
 
+    def test_an_owner_marker_or_runtime_receipt_that_is_not_ours_is_one_refusal_on_every_python(self):
+        # json.loads recurses: before Python 3.12 a deeply nested file raised RecursionError (a traceback, exit 1),
+        # from 3.12 it parsed and was refused. Oversize, malformed or nested too deep, neither file is ours.
+        bootstrap = self.module()
+        foreign = {"deep and oversize": b"[" * 3000 + b"0" + b"]" * 3000, "too deep": b"[" * 2000 + b"0" + b"]" * 2000,
+                   "invalid JSON": b"{", "invalid UTF-8": b'{"package": "\xff"}'}
+        receipt = Path(self.call()["python"]).parents[1] / ".complete.json"
+        digest = hashlib.sha256(self.wheel.read_bytes()).hexdigest()
+        for name, data in {**foreign, "padded": json.dumps({"wheel_sha256": digest}).encode() + b" " * 4096}.items():
+            with self.subTest(receipt=name):
+                receipt.write_bytes(data)
+                self.assertEqual(self.call(ok=False)["error"],
+                                 "installed wheel receipt differs; choose a new --install-dir")
+        for name, data in {**foreign, "padded": json.dumps(bootstrap.OWNER).encode() + b" " * 4096}.items():
+            with self.subTest(marker=name):
+                self.target = self.work / f"marker {name}"
+                self.target.mkdir()
+                (self.target / ".bootstrap-owner.json").write_bytes(data)
+                self.assertEqual(self.call(ok=False)["error"],
+                                 "unowned nonempty install directory; choose a new --install-dir")
+                self.assertEqual((self.target / ".bootstrap-owner.json").read_bytes(), data)
+
     def test_previous_environment_survives_and_modified_new_install_is_refused(self):
         self.target.mkdir()
         (self.target / ".bootstrap-owner.json").write_text('{"package":"agent-huddle","schema":1}')

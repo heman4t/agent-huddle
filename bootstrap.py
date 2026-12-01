@@ -63,6 +63,20 @@ def atomic_json(path, data):
         Path(name).unlink(missing_ok=True)
 
 
+RECEIPT_BYTES = 4096  # far above what this installer writes: OWNER and {"wheel_sha256": ...}
+
+
+def receipt(path):
+    """A receipt as parsed, or None for one this installer did not write: oversize, not UTF-8 JSON, or nested too
+    deep. json.loads recurses, so deep nesting raised RecursionError before Python 3.12 and parsed from it."""
+    with open(path, "rb") as stream:
+        data = stream.read(RECEIPT_BYTES + 1)
+    try:
+        return json.loads(data.decode("utf-8")) if len(data) <= RECEIPT_BYTES else None
+    except (ValueError, RecursionError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        return None
+
+
 def verify_bundle(bundle):
     """Manifest is an integrity check of listed content, not a trust signature."""
     bundle = Path(os.path.realpath(bundle))  # each listed file is resolved below, so the folder they must be in is too
@@ -130,7 +144,7 @@ def installation_lock(target):
     if _mode(lock, follow=True) and running(lock_holder(lock)):
         raise SetupError(f"setup lock exists: {lock}; verify the owner is no longer running before removing it")
     if any(p != lock for p in target.iterdir()) and (
-            not stat.S_ISREG(_mode(marker, follow=True)) or json.loads(marker.read_text(encoding="utf-8")) != OWNER):
+            not stat.S_ISREG(_mode(marker, follow=True)) or receipt(marker) != OWNER):
         raise SetupError("unowned nonempty install directory; choose a new --install-dir")
     if _mode(lock, follow=True):
         discard_stale_lock(lock)
@@ -197,7 +211,7 @@ def verified_environment(env, wheel, digest, reused):
     if not reused:
         run(options + ["-m", "pip", "--isolated", "--disable-pip-version-check", "install",
                        "--no-index", "--no-deps", "--no-cache-dir", "--no-compile", str(wheel)])
-    elif json.loads(installed.read_text(encoding="utf-8")) != {"wheel_sha256": digest}:
+    elif receipt(installed) != {"wheel_sha256": digest}:
         raise SetupError("installed wheel receipt differs; choose a new --install-dir")
     # Compare against the distributed wheel, not the installed RECORD's self-description.
     with ZipFile(wheel) as archive:
