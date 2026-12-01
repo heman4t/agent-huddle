@@ -547,6 +547,10 @@ def publish_workspace_file(workspace, relative, value, *, guidance=False):
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(value)
+                stream.flush()
+                # As in publish_new(): the contents are durable before the public name points at them, for a file
+                # system without ext4's rename-over heuristic (XFS). The directory entry itself is not claimed.
+                os.fsync(stream.fileno())
             if path.read_bytes() != current:
                 raise SetupError(f"workspace binding file changed; rerun: {path}")
             os.replace(staged, path)

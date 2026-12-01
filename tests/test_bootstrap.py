@@ -970,6 +970,31 @@ class BootstrapTests(unittest.TestCase):
                         self.assertEqual(calls[-1], ("fsync", published, len(data)))
                         self.assertEqual((calls[-2][0], calls[-2][2]), (publish, target))
 
+        # An earlier generated launcher (every 0.3/0.4 upgrade, a rebind with a new --install-dir) is replaced by
+        # os.replace, which on XFS and the like can reach the disk before the data: so the same order there.
+        old = self.work / "old runtime" / "envs" / ("0.4.0-" + "0" * 64) / ("Scripts/python.exe" if os.name == "nt"
+                                                                             else "bin/python")
+        relative, data, publish_file = self.publications(bootstrap)[0][1:]
+        target, calls, real_replace = self.work / "durable replaced launcher" / relative, [], os.replace
+        target.parent.mkdir(parents=True)
+        target.write_bytes(launcher_0_4_0(old))
+
+        def fsync(fd):
+            info = os.fstat(fd)
+            calls.append(("fsync", (info.st_dev, info.st_ino), info.st_size))
+            real_fsync(fd)
+
+        def replaced(source, destination, *args, **kwargs):
+            info = os.stat(source)
+            calls.append(("replace", (info.st_dev, info.st_ino), Path(destination)))
+            return real_replace(source, destination, *args, **kwargs)
+
+        with patch.object(bootstrap.os, "fsync", fsync), patch.object(bootstrap.os, "replace", replaced):
+            self.assertIsNone(publish_file(self.work / "durable replaced launcher"))
+        self.assertEqual(target.read_bytes(), data)
+        published = (target.stat().st_dev, target.stat().st_ino)  # The staged file fsynced is the one replace names.
+        self.assertEqual(calls, [("fsync", published, len(data)), ("replace", published, target)])
+
     def test_a_run_stages_under_a_hidden_name_and_removes_only_its_own(self):
         # A run killed before its finally block leaves its staged file beside the target, after the link a second name
         # for the public file. So it is named .NAME.agent-huddle-XXXXXXXX.tmp, which a later bind can recognise. A run
