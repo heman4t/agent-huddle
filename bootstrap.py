@@ -73,9 +73,8 @@ def atomic_json(path, data):
 WRITING = re.compile(r"\.writing-[a-z0-9_]{8}\Z")  # atomic_json's staged name: mkstemp's eight random characters
 
 
-def killed_receipt(path):
-    """A regular file named as atomic_json() stages one. Every release writes in the install directory only under the
-    installation lock, so to a run holding that lock such a file is a receipt a killed run never put in place."""
+def possible_staged_receipt(path):
+    """A plain file with the name format used by atomic_json(). The name cannot establish ownership."""
     return WRITING.fullmatch(path.name) is not None and stat.S_ISREG(_mode(path))
 
 
@@ -159,10 +158,14 @@ def installation_lock(target):
     # _mode, not exists()/is_file(): from Python 3.14 those read an unsearchable directory's entries as absent.
     if _mode(lock, follow=True) and running(lock_holder(lock)):
         raise SetupError(f"setup lock exists: {lock}; verify the owner is no longer running before removing it")
-    # A staged receipt counts for nothing: while a live run's exists, that run holds the lock, which this one cannot
-    # take until the file is gone.
-    if any(p != lock and not killed_receipt(p) for p in target.iterdir()) and (
+    entries = [path for path in target.iterdir() if path != lock]
+    if entries and (
             not stat.S_ISREG(_mode(marker, follow=True)) or receipt(marker) != OWNER):
+        if all(possible_staged_receipt(path) for path in entries):
+            names = ", ".join(str(path) for path in sorted(entries))
+            raise SetupError(f"unowned nonempty install directory: inspect {names}. An interrupted first "
+                             "install may have left temporary files here. Remove only confirmed leftovers and "
+                             "run bootstrap again, or choose a new --install-dir")
         raise SetupError("unowned nonempty install directory; choose a new --install-dir")
     if _mode(lock, follow=True):
         discard_stale_lock(lock)
@@ -173,9 +176,6 @@ def installation_lock(target):
     try:
         with os.fdopen(fd, "w", encoding="ascii") as out:
             out.write(str(os.getpid()))
-        for path in target.iterdir():
-            if killed_receipt(path):  # With the lock held, only a killed run's can be here.
-                path.unlink()
         if not marker.exists():
             atomic_json(marker, OWNER)
         yield

@@ -152,6 +152,12 @@ Huddle never wakes a chat: the other chat sees mail when it reads its inbox or w
 
 ## Setup and the mailbox
 
+**`unowned nonempty install directory: inspect ...`.** The listed files have names bootstrap uses for temporary
+receipts. An interrupted first install can leave such a file before it records ownership of the folder. Other
+programs can use the same names. Bootstrap leaves the files in place. Inspect each file. If you recognize them
+all as leftovers from the interrupted install, remove them and run bootstrap again. Otherwise, keep them and
+choose a new `--install-dir`.
+
 **`setup lock exists: PATH; verify the owner is no longer running before removing it`** or **`another
 bootstrap holds the installation lock`.** Another `bootstrap.py` is running for the same install directory, or
 one was killed. Wait for it; if no bootstrap is running, delete the lock file the message names.

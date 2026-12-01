@@ -803,31 +803,83 @@ class BootstrapTests(unittest.TestCase):
         self.assertTrue(self.call()["self_test_passed"])
         self.assertFalse(lock.exists())
 
-    def test_a_receipt_a_killed_first_run_staged_does_not_make_its_install_directory_foreign(self):
-        # A first run killed between atomic_json's mkstemp and os.replace leaves .writing-XXXXXXXX beside its lock and
-        # no owner marker. atomic_json writes in the install directory only under the lock, so to a run holding the lock
-        # such a file is a killed run's: removed, never counted. On Windows a recorded holder always counts as running,
-        # so there the owner deletes the lock first, as its error says.
+    def check_unowned_staged_files(self, paths):
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
+        error = self.call(ok=False)["error"]
+        for fragment in ("unowned nonempty install directory", "inspect", "new --install-dir"):
+            self.assertIn(fragment, error)
+        positions = []
+        for path in sorted(paths):
+            name = str(path.resolve())
+            self.assertIn(name, error)
+            positions.append(error.index(name))
+        self.assertEqual(positions, sorted(positions))
+        for path in paths:
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before[path])
+        self.assertFalse((self.target / ".bootstrap-owner.json").exists())
+
+    def test_unowned_staged_marker_is_preserved_until_the_owner_removes_it(self):
         finished = subprocess.Popen([sys.executable, "-I", "-c", ""])
         finished.wait()
         for holder in [None] + ([] if os.name == "nt" else [finished.pid]):
             with self.subTest(lock=holder):
                 self.target = self.work / f"killed {holder}"
                 self.target.mkdir()
-                if holder is not None:
-                    (self.target / ".bootstrap.lock").write_text(str(holder), encoding="ascii")
-                (self.target / ".writing-ab_d0f9h").write_text('{\n  "package": "agent-', encoding="utf-8")
+                staged = self.target / ".writing-ab_d0f9h"
+                staged.write_bytes(b'{\n  "package": "agent-')
+                lock = self.target / ".bootstrap.lock"
+                lock.write_text(str(os.getpid()), encoding="ascii")
+                before = entries(self.target)
+                self.assertIn("setup lock exists", self.call(ok=False)["error"])
+                self.assertEqual(entries(self.target), before)
+                if holder is None:
+                    lock.unlink()
+                else:
+                    lock.write_text(str(holder), encoding="ascii")
+                self.check_unowned_staged_files([staged])
+                staged.unlink()
                 self.assertTrue(self.call()["self_test_passed"])
                 self.assertEqual(sorted(p.name for p in self.target.iterdir()),
                                  [".bootstrap-owner.json", "contexts", "envs"])
+
+    def test_unowned_files_named_like_staged_receipts_are_all_named_and_preserved(self):
+        for number in (1, 2):
+            with self.subTest(files=number):
+                self.target = self.work / f"unowned {number}"
+                self.target.mkdir()
+                note = self.target / ".writing-zzzzzzzz"
+                note.write_bytes(b"My own notes.\n")
+                files = [note]
+                if number == 2:
+                    partial = self.target / ".writing-01234567"
+                    partial.write_bytes(b"{\n")
+                    files.append(partial)
+                self.check_unowned_staged_files(files)
+
+    def test_owned_install_preserves_a_file_named_like_a_staged_receipt_on_reuse(self):
+        self.assertFalse(self.call()["environment_reused"])
+        note = self.target / ".writing-abcdefgh"
+        data = b"My own notes.\n"
+        note.write_bytes(data)
+        mtime = note.stat().st_mtime_ns
+        self.assertTrue(self.call()["environment_reused"])
+        self.assertEqual((note.read_bytes(), note.stat().st_mtime_ns), (data, mtime))
+
+    def test_unowned_directory_with_a_lookalike_or_an_unrelated_file_has_the_generic_refusal(self):
+        finished = subprocess.Popen([sys.executable, "-I", "-c", ""])
+        finished.wait()
         lookalikes = [(".writing-x", "file"), (".writing-abcdefghi", "file"), (".writing-ABCDEFGH", "file"),
-                      (".writing-abcdefgh", "folder")] + ([] if os.name == "nt" else [(".writing-01234567", "symlink")])
+                      (".writing-abcdefgh", "folder"), ("notes.txt", "mixed")]
+        if os.name != "nt":
+            lookalikes.append((".writing-01234567", "symlink"))
         for number, (name, kind) in enumerate(lookalikes):
             with self.subTest(lookalike=name, kind=kind):
                 self.target = self.work / f"lookalike {number}"
                 self.target.mkdir()
                 if os.name != "nt":
                     (self.target / ".bootstrap.lock").write_text(str(finished.pid), encoding="ascii")
+                if kind == "mixed":
+                    (self.target / ".writing-01234567").write_bytes(b"{\n")
                 if kind == "folder":
                     (self.target / name).mkdir()
                 elif kind == "symlink":  # to a regular file: the entry itself is examined, not what it names
