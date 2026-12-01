@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import ast
 from contextlib import contextmanager, suppress
+import csv
 import errno
 import hashlib
 import json
@@ -182,6 +183,24 @@ def relocate_scripts(built, spellings, final):
                 script.write_bytes(relocated)
 
 
+def sync_installed(env, packages):
+    """fsync each file the runtime receipt vouches for: those the installed RECORD lists, which pip writes without
+    fsync, and the scripts relocate_scripts rewrote in place. A receipt made durable beside a package file that a power
+    loss emptied makes every rerun refuse the runtime. As in atomic_json(), no directory entry is claimed."""
+    with open(packages / f"agent_huddle-{VERSION}.dist-info" / "RECORD", encoding="utf-8", newline="") as record:
+        files = [packages / row[0] for row in csv.reader(record) if row]
+    scripts = env / ("Scripts" if os.name == "nt" else "bin")
+    files += [script for script in scripts.iterdir() if stat.S_ISREG(_mode(script))]  # relocate_scripts' candidates
+    for file in files:
+        # Nothing is written. POSIX fsync takes a read-only descriptor; Windows' is FlushFileBuffers, which needs write
+        # access, so there the file is opened for writing.
+        fd = os.open(file, os.O_RDWR if os.name == "nt" else os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def check_program(env, reused):
     """Run the agent-huddle program as a notice hook does: it starts the interpreter whose path pip wrote into it, so a
     path that relocation missed stops this run, not a later hook. On Windows the path is in the launcher .exe, which
@@ -216,8 +235,10 @@ def runtime(target, wheel, digest):
         venv.EnvBuilder(with_pip=True).create(created)
         options = verified_environment(created, wheel, digest, False)
         smoke(options + ["-m", "agent_huddle"])
-        prefix = json.loads(run(options + ["-c", "import sys,json; print(json.dumps(sys.prefix))"]))
+        prefix, packages = json.loads(run(options + ["-c", "import sys,sysconfig,json; "
+                                                     "print(json.dumps([sys.prefix,sysconfig.get_path('purelib')]))"]))
         relocate_scripts(created, [created, prefix], env)
+        sync_installed(created, Path(packages))
         atomic_json(created / ".complete.json", {"wheel_sha256": digest})
         os.rename(created, env)
         created = env  # This run's environment now lives at its final name: a failure below removes it.

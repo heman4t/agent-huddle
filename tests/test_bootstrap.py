@@ -1,5 +1,6 @@
 """Offline handoff contract. Build the 0.5.0 wheel before running these tests."""
 import argparse
+import csv
 import errno
 from fnmatch import fnmatchcase
 import hashlib
@@ -1146,6 +1147,47 @@ class BootstrapTests(unittest.TestCase):
                 published = (info.st_dev, info.st_ino)
                 self.assertEqual([call for call in calls if call[1] == published],
                                  [("fsync", published, info.st_size), ("replace", published, receipt.name)])
+
+    def test_every_file_the_runtime_receipt_vouches_for_is_fsynced_before_the_receipt_is_put_in_place(self):
+        # pip writes the package without fsync, and relocate_scripts rewrites the scripts in place. A durable
+        # .complete.json beside a package file a power loss emptied makes every rerun refuse the runtime ("installed
+        # package differs from wheel"). So each file the installed RECORD lists, and each script, is fsynced after
+        # the relocation and before the receipt's os.replace.
+        bootstrap = self.module()
+        calls, real_fsync, real_replace, real_relocate = [], os.fsync, os.replace, bootstrap.relocate_scripts
+
+        def fsync(fd):
+            info = os.fstat(fd)
+            calls.append(("fsync", (info.st_dev, info.st_ino)))
+            real_fsync(fd)
+
+        def replaced(source, destination, *args, **kwargs):
+            calls.append(("replace", Path(destination).name))
+            return real_replace(source, destination, *args, **kwargs)
+
+        def relocated(*args):
+            calls.append(("relocate",))
+            return real_relocate(*args)
+
+        argv = ["bootstrap.py", "--install-dir", str(self.target), "--root", str(self.mail), "--project", "demo",
+                "--agent", "writer", "--agents", "writer", "reader"]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err, \
+                patch.object(bootstrap.os, "fsync", fsync), patch.object(bootstrap.os, "replace", replaced), \
+                patch.object(bootstrap, "relocate_scripts", relocated):
+            self.assertEqual(bootstrap.main(), 0, err.getvalue())
+        (env,) = (self.target / "envs").iterdir()
+        record = next(env.rglob("agent_huddle-0.5.0.dist-info/RECORD"))
+        with open(record, encoding="utf-8", newline="") as stream:
+            files = [record.parents[1] / row[0] for row in csv.reader(stream) if row]
+        scripts = env / ("Scripts" if os.name == "nt" else "bin")
+        files += [path for path in scripts.iterdir() if path.is_file() and not path.is_symlink()]
+        self.assertIn(scripts / ("agent-huddle.exe" if os.name == "nt" else "agent-huddle"), files)
+        start, receipt = calls.index(("relocate",)), calls.index(("replace", ".complete.json"))
+        synced = {call[1] for call in calls[start:receipt] if call[0] == "fsync"}
+        for file in files:
+            with self.subTest(file=os.path.relpath(file, env)):
+                info = os.stat(file)
+                self.assertIn((info.st_dev, info.st_ino), synced)
 
     def test_a_run_stages_under_a_hidden_name_and_removes_only_its_own(self):
         # A run killed before its finally block leaves its staged file beside the target, after the link a second name
