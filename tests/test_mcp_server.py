@@ -139,7 +139,7 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM seats").fetchone(), (0,))
 
     def test_reading_a_message_never_consumes_it(self):
-        # hcom #198: a read marked the message delivered.
+        # hcom #198: a listen whose output went to /dev/null marked unread messages read.
         from agent_huddle.mcp_server import build
         server = build(self.settings)
         self.call(server, "huddle_join")

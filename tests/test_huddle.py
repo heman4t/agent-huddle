@@ -968,7 +968,7 @@ class HuddleTests(unittest.TestCase):
         self.assertEqual([(r["message_id"], r["sender"], r["body"]) for r in rows], [("real", "codex", body)])
 
     def test_reading_a_body_never_consumes_it(self):
-        # hcom #198: reading a message marked it delivered, so a crash after reading lost it.
+        # hcom #198: a listen whose output went to /dev/null marked unread messages read, so they were lost.
         self.send("one")
         before = self.snapshot_rows()
         for _ in range(2):
