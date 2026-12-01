@@ -4,7 +4,11 @@ import io
 import json
 import os
 from pathlib import Path
+import queue
+import signal
+import subprocess
 import sys
+import threading
 import unittest
 
 from agent_huddle import __version__
@@ -19,7 +23,7 @@ except ImportError:
 
 # A server process for the subprocess and SDK tests: the caller's tool table, then a line on stderr once serve returns.
 DRIVER = """
-import sys
+import sys, threading
 from agent_huddle.mcp_stdio import Tool, ToolError, serve
 
 def echo(arguments, meta):
@@ -28,8 +32,13 @@ def echo(arguments, meta):
 def fail(arguments, meta):
     raise ToolError("message unavailable")
 
+def hang(arguments, meta):
+    threading.Event().wait(30)
+    return {}
+
 serve([Tool("echo", "Return the arguments.", {"type": "object"}, echo, {"readOnlyHint": True}),
-       Tool("fail", "Always fails.", {"type": "object"}, fail)],
+       Tool("fail", "Always fails.", {"type": "object"}, fail),
+       Tool("hang", "Wait thirty seconds.", {"type": "object"}, hang)],
       instructions="Test server.")
 sys.stderr.write("served\\n")
 sys.stderr.flush()
@@ -89,6 +98,13 @@ def exchange(*messages, tools=TOOLS, instructions=None):
 
 def by_id(responses):
     return {r["id"]: r for r in responses}
+
+
+def read_line(stream, timeout=5.0):
+    """One line from a child's pipe; queue.Empty after `timeout` seconds instead of blocking the test run."""
+    box = queue.Queue()
+    threading.Thread(target=lambda: box.put(stream.readline()), daemon=True).start()
+    return box.get(timeout=timeout)
 
 
 class LegacyHandshakeTests(unittest.TestCase):
@@ -177,11 +193,12 @@ class ProtocolErrorTests(unittest.TestCase):
     """Bad input gets the JSON-RPC error the spec names, and the line after it is still served."""
 
     def answer(self, *lines):
-        """The replies to `lines` sent after a legacy handshake, checking that a final ping is still answered."""
+        """The replies to `lines` sent after a legacy handshake, checking that a final ping is still answered. Errors
+        come in line order; a tool call's result may come later, since calls run beside the reader."""
         replies = exchange(initialize("2025-11-25", mid="init"), *lines, request("last", "ping"))
         self.assertEqual(replies[0]["id"], "init")
-        self.assertEqual(replies[-1], {"jsonrpc": "2.0", "id": "last", "result": {}})
-        return replies[1:-1]
+        self.assertEqual([r for r in replies if r["id"] == "last"], [{"jsonrpc": "2.0", "id": "last", "result": {}}])
+        return [r for r in replies[1:] if r["id"] != "last"]
 
     def assert_errors(self, replies, expected):
         self.assertEqual([(r["id"], r["error"]["code"]) for r in replies], expected)
@@ -219,9 +236,9 @@ class ProtocolErrorTests(unittest.TestCase):
         at, over = call("at", limit).encode(), call("over", limit + 1).encode()
         self.assertEqual((len(at), len(over)), (limit, limit + 1))
         replies = self.answer(at + b"\n", over + b"\n", b"x" * (3 * limit) + b"\n")
-        self.assertEqual(replies[0]["id"], "at")
-        self.assertEqual(len(replies[0]["result"]["structuredContent"]["arguments"]["pad"]), limit - len(call("at", 0)))
-        self.assert_errors(replies[1:], [(None, -32600)] * 2)
+        [served] = [r for r in replies if r["id"] == "at"]
+        self.assertEqual(len(served["result"]["structuredContent"]["arguments"]["pad"]), limit - len(call("at", 0)))
+        self.assert_errors([r for r in replies if r["id"] != "at"], [(None, -32600)] * 2)
 
     def test_an_over_long_last_line_without_a_newline_is_refused(self):
         replies = exchange(initialize("2025-11-25"), b"{" * ((1 << 20) + 1))
@@ -313,6 +330,48 @@ class ModernEraTests(unittest.TestCase):
             self.assertEqual(replies[current]["result"]["resultType"], "complete")
 
 
+class ShutdownTests(unittest.TestCase):
+    """A host ends a stdio server by closing its stdin, then by SIGTERM; Codex never sends SIGKILL. Each must end the
+    process within a second even while a tool call runs, so an orphaned adapter never keeps holding a seat."""
+
+    def start(self):
+        proc = subprocess.Popen([sys.executable, "-B", "-c", DRIVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env={**os.environ, "PYTHONPATH": str(SRC)})
+        self.addCleanup(self.stop, proc)
+        calls = (initialize("2025-11-25"), request(2, "tools/call", {"name": "hang"}), request(3, "ping"))
+        proc.stdin.write(b"".join(json.dumps(m).encode() + b"\n" for m in calls))
+        proc.stdin.flush()
+        # The ping is answered while the call still runs: the reader is free to see EOF.
+        self.assertEqual([json.loads(read_line(proc.stdout))["id"] for _ in range(2)], [1, 3])
+        return proc
+
+    @staticmethod
+    def stop(proc):
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            stream.close()
+
+    def assert_ends_within_a_second(self, proc):
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            self.fail("the server was still running a second later")
+        self.assertEqual(proc.stderr.read(), b"served\n")  # serve() returned, so the caller's cleanup runs
+
+    def test_stdin_eof_ends_the_server_within_a_second_while_a_call_runs(self):
+        proc = self.start()
+        proc.stdin.close()
+        self.assert_ends_within_a_second(proc)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host ends a process with TerminateProcess")
+    def test_sigterm_ends_the_server_within_a_second_while_a_call_runs(self):
+        proc = self.start()
+        proc.send_signal(signal.SIGTERM)
+        self.assert_ends_within_a_second(proc)
+
+
 @unittest.skipUnless(HAS_SDK, "install the optional [mcp] SDK extra for the conformance tests")
 class SdkConformanceTests(unittest.TestCase):
     """The official SDK client against this stdlib server, as hosts run it: a child process on stdio."""
@@ -327,7 +386,7 @@ class SdkConformanceTests(unittest.TestCase):
             async with self.connect(mode) as client:
                 self.assertEqual(client.protocol_version, version)
                 self.assertEqual(client.server_info.name, "agent-huddle")
-                self.assertEqual([t.name for t in (await client.list_tools()).tools], ["echo", "fail"])
+                self.assertEqual([t.name for t in (await client.list_tools()).tools], ["echo", "fail", "hang"])
                 called = await client.call_tool("echo", {"channel": "work"})
                 self.assertFalse(called.is_error)
                 self.assertEqual(called.structured_content, {"arguments": {"channel": "work"}})

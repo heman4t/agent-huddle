@@ -4,21 +4,30 @@ The caller passes the tool table; this module owns only the wire. It is dual-era
 page allows: a legacy client opens with `initialize` (2025-06-18 or 2025-11-25) and the process keeps the negotiated
 version; a modern client (2026-07-28) names the version in every request's `_meta`, may ask `server/discover` first,
 and is served request by request with no handshake. Bad input gets a JSON-RPC error and the next line is served.
+Each tool call runs on its own thread, so the process ends within a second of stdin EOF or SIGTERM even mid-call.
 Nothing is written to stderr.
 
 Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle (initialize, version negotiation),
 https://modelcontextprotocol.io/specification/2025-11-25/basic/transports (stdio framing),
 https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning (per-request version, -32022, dual-era),
 https://modelcontextprotocol.io/specification/2026-07-28/basic/index (`_meta` keys, `resultType`, error codes),
-https://modelcontextprotocol.io/specification/2026-07-28/server/discover and
-https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching (`ttlMs`, `cacheScope`).
+https://modelcontextprotocol.io/specification/2026-07-28/server/discover,
+https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching (`ttlMs`, `cacheScope`) and
+https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio (shutdown: stdin EOF, then SIGTERM).
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 import json
+import os
+import queue
+import signal
 import sys
+import threading
+import time
 from typing import Any, BinaryIO
 
 from . import __version__
@@ -40,6 +49,10 @@ SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 # tool table and instructions belong to one installation and may change between calls.
 CACHE_HINTS = {"ttlMs": 0, "cacheScope": "private"}
 
+_POLL = 0.1  # seconds between main-thread wake-ups, so a SIGTERM that another thread caught is handled at once
+_GRACE = 0.25  # seconds that running tool calls get to answer once stdin has ended
+_EOF = object()
+
 
 class ToolError(Exception):
     """Raised by a handler for a failure the model should read: its message becomes an `isError` result."""
@@ -51,6 +64,10 @@ class RpcError(Exception):
     def __init__(self, code: int, message: str, data: Any = None):
         super().__init__(message)
         self.code, self.message, self.data = code, message, data
+
+
+class _Terminated(BaseException):
+    """Raised in the main thread by the SIGTERM handler; serve() returns on it. A BaseException, like SystemExit."""
 
 
 @dataclass(frozen=True)
@@ -83,13 +100,32 @@ class _Server:
         self.instructions = instructions
         self.output = output
         self.legacy: str | None = None  # the version `initialize` negotiated
+        self.lock = threading.Lock()  # one writer at a time, so lines never interleave
+        self.closed = False  # set when serve() returns: nothing more goes out
+        self.workers: list[threading.Thread] = []
 
     def write(self, message: dict) -> None:
-        self.output.write(json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n")
-        self.output.flush()
+        data = json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n"
+        with self.lock:
+            if self.closed:
+                return
+            try:
+                self.output.write(data)
+                self.output.flush()
+            except (OSError, ValueError):  # stdout is closed: nobody is listening any more
+                self.closed = True
+
+    def start(self, mid: str | int, job: Callable[[], dict]) -> None:
+        """Run a tool call beside the reader, which stays free to see EOF; it answers when the handler returns."""
+        def run() -> None:
+            self.write({"jsonrpc": "2.0", "id": mid, "result": job()})
+        worker = threading.Thread(target=run, name=f"mcp-call-{mid}", daemon=True)
+        self.workers = [w for w in self.workers if w.is_alive()]
+        self.workers.append(worker)
+        worker.start()
 
     def handle(self, line: bytes) -> dict | None:
-        """One line in; the response to write, or None for a notification."""
+        """One line in; the response to write now, or None for a notification or a tool call that answers later."""
         try:
             message = json.loads(line.decode("utf-8"))
         except (ValueError, RecursionError):  # not UTF-8, not JSON, or nested deeper than the parser goes
@@ -108,11 +144,16 @@ class _Server:
             params = message.get("params", {})
             if not isinstance(params, dict):
                 raise RpcError(INVALID_PARAMS, "Invalid params: params is an object")
-            return {"jsonrpc": "2.0", "id": mid, "result": self.request(method, params)}
+            answer = self.request(method, params)
         except RpcError as error:
             return _error(mid, error.code, error.message, error.data)
+        if callable(answer):
+            self.start(mid, answer)
+            return None
+        return {"jsonrpc": "2.0", "id": mid, "result": answer}
 
-    def request(self, method: str, params: dict) -> dict:
+    def request(self, method: str, params: dict) -> dict | Callable[[], dict]:
+        """The result, or for a valid tools/call the job that computes it."""
         meta = params.get("_meta", {})
         if not isinstance(meta, dict):
             raise RpcError(INVALID_PARAMS, "Invalid params: _meta is an object")
@@ -132,7 +173,7 @@ class _Server:
             return {"tools": [tool.listing() for tool in self.tools.values()]}
         return self.call(params, meta)
 
-    def modern(self, method: str, params: dict, meta: dict) -> dict:
+    def modern(self, method: str, params: dict, meta: dict) -> dict | Callable[[], dict]:
         """A 2026-07-28 request, served on its own: it names its version and capabilities, and needs no handshake."""
         version = meta[VERSION_KEY]
         if not isinstance(version, str):
@@ -150,9 +191,15 @@ class _Server:
         elif method == "tools/list":
             result = {"tools": [tool.listing() for tool in self.tools.values()], **CACHE_HINTS}
         elif method == "tools/call":
-            result = self.call(params, meta)
+            job = self.call(params, meta)
+            return lambda: self.stamped(job())
         else:  # ping and initialize are not 2026-07-28 methods
             raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
+        return self.stamped(result)
+
+    @staticmethod
+    def stamped(result: dict) -> dict:
+        """A modern result: it says it is complete and who answered."""
         return {"resultType": "complete", **result, "_meta": {SERVER_INFO_KEY: SERVER_INFO}}
 
     def initialize(self, params: dict) -> dict:
@@ -165,7 +212,8 @@ class _Server:
             result["instructions"] = self.instructions
         return result
 
-    def call(self, params: dict, meta: dict) -> dict:
+    def call(self, params: dict, meta: dict) -> Callable[[], dict]:
+        """Check a tools/call request now; return the job that runs the handler."""
         name, arguments = params.get("name"), params.get("arguments")
         if not isinstance(name, str):
             raise RpcError(INVALID_PARAMS, "Invalid params: tools/call needs a tool name")
@@ -176,7 +224,7 @@ class _Server:
             arguments = {}  # absent or null: no arguments
         if not isinstance(arguments, dict):
             raise RpcError(INVALID_PARAMS, "Invalid params: arguments is an object")
-        return self.outcome(tool, arguments, meta)
+        return lambda: self.outcome(tool, arguments, meta)
 
     @staticmethod
     def outcome(tool: Tool, arguments: dict, meta: dict) -> dict:
@@ -195,28 +243,94 @@ class _Server:
         return result
 
 
-def _lines(source: BinaryIO) -> Iterator[bytes | None]:
-    """Each line of `source` until EOF, or None in place of a line over MAX_LINE, which is skipped without parsing."""
-    while line := source.readline(MAX_LINE + 1):
-        if len(line) <= MAX_LINE or line.endswith(b"\n"):
-            yield line
-            continue
-        while line and not line.endswith(b"\n"):
-            line = source.readline(MAX_LINE)
+def _lines(read: Callable[[int], bytes]) -> Iterator[bytes | None]:
+    """Each line until `read` returns b"" (EOF), or None in place of a line over MAX_LINE, whose bytes are dropped as
+    they arrive, never parsed or held whole. The last line may lack its newline."""
+    pending, skipping = bytearray(), False
+    while chunk := read(65536):
+        start = 0
+        while (end := chunk.find(b"\n", start)) >= 0:
+            if skipping or len(pending) + end - start > MAX_LINE:
+                yield None
+            else:
+                yield bytes(pending + chunk[start:end + 1])
+            pending.clear()
+            skipping, start = False, end + 1
+        if not skipping:
+            pending += chunk[start:]
+            if len(pending) > MAX_LINE:
+                pending.clear()
+                skipping = True
+    if skipping:
         yield None
+    elif pending:
+        yield bytes(pending)
+
+
+def _read(read: Callable[[int], bytes], lines: queue.Queue) -> None:
+    """The reader thread: every line onto `lines`, then _EOF. A read error ends input as EOF does."""
+    try:
+        for line in _lines(read):
+            lines.put(line)
+    except (OSError, ValueError):
+        pass
+    lines.put(_EOF)
+
+
+def _next(lines: queue.Queue) -> bytes | None | object:
+    while True:
+        try:
+            return lines.get(timeout=_POLL)
+        except queue.Empty:
+            pass  # Only the main thread runs signal handlers, and only between waits like this one.
+
+
+@contextmanager
+def _sigterm_returns() -> Iterator[None]:
+    """While serving, SIGTERM makes serve() return as EOF does, so the caller's cleanup runs. Only the main thread can
+    set a handler; elsewhere (a test embedding serve) SIGTERM keeps its disposition."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def terminate(signum: int, frame: Any) -> None:
+        raise _Terminated
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
 
 
 def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: BinaryIO | None = None,
           stdout: BinaryIO | None = None) -> None:
-    """Answer MCP requests from stdin on stdout until stdin ends."""
-    source = sys.stdin.buffer if stdin is None else stdin
+    """Answer MCP requests from stdin on stdout, then return within a second of stdin EOF or SIGTERM. After EOF,
+    running tool calls get a short grace to answer; any still running then are abandoned unanswered.
+
+    The process's stdin is read through its file descriptor: a thread blocked in sys.stdin's own reader would hold
+    that stream's lock, and interpreter shutdown waits for the lock before it can exit. A given `stdin` (a buffered
+    binary stream, as in tests) is read with read1."""
+    read = partial(os.read, sys.stdin.fileno()) if stdin is None else stdin.read1
     server = _Server(tools, instructions, sys.stdout.buffer if stdout is None else stdout)
-    for line in _lines(source):
-        if line is None:
-            response = _error(None, INVALID_REQUEST, f"Invalid Request: a message is at most {MAX_LINE} bytes")
-        elif line.strip():
-            response = server.handle(line)
-        else:
-            continue  # A blank line carries no message.
-        if response is not None:
-            server.write(response)
+    lines: queue.Queue = queue.Queue(maxsize=16)  # bounded: a client that floods waits for the main thread
+    threading.Thread(target=_read, args=(read, lines), name="mcp-stdin", daemon=True).start()
+    try:
+        with _sigterm_returns():
+            while (line := _next(lines)) is not _EOF:
+                if line is None:
+                    response = _error(None, INVALID_REQUEST, f"Invalid Request: a message is at most {MAX_LINE} bytes")
+                elif line.strip():
+                    response = server.handle(line)
+                else:
+                    continue  # A blank line carries no message.
+                if response is not None:
+                    server.write(response)
+            deadline = time.monotonic() + _GRACE
+            for worker in server.workers:
+                worker.join(max(0.0, deadline - time.monotonic()))
+    except _Terminated:
+        pass
+    finally:
+        with server.lock:
+            server.closed = True
