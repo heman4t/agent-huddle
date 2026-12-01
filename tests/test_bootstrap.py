@@ -1483,11 +1483,11 @@ class BootstrapTests(unittest.TestCase):
                 "            out.write(saved)", f"    raise OSError({code}, os.strerror({code}))",
                 "os.link = link", "runpy.run_module('agent_huddle', run_name='__main__', alter_sys=True)"])
 
-            def patched(argv):
+            def patched(argv, **options):
                 if "team-bind" in argv:
                     at = argv.index("-m")
                     argv = [*argv[:at], "-c", snippet, *argv[at + 2:]]
-                return run(argv)
+                return run(argv, **options)
             return patched
 
         for code, saved in ((errno.ENOTSUP, None), (errno.EPERM, None), (errno.ENOTSUP, owners)):
@@ -1788,7 +1788,8 @@ class BootstrapTests(unittest.TestCase):
                         "--bind-workspace", str(repo)]
                 commands = []
                 with patch.object(sys, "argv", argv), \
-                        patch.object(bootstrap, "run", lambda argv: commands.append(argv) or real(argv)), \
+                        patch.object(bootstrap, "run",
+                                     lambda argv, **options: commands.append(argv) or real(argv, **options)), \
                         redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(bootstrap.main(), 2)
                 self.assertEqual(out.getvalue(), "")
