@@ -581,8 +581,11 @@ def install(home: Path, names=None) -> dict:
             try:
                 # What is replaced must match the receipt now, or be our exact text, whatever the plan saw.
                 recorded = _recorded(file.parent)
-                # The skill first: our exact text without a receipt is completed by a rerun.
-                left = _write(home, file, SKILL, (_digest(SKILL), recorded))
+                # Our exact text (copied by hand, or a run killed before its receipt) needs only the receipt, our own
+                # file to replace: that takes no hard link, so a file system without them converges too. Otherwise
+                # the skill goes first, so a run killed before its receipt leaves what a rerun completes this way.
+                adopt = _is(file, stat.S_ISREG, follow=False) and _head(file) == SKILL
+                left = None if adopt else _write(home, file, SKILL, (_digest(SKILL), recorded))
                 if left is None:
                     receipt = {"package": NAME, "schema": 1, "sha256": _digest(SKILL)}
                     _write(home, file.with_name(RECEIPT), (json.dumps(receipt, indent=2) + "\n").encode("utf-8"))

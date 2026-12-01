@@ -512,6 +512,39 @@ class HostsTests(unittest.TestCase):
                                      ({"claude-code": message}, [], "failed for claude-code; see each host's action"))
                     self.assertEqual(self.snapshot(), expected[0])  # No aside, staged or probe file; no new directory.
 
+    def test_our_exact_text_copied_by_hand_is_adopted_without_a_hard_link(self):
+        # The remedy where hard links are refused is to copy SKILL.md by hand. That copy, with no receipt or one an
+        # earlier release left, needs only the receipt, which is our own file to replace and takes no hard link.
+        digest = hashlib.sha256(hosts.SKILL).hexdigest()
+        receipt = (json.dumps({"package": "agent-huddle", "schema": 1, "sha256": digest}, indent=2) + "\n").encode()
+
+        def refused(*args, **kwargs):
+            raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+        for case in ("no receipt", "an earlier release's receipt"):
+            with self.subTest(case=case):
+                home = self.home / case
+                skill = home / CLAUDE / "SKILL.md"
+                (home / ".claude").mkdir(parents=True)
+                if case != "no receipt":
+                    self.earlier(skill)
+                skill.parent.mkdir(parents=True, exist_ok=True)
+                skill.write_bytes(hosts.SKILL)  # Copied by hand.
+                before, copied = self.snapshot(), os.stat(skill)
+                self.assertEqual(self.actions(hosts.plan(home, ["claude-code"])), {"claude-code": "install"})
+                with mock.patch.object(os, "link", refused):
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                    self.assertEqual((self.actions(result), result["written"], error),
+                                     ({"claude-code": "install"}, [str(skill)], None))
+                    self.assertEqual(skill.with_name(hosts.RECEIPT).read_bytes(), receipt)
+                    self.assertTrue(os.path.samestat(os.stat(skill), copied))  # The owner's copy itself is kept.
+                    after = self.snapshot()
+                    self.assertEqual({key: after[key] for key in after if not key.endswith(hosts.RECEIPT)},
+                                     {key: before[key] for key in before if not key.endswith(hosts.RECEIPT)})
+                    result, error = hosts.run(home, "install", ["claude-code"], True)
+                    self.assertEqual((self.actions(result), result["written"], error),
+                                     ({"claude-code": "unchanged"}, [], None))
+                    self.assertEqual(self.snapshot(), after)
+
     # What a plan to put a copy back adds: that takes a hard link, except on Windows, where it is a rename.
     by_hand = "move it back as SKILL.md yourself, or delete it"
     links = "" if os.name == "nt" else f"; putting it back needs hard links: on a file system without them, {by_hand}"

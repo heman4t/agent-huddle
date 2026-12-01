@@ -91,7 +91,9 @@ What the command promises, each pinned by a test:
   is refused before `SKILL.md` is touched, since a rename that replaces could discard a file saved at that moment:
   `fail: FOLDER is on a file system that makes no hard links (...), so the skill cannot be placed without risking
   an overwrite; nothing was changed: copy plugins/agent-huddle/skills/agent-huddle/SKILL.md from the release there
-  yourself`.
+  yourself`. Do that (over an earlier release's copy too), then run `install --yes` again: a `SKILL.md` that holds
+  exactly this release's text, with no receipt or an earlier one, needs only the receipt, which takes no hard link,
+  so it is written and the row says `install`; the next run says `unchanged`.
 - A run killed after taking `SKILL.md` aside, or a copy that could not go back, leaves it as
   `.agent-huddle-kept-` + 16 lowercase hex digits + `-SKILL.md`. Only that exact name counts: a backup you named
   yourself, even with that prefix, is never put back, deleted or listed. When `SKILL.md` is gone and such a copy is
