@@ -14,8 +14,10 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
 - `bootstrap.py --add-agent-guidance` creates a missing `CLAUDE.md` holding only `@AGENTS.md`, since Claude Code
   reads `AGENTS.md` only without a `CLAUDE.md`. A 0.4.0 `CLAUDE.md` holding only the join block should become
   `@AGENTS.md` by hand. After an interrupted bind, a retry keeps a fragment in `AGENTS.md`, `CLAUDE.md` or
-  `GEMINI.md` as the owner's text and appends the guidance if neither marker is present. This includes a
-  truncated `@AGENTS.md` import. With an opening marker, the complete block and its trailing newline must match.
+  `GEMINI.md` as the owner's text and appends the guidance if neither marker is present. A truncated
+  `@AGENTS.md` import (such as `@AGEN`) then no longer imports `AGENTS.md`: put `@AGENTS.md` back by hand
+  ([troubleshooting](docs/troubleshooting.md#setup-and-the-mailbox)). With an opening marker, the complete block
+  and its trailing newline must match.
 - A mailbox root in a symlink loop is one JSON error with exit 2 on every Python (`capabilities` still answers).
 - Python 3.14: where the commands and `bootstrap.py` look for a file or folder, one that cannot be examined (a
   permission error, a symlink loop) is now an error as on 3.10 to 3.13; 3.14 used to read it as missing. Checks
@@ -38,12 +40,13 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
   inside the project being bound ([upgrading](docs/upgrading.md#an-install-directory-inside-the-project));
   plain installs are unaffected. A file where one of the binding's folders belongs is refused before anything
   is written too. On a case-insensitive file system, `--install-dir` accepts the same folder in another case.
-  Bootstrap runs the installed `agent-huddle --help` on a fresh install and on every reuse. If the command
-  fails on a fresh install, bootstrap removes the new runtime and stops before creating the mailbox. If it fails
-  on reuse, bootstrap preserves the runtime and tells you how to rebuild it at the same path.
-  If an unowned install folder contains only possible first-install staging files (`.writing-XXXXXXXX`)
-  and perhaps a lock, bootstrap still refuses it, but names those files and says to remove only confirmed
-  leftovers; it never deletes them. Such files also stay in an owned install folder.
+  Bootstrap runs the installed `agent-huddle --help` without the caller's `PYTHON*` variables on a fresh install
+  and on every reuse, refusing with `runtime program does not start: PROGRAM --help: ...`: on a fresh install it
+  removes the new runtime and stops before creating the mailbox; on reuse it preserves the runtime and advises
+  deleting it and running bootstrap again to rebuild at the same path. If an unowned install folder contains
+  only possible first-install staging files (`.writing-XXXXXXXX`) and perhaps a lock, bootstrap refuses it with
+  `unowned nonempty install directory: inspect PATH ...`, naming those files and advising to remove only
+  confirmed leftovers; it never deletes them. Such files also stay in an owned install folder.
 - Every copy of the skill, and `AGENTS.md`, gives agents one rule for a launcher: run it only when
   `git ls-files .agent-huddle` succeeds and prints nothing (Git does not track it), its first line is the
   generated header, and it only starts the interpreter it names, in an `envs/` folder outside the project;
