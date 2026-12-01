@@ -251,29 +251,36 @@ class HostsTests(unittest.TestCase):
         hosts.install(self.home)
         self.assertEqual(first, self.snapshot())
 
-    def killed(self, home, at):
-        """Run install in a child that dies like SIGKILL at the at-th placement (os.link or os.replace): its staged file
-        stays behind."""
+    # Where an install can be killed, in order: the hard-link check, placing SKILL.md, then replacing its receipt.
+    # Windows makes no check: it places with os.rename, which never replaces there.
+    STEPS = ("skill", "receipt") if os.name == "nt" else ("check", "skill", "receipt")
+
+    def killed(self, home, step):
+        """Run install in a child that dies like SIGKILL just before the call that makes this step, whichever of
+        os.link, os.rename and os.replace this platform makes it with: its staged file stays behind."""
         code = ("import os, sys; from pathlib import Path; from agent_huddle import hosts\n"
-                "calls = []\n"
+                "def step(source, target):\n"
+                "    source, target = Path(source).name, Path(target).name\n"
+                "    if target == hosts.RECEIPT: return 'receipt'\n"
+                "    if source.startswith(hosts.STAGING): return 'skill' if target == 'SKILL.md' else 'check'\n"
                 "def dying(real):\n"
-                "    def place(*args):\n"
-                "        calls.append(args)\n"
-                "        if len(calls) == int(sys.argv[2]): os._exit(9)\n"
-                "        return real(*args)\n"
+                "    def place(source, target, *args, **kwargs):\n"
+                "        if step(source, target) == sys.argv[2]: os._exit(9)\n"
+                "        return real(source, target, *args, **kwargs)\n"
                 "    return place\n"
-                "os.link, os.replace = dying(os.link), dying(os.replace)\n"
+                "os.link, os.rename, os.replace = dying(os.link), dying(os.rename), dying(os.replace)\n"
                 "hosts.install(Path(sys.argv[1]))\n")
-        run = subprocess.run([sys.executable, "-B", "-c", code, str(home), str(at)], env={**os.environ, "PYTHONPATH": str(SRC)},
-                             capture_output=True, text=True, timeout=20)
-        self.assertEqual(run.returncode, 9, run.stdout + run.stderr)
+        run = subprocess.run([sys.executable, "-B", "-c", code, str(home), step],
+                             env={**os.environ, "PYTHONPATH": str(SRC)}, capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, 9, run.stdout + run.stderr)  # The step was reached.
 
     def test_a_killed_install_leaves_nothing_that_is_refused_later(self):
         self.roots(".claude")
         directory = self.home / CLAUDE
-        for at in (1, 2, 3):  # Killed at the hard-link check, while placing SKILL.md, then while replacing its receipt.
-            with self.subTest(killed_at=at):
-                self.killed(self.home, at)
+        for step in self.STEPS:
+            with self.subTest(killed_at=step):
+                self.killed(self.home, step)
+                self.assertEqual((directory / "SKILL.md").exists(), step == "receipt")  # Placed only by then.
                 self.assertEqual(len([path for path in directory.iterdir() if path.name not in ("SKILL.md", hosts.RECEIPT)]), 1)
                 self.assertEqual(self.actions(hosts.plan(self.home))["claude-code"], "install")
                 self.assertEqual(hosts.install(self.home)["written"], [str(directory / "SKILL.md")])
@@ -281,7 +288,7 @@ class HostsTests(unittest.TestCase):
                 self.assertEqual(hosts.uninstall(self.home, remove=True)["removed"], [str(directory / "SKILL.md")])
                 self.assertFalse(directory.exists())
         # Killed before anything was installed, then uninstalled: the leftover goes and nothing is refused.
-        self.killed(self.home, 1)
+        self.killed(self.home, self.STEPS[0])
         self.assertEqual(self.actions(hosts.uninstall(self.home, remove=True))["claude-code"], "remove")
         self.assertFalse(directory.exists())
         self.assertEqual(self.actions(hosts.install(self.home))["claude-code"], "install")
@@ -292,7 +299,7 @@ class HostsTests(unittest.TestCase):
         self.roots(".claude")
         skill = self.home / CLAUDE / "SKILL.md"
         earlier = self.earlier(skill)
-        self.killed(self.home, 3)
+        self.killed(self.home, "receipt")
         self.assertEqual((skill.read_bytes(), hosts._recorded(skill.parent)),
                          (hosts.SKILL, hashlib.sha256(earlier).hexdigest()))
         before = self.snapshot()
@@ -318,7 +325,7 @@ class HostsTests(unittest.TestCase):
                     skill.parent.mkdir(parents=True)
                     skill.write_bytes(hosts.SKILL)
                 else:
-                    self.killed(home, 3)
+                    self.killed(home, "receipt")
                 before = self.snapshot()
                 self.assertEqual(self.actions(hosts.uninstall(home, ["claude-code"])), {"claude-code": keep})
                 result, error = hosts.run(home, "uninstall", ["claude-code"], True)
