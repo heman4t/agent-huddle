@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 (2026-11-30)
+## 0.5.0 (2026-12-02)
 
 Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox format is unchanged.
 
