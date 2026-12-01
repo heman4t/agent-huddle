@@ -13,7 +13,9 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
 - Messages live 24 hours by default (was one hour); 24 hours is still the maximum.
 - `bootstrap.py --add-agent-guidance` creates a missing `CLAUDE.md` holding only `@AGENTS.md`, since Claude Code
   reads `AGENTS.md` only without a `CLAUDE.md`. A 0.4.0 `CLAUDE.md` holding only the join block should become
-  `@AGENTS.md` by hand.
+  `@AGENTS.md` by hand. After an interrupted bind, a retry keeps a fragment in `AGENTS.md`, `CLAUDE.md` or
+  `GEMINI.md` as the owner's text and appends the guidance if neither marker is present. This includes a
+  truncated `@AGENTS.md` import. With an opening marker, the complete block and its trailing newline must match.
 - A mailbox root in a symlink loop is one JSON error with exit 2 on every Python (`capabilities` still answers).
 - Python 3.14: where the commands and `bootstrap.py` look for a file or folder, one that cannot be examined (a
   permission error, a symlink loop) is now an error as on 3.10 to 3.13; 3.14 used to read it as missing. Checks
@@ -26,13 +28,18 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
 - Bootstrap writes each new binding file whole and fsynced under a hidden staged name
   (`.NAME.agent-huddle-<random>.tmp`), then links it to its name, never over a file: a file already there with
   exactly the expected bytes counts as done, any other is a collision. A bind lists the staged files it finds
-  beside the files it publishes in `leftover_files` and `leftover_note`, and never removes them. On a file
-  system without hard links, `team-bind` and bootstrap create the required files in place, still never over a
-  file, and skip the optional Claude Code copy with a `claude_skill_note`.
+  beside the files it publishes in `leftover_files` and `leftover_note`. These include
+  `.team.json.agent-huddle-<random>.tmp` and stay in place. Without hard links, `team-bind` and bootstrap create
+  missing required files in place and skip the optional Claude Code copy with a `claude_skill_note`. If writing
+  fails, they report `PATH was created but not completely written (...)` and leave the file for its owner.
+  Bootstrap fsyncs a replacement launcher and the install receipts before publishing them.
+  It also fsyncs the installed package files and relocated scripts before publishing `.complete.json`.
 - `bootstrap.py --bind-workspace` refuses, before writing anything, an `--install-dir` whose runtime would lie
   inside the project being bound ([upgrading](docs/upgrading.md#an-install-directory-inside-the-project));
   plain installs are unaffected. A file where one of the binding's folders belongs is refused before anything
-  is written too.
+  is written too. On a case-insensitive file system, `--install-dir` accepts the same folder in another case.
+  The installed `agent-huddle` command works with that spelling, and the self-test runs it on install and reuse.
+  A `.writing-*` file left by an interrupted first install no longer makes the install folder appear nonempty.
 - Every copy of the skill, and `AGENTS.md`, gives agents one rule for a launcher: run it only when
   `git ls-files` lists it and its interpreter is in an `envs/` folder of the Agent Huddle install, outside the
   project; otherwise ask the owner. The README quickstart and the tutorial run in a throwaway git checkout.
@@ -61,10 +68,14 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
   Copilot CLI look for user-level skills, with a receipt, and never touches host settings.
   [INSTALL.md](INSTALL.md) tells an agent what to do when asked to install or join. An update or uninstall
   sets the old file aside and checks it before anything replaces or removes it, and puts it back if the new
-  one cannot be placed; every row names a copy left aside (`.agent-huddle-kept-<hex>-SKILL.md`). Uninstall
+  one cannot be placed; every row names a copy left aside (`.agent-huddle-kept-<hex>-SKILL.md`). A completed
+  action still counts as done if that copy disappears or cannot be listed afterward. Uninstall
   removes only a skill that matches its receipt, or this release's exact text beside a receipt; one without a
-  receipt is kept, and `install` adopts it by writing the receipt. On a file system without hard links,
-  `install` changes nothing and says how to copy the skill by hand.
+  receipt is kept. `install` adopts an exact copy by writing only the receipt. It refuses symlinks. On POSIX,
+  it also refuses another user's copy, one writable by group or others, or one with another hard link. The
+  refusal identifies the link or tells the owner how to replace the copy or change its permissions. A staging
+  or backup name left by a killed run for that same file does not count. `install --yes` removes a leftover
+  staging link even for an unchanged skill. Without hard links, `install` tells you when to copy it by hand.
 - A Claude Code copy of the project skill in `.claude/skills/agent-huddle/`; when it cannot be written the
   binding still completes and `claude_skill_note` says why.
 - Plugin and marketplace manifests for Claude Code, Codex, Cursor, Gemini CLI, Antigravity and Copilot CLI
