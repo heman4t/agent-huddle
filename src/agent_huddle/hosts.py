@@ -651,6 +651,8 @@ def _write(home, file, data, digests=None):
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
             if digests is not None:
                 return _swap(file, digests, staged)
             os.replace(staged, file)

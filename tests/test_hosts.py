@@ -98,6 +98,33 @@ class HostsTests(unittest.TestCase):
         self.assertEqual(self.actions(hosts.install(self.home, ["codex"])), {"codex": "skip: host not present"})
         self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".claude"])
 
+    def test_skill_and_receipt_contents_are_synced_before_publication(self):
+        self.roots(".claude")
+        directory = self.home / CLAUDE
+        synced, published = {}, []
+        fsync = os.fsync
+
+        def sync(fd):
+            fsync(fd)
+            info = os.fstat(fd)
+            synced[info.st_dev, info.st_ino] = info.st_size
+
+        def watch(real):
+            def place(source, target, *args, **kwargs):
+                path = Path(target)
+                if path.parent == directory and path.name in ("SKILL.md", hosts.RECEIPT):
+                    info = os.stat(source)
+                    self.assertGreater(info.st_size, 0)
+                    self.assertEqual(synced.get((info.st_dev, info.st_ino)), info.st_size, path.name)
+                    published.append(path.name)
+                return real(source, target, *args, **kwargs)
+            return place
+
+        with mock.patch.multiple(os, fsync=sync, link=watch(os.link), rename=watch(os.rename),
+                                 replace=watch(os.replace)):
+            hosts.install(self.home)
+        self.assertEqual(published, ["SKILL.md", hosts.RECEIPT])
+
     def test_antigravity_is_unknown_on_a_gemini_cli_machine_and_installed_only_when_named(self):
         # ~/.gemini is Gemini CLI's own directory too; only Antigravity's documented data directories show it is there.
         self.roots(".gemini/tmp")
