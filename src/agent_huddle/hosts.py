@@ -38,9 +38,9 @@ UNRECORDED = ("keep: SKILL.md holds this release's exact text, but no receipt re
               " copy made by hand, or an install interrupted before its receipt); run install to adopt it, or delete"
               " it yourself")
 # What link(2) says where the file system makes no hard links: EPERM on Linux (FAT, for one), ENOTSUP on macOS (FAT,
-# exFAT, SMB), EOPNOTSUPP from some network file systems, EMLINK where a file may have only one name. A placement
+# exFAT, SMB), EOPNOTSUPP from network file systems, EMLINK for a single name, ENOSYS if unimplemented. A placement
 # there could only rename over SKILL.md, which may discard a file saved meanwhile, so the location is refused instead.
-NO_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK}
+NO_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK, errno.ENOSYS}
 
 # The single source of the skill text; plugins/agent-huddle/skills/agent-huddle/SKILL.md is a byte-identical copy.
 SKILL = b"""---
@@ -225,12 +225,12 @@ def _blocked(home, skills, *, directory_only=False):
 
 
 class _ForeignReceipt(Exception):
-    """A file installation would overwrite is not a receipt written by this installer."""
+    """Installation refused to replace an unrecognized or newly arrived entry at the receipt path."""
 
 
 def _recorded(directory, *, for_install=False):
-    """The hash in a receipt this installer wrote. A missing receipt returns None. A foreign file returns None
-    to readers; install refuses it before writing anything at its name.
+    """The hash in a receipt with the recognized package, schema and digest. These fields do not prove authorship.
+    A missing receipt returns None. Unrecognized contents return None to readers; install refuses them.
 
     One that cannot be read raises: it may be ours, so its location fails rather than being taken for one without.
     """
@@ -660,8 +660,38 @@ def _left(action, file, left):
     return action if left == file else f"{action}; that copy is kept as {left}: a new SKILL.md was saved in its place"
 
 
+def _write_contents(fd, data):
+    """Write and sync the bytes, then close the given descriptor."""
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _publish_receipt(file, staged, data):
+    """Recheck the receipt after staging. A recognized one can be replaced; a missing one needs a free name."""
+    if _recorded(file.parent, for_install=True) is not None:
+        os.replace(staged, file)
+        return
+    try:
+        try:
+            _place(staged, file)
+            return
+        except OSError as error:
+            if os.name == "nt" or error.errno not in NO_LINKS:
+                raise
+        # Hand adoption also works without hard links. Create only at a free name, even after the check above.
+        fd = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    except FileExistsError as error:
+        raise _ForeignReceipt(f"an entry appeared at {file}; inspect it before installing again") from error
+    try:
+        _write_contents(fd, data)
+    except OSError as error:
+        raise OSError(f"could not finish writing {file} ({error}); inspect it before installing again") from error
+
+
 def _write(home, file, data, digests=None):
-    """Write through a copy staged beside the file: over whatever is there, or with `digests` only as _swap allows.
+    """Stage the contents, then publish a receipt or place a skill as _swap allows.
     Directories made for it go again when it fails, so a refused location is left as it was."""
     directory, made = home, []
     for part in file.parent.relative_to(home).parts:
@@ -672,14 +702,10 @@ def _write(home, file, data, digests=None):
     try:
         fd, staged = tempfile.mkstemp(dir=directory, prefix=STAGING)  # Created 0600.
         try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
+            _write_contents(fd, data)
             if digests is not None:
                 return _swap(file, digests, staged)
-            _recorded(file.parent, for_install=True)  # The receipt may have changed since the skill was checked.
-            os.replace(staged, file)
+            _publish_receipt(file, staged, data)
             return None
         finally:
             Path(staged).unlink(missing_ok=True)

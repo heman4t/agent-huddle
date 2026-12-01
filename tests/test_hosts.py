@@ -401,6 +401,74 @@ class HostsTests(unittest.TestCase):
                                   row["action"])
                 self.assertEqual((skill.read_bytes(), receipt.read_bytes()), (hosts.SKILL, data))
 
+    def test_receipt_published_after_the_final_absence_check_is_preserved(self):
+        self.roots(".claude")
+        file = self.home / CLAUDE / "SKILL.md"
+        file.parent.mkdir(parents=True)
+        file.write_bytes(hosts.SKILL)
+        file.chmod(0o600)
+        receipt = file.with_name(hosts.RECEIPT)
+        owner = b"A file saved here during install.\n"
+        for link_error in ((None,) if os.name == "nt" else (None, errno.ENOTSUP, errno.ENOSYS)):
+            with self.subTest(link_error=link_error):
+                receipt.unlink(missing_ok=True)
+                opened = os.open
+
+                def create(path, flags, *args, **kwargs):
+                    if Path(path) == receipt and flags & os.O_CREAT:
+                        self.assertTrue(flags & os.O_EXCL)
+                        receipt.write_bytes(owner)
+                    return opened(path, flags, *args, **kwargs)
+
+                def watch(real):
+                    def place(source, target, *args, **kwargs):
+                        if Path(target) == receipt:
+                            if link_error is not None and real is link:
+                                raise OSError(link_error, os.strerror(link_error))
+                            receipt.write_bytes(owner)
+                        return real(source, target, *args, **kwargs)
+                    return place
+
+                link = os.link
+                with mock.patch.multiple(os, link=watch(link), rename=watch(os.rename), replace=watch(os.replace),
+                                         open=create):
+                    result, error = hosts.run(self.home, "install", ["claude-code"], True)
+                self.assertEqual(receipt.read_bytes(), owner)
+                self.assertEqual(file.read_bytes(), hosts.SKILL)
+                action = result["hosts"][0]["action"]
+                self.assertTrue(action.startswith("refuse: "), action)
+                self.assertIn(str(receipt), action)
+                self.assertIn("refused for claude-code", error)
+                self.assertEqual(result["written"], [])
+
+    @unittest.skipIf(os.name == "nt", "Windows publishes with rename")
+    def test_a_new_receipt_created_without_hard_links_is_synced_and_left_for_inspection_on_error(self):
+        self.roots(".claude")
+        file = self.home / CLAUDE / "SKILL.md"
+        file.parent.mkdir(parents=True)
+        file.write_bytes(hosts.SKILL)
+        file.chmod(0o600)
+        receipt = file.with_name(hosts.RECEIPT)
+        real_sync = os.fsync
+
+        def fail_final_sync(fd):
+            if receipt.exists() and os.path.samestat(os.stat(receipt), os.fstat(fd)):
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_sync(fd)
+
+        with mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))), \
+                mock.patch.object(os, "fsync", fail_final_sync):
+            result, error = hosts.run(self.home, "install", ["claude-code"], True)
+        self.assertEqual(error, "failed for claude-code; see each host's action")
+        self.assertIn(str(receipt), result["hosts"][0]["action"])
+        self.assertIn(os.strerror(errno.EIO), result["hosts"][0]["action"])
+        self.assertEqual(hosts._recorded(file.parent), hashlib.sha256(hosts.SKILL).hexdigest())
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(p.name for p in file.parent.iterdir()), sorted(["SKILL.md", hosts.RECEIPT]))
+        retry, error = hosts.run(self.home, "install", ["claude-code"], True)
+        self.assertIsNone(error)
+        self.assertEqual(retry["hosts"][0]["action"], "unchanged")
+
     def test_settings_and_mcp_files_are_never_created_or_modified(self):
         self.roots(".claude", ".codex", ".gemini/config", ".gemini/antigravity", ".cursor", ".copilot")
         for name in SETTINGS:
