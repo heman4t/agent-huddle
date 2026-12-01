@@ -778,6 +778,15 @@ class BootstrapTests(unittest.TestCase):
         program = Path(fresh["python"]).parent / ("agent-huddle.exe" if os.name == "nt" else "agent-huddle")
         subprocess.run([str(program), "--help"], check=True, capture_output=True, timeout=30)
 
+    def test_activate_scripts_hold_no_staging_name_after_install(self):
+        context = self.call()
+        scripts = Path(context["python"]).parent
+        activate = scripts / "activate"
+        self.assertTrue(activate.is_file(), f"missing {activate}")
+        text = activate.read_text(encoding="utf-8")
+        self.assertNotIn(".new-", text)
+        self.assertIn(scripts.parent.name, text)
+
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_mailbox_root_in_a_symlink_loop_is_one_json_error_on_every_python(self):
         bootstrap = self.module()

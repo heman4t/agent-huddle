@@ -248,7 +248,7 @@ def runtime(target, wheel, digest):
     created = env.with_name(".new-" + secrets.token_hex(len(env.name))[:len(env.name) - 5])
     created.mkdir(mode=0o700)
     try:
-        venv.EnvBuilder(with_pip=True).create(created)
+        venv.EnvBuilder(with_pip=True, prompt=env.name).create(created)
         options = verified_environment(created, wheel, digest, False)
         smoke(options + ["-m", "agent_huddle"])
         prefix, packages = json.loads(run(options + ["-c", "import sys,sysconfig,json; "
