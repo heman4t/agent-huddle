@@ -32,6 +32,14 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
   so a lost reply to a send is not taken for a failed send. Another sender reusing the ID still gets only
   `message retired after retention; id cannot be reused`.
 
+**Tests**
+
+- Regression tests for failure modes other agent mailboxes have hit ([ALTERNATIVES.md](docs/ALTERNATIVES.md)): no
+  body text changes any state, a sender is bound to its seat's session, a body posing as JSON rows or output
+  lines stays one value, reading never consumes a message (CLI and MCP), an idle `watch` and the read commands
+  write nothing to the mailbox, acknowledgement state and history survive `backup` and a restore, and the HTTP
+  MCP transport refuses a missing or wrong token and any `Origin` before a tool runs.
+
 ## 0.5.0 (2026-12-02)
 
 Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox format is unchanged.

@@ -110,6 +110,51 @@ class TransportTests(unittest.TestCase):
                             self.assertEqual(db.execute("SELECT recipient,COUNT(*) FROM messages GROUP BY recipient").fetchall(),[("author-work",1)])
         asyncio.run(check())
 
+    def test_http_refuses_a_missing_or_wrong_token_and_any_origin_before_any_tool_runs(self):
+        # MCP Agent Mail shipped a permissive CORS default; a browser page or a token-less client must reach nothing.
+        from agent_huddle.mcp_server import build, http_app
+        key = "k" * 40
+        app = http_app(build(self.settings), key, 8765)
+        join = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "huddle_join", "arguments": {}}}
+        accept = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+        async def check():
+            async with app.router.lifespan_context(app):
+                async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http:
+                    url = "http://127.0.0.1:8765/mcp"
+                    async def status(method, headers):  # a request let through could open a stream that never ends
+                        return (await asyncio.wait_for(http.request(method, url, headers=headers, json=join), 5)).status_code
+                    for authorization in (None, "Bearer " + "x" * 40, "Bearer " + key[:-1], "Basic " + key):
+                        headers = [*accept.items(), *([("Authorization", authorization)] if authorization else [])]
+                        for method in ("POST", "GET", "DELETE"):
+                            with self.subTest(authorization=authorization, method=method):
+                                self.assertEqual(await status(method, headers), 401)
+                    twice = [("Authorization", "Bearer " + key), ("Authorization", "Bearer " + key)]
+                    self.assertEqual(await status("POST", [*accept.items(), *twice]), 401)
+                    for origin in ("null", "http://127.0.0.1:8765", "https://unexpected.example", ""):
+                        with self.subTest(origin=origin):
+                            headers = [*accept.items(), ("Authorization", "Bearer " + key), ("Origin", origin)]
+                            self.assertEqual(await status("POST", headers), 403)
+        asyncio.run(check())
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM seats").fetchone(), (0,))
+
+    def test_reading_a_message_never_consumes_it(self):
+        # hcom #198: a read marked the message delivered.
+        from agent_huddle.mcp_server import build
+        server = build(self.settings)
+        self.call(server, "huddle_join")
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+        rows = "SELECT state, updated_at, body FROM messages UNION ALL SELECT state, at, agent FROM acknowledgments"
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
+            before = db.execute(rows).fetchall()
+        for _ in range(2):
+            self.assertEqual(self.call(server, "huddle_read", {"message_id": "own"})["body"], "own body")
+            self.assertEqual([m["message_id"] for m in self.call(server, "huddle_inbox")["messages"]], ["own"])
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute(rows).fetchall(), before)
+
     @staticmethod
     def call(server, name, args=None):
         return json.loads(asyncio.run(server.call_tool(name, args or {})).content[0].text)
