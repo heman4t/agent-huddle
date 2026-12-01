@@ -38,7 +38,9 @@ Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox form
   inside the project being bound ([upgrading](docs/upgrading.md#an-install-directory-inside-the-project));
   plain installs are unaffected. A file where one of the binding's folders belongs is refused before anything
   is written too. On a case-insensitive file system, `--install-dir` accepts the same folder in another case.
-  The installed `agent-huddle` command works with that spelling, and the self-test runs it on install and reuse.
+  Bootstrap runs the installed `agent-huddle --help` on a fresh install and on every reuse. If the command
+  fails on a fresh install, bootstrap removes the new runtime and stops before creating the mailbox. If it fails
+  on reuse, bootstrap preserves the runtime and tells you how to rebuild it at the same path.
   A `.writing-*` file left by an interrupted first install no longer makes the install folder appear nonempty.
 - Every copy of the skill, and `AGENTS.md`, gives agents one rule for a launcher: run it only when
   `git ls-files` lists it and its interpreter is in an `envs/` folder of the Agent Huddle install, outside the
