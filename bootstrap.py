@@ -490,10 +490,11 @@ def _mode(path, follow=False):
 def publish_claude_skill(workspace, skill, claude_skill):
     """Write the Claude Code copy, best effort, after the rest of the binding: None, or why it was not written.
 
-    It never stops or half-writes the binding. A symlink on its path is never written through, anything else in its
-    place is left untouched, and an operating-system error leaves nothing behind: the copy is staged beside its target
-    and renamed into place, and a failure removes the staged file and every directory made for it."""
-    created, staged = [], None
+    It never stops or half-writes the binding. A symlink on its path is never written through, and anything else in its
+    place, even a file saved there while this runs, is left untouched: the copy is only ever created, never put over a
+    file. An operating-system error leaves nothing behind: a failure removes the file this run created, if it is still
+    the one there, and every directory made for it."""
+    created, made = [], None
     try:
         path = workspace
         for part in Path(claude_skill).parts:
@@ -509,25 +510,27 @@ def publish_claude_skill(workspace, skill, claude_skill):
                 return f"not written: symlink in the path: {path}; bootstrap never writes through a symlink"
             if part != "SKILL.md" and mode and not stat.S_ISDIR(mode):  # Below it nothing exists: check each step.
                 return f"not written: {path} is not a directory; it was left untouched"
-        if mode:
-            if stat.S_ISREG(mode) and path.read_bytes() == BOUND_SKILL:
-                return None
-            return f"not written: {path} exists and is not this binding's skill; it was left untouched"
         directory = workspace
         for part in Path(claude_skill).parent.parts:
             directory = directory / part
             if not stat.S_ISDIR(_mode(directory)):
                 directory.mkdir(mode=0o700)
                 created.append(directory)
-        fd, staged = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+        try:  # Exclusive: a file there now, seen above or saved since, is only read, never replaced.
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            if stat.S_ISREG(_mode(path)) and path.read_bytes() == BOUND_SKILL:
+                return None
+            return f"not written: {path} exists and is not this binding's skill; it was left untouched"
         with os.fdopen(fd, "wb") as stream:
+            made = os.fstat(fd)
             stream.write(BOUND_SKILL)
-        os.replace(staged, path)
         return None
     except OSError as error:
         with suppress(OSError):
-            if staged is not None:
-                os.unlink(staged)
+            if made is not None and os.path.samestat(made, os.lstat(path)):  # Only the file this run created.
+                os.unlink(path)
+        with suppress(OSError):
             for directory in reversed(created):
                 directory.rmdir()
         return f"not written: {error}; nothing was changed under {workspace / Path(claude_skill).parts[0]}"

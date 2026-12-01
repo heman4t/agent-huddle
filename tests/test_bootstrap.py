@@ -692,21 +692,68 @@ class BootstrapTests(unittest.TestCase):
                 self.assertEqual(binding["guidance_files"], [str(repo.resolve() / file) for file in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")])
 
     def test_a_failed_claude_code_write_leaves_nothing_behind(self):
-        # Staged beside its target and renamed into place: a failure removes the staged file and every directory made for it.
+        # Created in place: a failure removes the file this run created and every directory made for it.
         bootstrap = self.module()
         skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+
+        class FullDisk(io.BufferedWriter):
+            def write(self, data):
+                raise OSError(28, "No space left on device")
+
         for existing in ((), (".claude",), (".claude", ".claude/skills")):
             with self.subTest(existing=existing):
                 repo = self.work / f"full disk {len(existing)}"
                 for directory in (repo, *(repo / step for step in existing)):
                     directory.mkdir()
-                with patch.object(bootstrap.os, "replace", side_effect=OSError(28, "No space left on device")):
+                with patch.object(bootstrap.os, "fdopen", lambda fd, mode: FullDisk(io.FileIO(fd, "w"))):
                     note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
                 self.assertEqual(note, f"not written: [Errno 28] No space left on device; nothing was changed under {repo / '.claude'}")
                 self.assertEqual(sorted(path.relative_to(repo).as_posix() for path in repo.rglob("*")), list(existing))
                 self.assertIsNone(bootstrap.publish_claude_skill(repo, skill, claude_skill))  # Written once nothing fails.
                 self.assertEqual((repo / claude_skill).read_bytes(), bootstrap.BOUND_SKILL)
                 self.assertEqual(sorted(path.name for path in (repo / claude_skill).parent.iterdir()), ["SKILL.md"])
+
+    def test_a_claude_code_skill_saved_by_another_writer_during_the_run_is_never_replaced(self):
+        # Another writer saves its own SKILL.md after the absence check: the copy is only ever created, never put over
+        # a file, so that one is kept byte for byte; one that holds exactly this skill counts as written.
+        bootstrap = self.module()
+        skill, claude_skill = ".agents/skills/agent-huddle/SKILL.md", ".claude/skills/agent-huddle/SKILL.md"
+        theirs, check = b"# a different project skill\n", bootstrap._mode
+        for folders, saved in (("absent", theirs), ("present", theirs), ("present", bootstrap.BOUND_SKILL)):
+            with self.subTest(folders=folders, ours=saved == bootstrap.BOUND_SKILL):
+                repo = self.work / f"saved meanwhile {folders} {len(saved)}"
+                target = repo / claude_skill
+                (target.parent if folders == "present" else repo).mkdir(parents=True)
+
+                def save_after_check(path, *args, saved=saved, target=target, **kwargs):
+                    mode = check(path, *args, **kwargs)
+                    if path == target and not mode:  # Seen absent; the other writer saves before publication.
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(saved)
+                    return mode
+
+                with patch.object(bootstrap, "_mode", save_after_check):
+                    note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
+                self.assertEqual(target.read_bytes(), saved)
+                self.assertEqual(sorted(path.name for path in target.parent.iterdir()), ["SKILL.md"])
+                self.assertEqual(note, None if saved == bootstrap.BOUND_SKILL else
+                                 f"not written: {target} exists and is not this binding's skill; it was left untouched")
+
+        # Nor does a failure remove a file another writer moved over the one this run created.
+        repo = self.work / "full disk, replaced"
+        target = repo / claude_skill
+
+        class Replaced(io.BufferedWriter):
+            def write(self, data):
+                (repo / "theirs").write_bytes(theirs)
+                os.replace(repo / "theirs", target)
+                raise OSError(28, "No space left on device")
+
+        repo.mkdir()
+        with patch.object(bootstrap.os, "fdopen", lambda fd, mode: Replaced(io.FileIO(fd, "w"))):
+            note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
+        self.assertTrue(note.startswith("not written: [Errno 28] No space left on device; "), note)
+        self.assertEqual(target.read_bytes(), theirs)
 
     def test_a_claude_code_path_that_cannot_be_examined_is_named_as_the_cause_on_every_python(self):
         # From Python 3.14 Path.exists() and is_*() answer False for any OSError, so an entry that cannot be examined
