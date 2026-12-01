@@ -158,8 +158,9 @@ one was killed. Wait for it; if no bootstrap is running, delete the lock file th
 
 **`workspace binding collision: PATH has unrelated or conflicting content; ...`.** The project already has a
 file where bootstrap writes one: an edited launcher or project skill (an edited 0.4.0 skill counts), an
-instructions file whose marked join block was changed, or a file another program saved there while bootstrap
-ran. Compare it with what you want to keep, move your changes elsewhere, remove the file, and run bootstrap again.
+instructions file whose marked join block, or the newline after it, was changed, or a file another program saved
+there while bootstrap ran. Compare it with what you want to keep, move your changes elsewhere, remove the file,
+and run bootstrap again.
 
 **`workspace binding collision: PATH is not a directory`.** Something other than a folder, such as a file, has the
 name of a folder bootstrap writes into: `.agent-huddle`, `.agents`, `.agents/skills` or
@@ -200,10 +201,10 @@ descriptor PATH: ...` (as `team-info` and every join do), and on a partial launc
 `CLAUDE.md` or `GEMINI.md` that lacks the complete opening marker `<!-- agent-huddle:workspace-join:start -->` as
 your own text and appends the guidance after it. A `CLAUDE.md` left empty, or cut short before its `@AGENTS.md`
 line (such as `@AGEN`), then ends without that import, and Claude Code stops loading `AGENTS.md`. One that holds
-the opening marker but not the whole marked block is refused as a collision. So before you bind again, inspect
-each file a killed or failed bind created and preserve any user content: delete the file if it holds only part of
-what bootstrap writes, then run bootstrap again. If a rerun already appended the guidance to such a `CLAUDE.md`,
-put the line `@AGENTS.md` in place of the fragment.
+the opening marker but not the whole marked block and the newline after it, as when an editor trimmed that newline,
+is refused as a collision. So before you bind again, inspect each file a killed or failed bind created and preserve
+any user content: delete the file if it holds only part of what bootstrap writes, then run bootstrap again. If a
+rerun already appended the guidance to such a `CLAUDE.md`, put the line `@AGENTS.md` in place of the fragment.
 
 **`PATH was created but not completely written ([Errno N] ...); inspect it, ...`.** On a file system without hard
 links a bind created PATH in place, and writing it then failed, for example `[Errno 28] No space left on device`

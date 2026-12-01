@@ -1565,7 +1565,8 @@ class BootstrapTests(unittest.TestCase):
         # A bind killed while it creates an instructions file in place, or whose write there fails, leaves part of it.
         # preflight() takes AGENTS.md, CLAUDE.md or GEMINI.md without the complete opening marker as the owner's text,
         # so a rerun appends the guidance after the fragment, and a CLAUDE.md cut short before its import ends without
-        # it. One holding the opening marker but not the whole block is refused. docs/troubleshooting.md says so.
+        # it. One holding the opening marker but not the whole block and the newline after it (data[:-1] below) is
+        # refused. docs/troubleshooting.md says so.
         bootstrap = self.module()
         guidance, created = bootstrap.GUIDANCE, b"@AGENTS.md\n"  # What a bind creates as AGENTS.md, and as CLAUDE.md.
         repo = self.work / "partial instructions"
