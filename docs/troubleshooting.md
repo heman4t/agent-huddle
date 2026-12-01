@@ -60,12 +60,20 @@ launcher, run in such a worktree, stops the same way. Discovery never falls back
 the main checkout as `git worktree repair PATH`, naming the worktree. It cannot recreate a worktree's entry, the
 main checkout's `.git/worktrees/NAME`, once that is gone: run in the worktree, it then fails with
 `not a git repository`. If you moved the entry and still have it, move it back. If it was pruned
-(`git worktree prune` drops the entry of a worktree folder it cannot find), make a replacement and lose nothing.
-Move the old worktree folder to a safe place: it keeps your uncommitted and untracked files. In the main
-checkout, run `git worktree add PATH BRANCH` with the old folder's path and the branch it had checked out; that
-branch's commits are kept in the main repository, so the replacement has them. Check the replacement
-(`git status` there, then join again), copy over what you need from the old folder, but not its `.git` file, and
-only then delete the old folder.
+(`git worktree prune` drops the entry of a worktree folder it cannot find), what only the entry held is gone
+with it: the worktree's HEAD, its reflog and its index. Moving the folder keeps its working files, uncommitted
+and untracked ones included, but cannot bring back changes that were only staged, or tell which commit a
+detached worktree was on. Move the old worktree folder to a safe place first. Then, in the main checkout, make a
+replacement at the old folder's path:
+
+- A worktree on a branch: `git worktree add PATH BRANCH`. The branch's commits are in the main repository, so
+  the replacement has them.
+- A detached worktree whose commit you know: `git worktree add --detach PATH COMMIT`.
+- A detached worktree whose commit you do not know: stop here and keep the saved folder. Its commits may be
+  reachable from no branch; look for the old entry in a backup before you delete anything.
+
+Check the replacement (`git status` there, then join again), copy over what you need from the old folder, but
+not its `.git` file, and only then delete the old folder.
 
 **`linked worktree changed since discovery: PATH`.** The worktree's link changed while the join ran. Run it
 again.
