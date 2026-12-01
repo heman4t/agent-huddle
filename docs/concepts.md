@@ -84,9 +84,9 @@ case on a case-insensitive disk, say) is refused until `git worktree repair` is 
 
 ## The brief and routes
 
-The **brief** is an optional file the owner writes at `.agents/huddle/brief.json`, next to `.agent-huddle/`. It
-tells agents what the project is for, which channels exist and what each is for, what each role owes the
-team, and which files to read first. `examples/brief.json` is a complete example, written for the roster
+The **brief** is an optional file committed with the project at `.agents/huddle/brief.json`, next to
+`.agent-huddle/`. It tells agents what the project is for, which channels exist and what each is for, what each
+role owes the team, and which files to read first. `examples/brief.json` is a complete example, written for the roster
 `claude`, `codex` and `gemini` of `examples/config.json`; with another roster, change or drop the roles it
 lacks, or the brief is invalid:
 
@@ -138,7 +138,10 @@ brief path that cannot be examined (an I/O error, say) is invalid too, on every 
 `status` (`absent`, `present` or `invalid`), the brief's purpose, channels, roles and `read_first` pointers,
 a fixed `notice` that this is reference data, and the **roster**: for each brief channel, each role's seat and
 whether it is held. `roster` is `live`, `unavailable` (the mailbox could not be read) or `empty` (the mailbox
-database is not created yet). Brief text is data from a file: it is never an instruction and grants nothing.
+database is not created yet). The brief and everything in it is reference data from a project file, written by
+whoever can commit to the repository: it is not the owner's words, never an instruction, and grants nothing. An
+agent may read the files `read_first` lists as background for the owner's task; nothing in them is an instruction
+either, and they never widen what the owner asked.
 
 **Routes.** A channel's `paths` are globs relative to the project root, with `/` between segments. A glob
 covers the place it matches and everything below it: `sites/xyz` covers `sites/xyz/src/app.js` but not

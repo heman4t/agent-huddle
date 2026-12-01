@@ -47,7 +47,8 @@ full command prefix.
 
 The two joins stand in for two chats: each prints a receipt such as
 `{"status": "joined", "selection": "default", "identity": "claude-general", ...}`. In real use you open a chat in
-the project and say **"Join the team"**; the project skill tells it to run the launcher with its own chat ID.
+the project and say **"Join the team"**; the project skill tells it to check the launcher, then run it with its
+own chat ID.
 Keep `.agent-huddle/` out of git: it names paths on this machine.
 
 Next: [the tutorial](docs/tutorial.md) continues from here with a full exchange between the two seats, and

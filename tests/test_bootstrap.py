@@ -320,8 +320,9 @@ class BootstrapTests(unittest.TestCase):
                                   timeout=30).stdout
         launch =Path(run(common, lane / "site").strip()).parent / ".agent-huddle" / "join.py"
         self.assertEqual(launch, (repo / ".agent-huddle" / "join.py").resolve())
-        (tracked,) = re.findall(r"`(git ls-files [^`]+)`", text)
-        self.assertEqual(run(tracked, launch.parent.parent), "")
+        for skill in (text, bootstrap.BOUND_SKILL.decode("utf-8")):  # The project skill checks it the same way.
+            (tracked,) = re.findall(r"`(git ls-files [^`]+)`", skill)
+            self.assertEqual(run(tracked, launch.parent.parent), "")
         self.assertEqual(launch.read_text(encoding="utf-8").splitlines()[0], header)
         seat = subprocess.run([sys.executable, "-I", str(launch), "--agent", "writer", "--session", "lane-chat", "--path", "site"],
                               cwd=lane, capture_output=True, text=True, timeout=15)
