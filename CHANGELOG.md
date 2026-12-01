@@ -29,8 +29,10 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
   inside JSON; no text-mode output carries one ([security.md](docs/security.md)).
 - A sender's retry of a message whose body was retired now says how that message ended, for example
   `message finished (completed) and its body was retired after 24-hour retention; this id cannot be reused`,
-  so a lost reply to a send is not taken for a failed send. Another sender reusing the ID still gets only
-  `message retired after retention; id cannot be reused`.
+  so a lost reply to a send is not taken for a failed send. Only a send that matches that message's sender,
+  recipient, reply link and lifetime gets this; any other send reusing the ID, from another sender or with
+  another recipient, reply link or lifetime, still gets only `message retired after retention; id cannot be
+  reused`.
 
 **Tests**
 

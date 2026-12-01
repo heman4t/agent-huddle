@@ -217,8 +217,12 @@ class Mailbox(ChannelStore):
             if row is not None:
                 existing = Message(*row)
                 if not existing.body:
-                    # The sender's own retry learns its message landed and how it ended; anyone else only that the ID is taken.
-                    if existing.sender == args.sender and existing.state in RETIRED_OUTCOMES:
+                    # A retry of the sender's own message (the body is gone, so all but the body must match) learns
+                    # it landed and how it ended; anything else, new content under a reused ID included, only that
+                    # the ID is taken.
+                    retry = (existing.sender, existing.recipient, existing.reply_to, existing.expires_at) == (
+                        args.sender, args.recipient, args.reply_to, existing.created_at + ttl)
+                    if retry and existing.state in RETIRED_OUTCOMES:
                         raise ProtocolError(f"message {RETIRED_OUTCOMES[existing.state]} and its body was retired "
                                             "after 24-hour retention; this id cannot be reused")
                     raise ProtocolError("message retired after retention; id cannot be reused")

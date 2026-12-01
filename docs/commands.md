@@ -63,8 +63,9 @@ agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id I
 
 - `--id` names the message. Without it a random ID is made and printed. Reuse the same ID to retry: the
   same sender, recipient, reply link, body and lifetime (`--ttl`, or the default when it is left out) return
-  the stored message; a different payload under that ID is refused. A retry never extends the lifetime. A
-  retry by the sender of a message whose body was already retired says how that message ended.
+  the stored message; a different payload under that ID is refused. A retry never extends the lifetime. Once a
+  message's body is retired its ID is refused for good; when the sender, recipient, reply link and lifetime
+  match that message, the error also says how it ended.
 - `--body-file PATH` reads the body verbatim as UTF-8, trailing newline included; `-` reads standard input.
   A file over 65,536 bytes or with invalid UTF-8 is refused before the mailbox is opened.
 - `--session` is required when the sender is a channel seat.

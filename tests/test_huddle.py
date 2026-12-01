@@ -97,8 +97,10 @@ class HuddleTests(unittest.TestCase):
         self.finish("error", "failed")
         for ident in ("done", "error"):
             self.age(ident, 86401)
+        sent = float(int(time.time()) - 3 * 86400)  # sent three days ago with the default lifetime, never claimed
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
-            db.execute("UPDATE messages SET expires_at = ? WHERE message_id = 'ignored'", (time.time() - 86401,))
+            db.execute("UPDATE messages SET created_at = ?, expires_at = ?, updated_at = ? WHERE message_id = 'ignored'",
+                       (sent, sent + 86400, sent))
         self.run_cli("init")
         retired = "its body was retired after 24-hour retention; this id cannot be reused"
         for ident, ended in (("done", "finished (completed)"), ("error", "finished (failed)"),
@@ -107,10 +109,16 @@ class HuddleTests(unittest.TestCase):
                 result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
                                       "--id", ident, "--body", "hello", ok=False)
                 self.assertEqual(json.loads(result.stderr)["error"], f"message {ended} and {retired}")
-        # Another sender's ID is not its message: it learns only that the ID is taken, not how that message ended.
-        result = self.run_cli("send", "--project", "demo", "--sender", "gemini", "--recipient", "claude",
-                              "--id", "done", "--body", "hello", ok=False)
-        self.assertEqual(json.loads(result.stderr)["error"], "message retired after retention; id cannot be reused")
+        # Another sender's ID is not its message, and the sender's own send to another recipient, with another reply
+        # link or another lifetime is new content under a reused ID: each learns only that the ID is taken.
+        for sender, recipient, extra in (("gemini", "claude", ()), ("codex", "gemini", ()),
+                                         ("codex", "claude", ("--reply-to", "error")),
+                                         ("codex", "claude", ("--ttl", "60"))):
+            with self.subTest(sender=sender, recipient=recipient, extra=extra):
+                result = self.run_cli("send", "--project", "demo", "--sender", sender, "--recipient", recipient,
+                                      "--id", "done", "--body", "hello", *extra, ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"],
+                                 "message retired after retention; id cannot be reused")
 
     def body_file(self, data, name="body.txt"):
         path = pathlib.Path(self.tmp.name) / name
