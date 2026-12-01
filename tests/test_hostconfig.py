@@ -531,6 +531,7 @@ class SetupCheckTests(unittest.TestCase):
         for entry, state in (({}, "unconfigured"), ({"command": "some-other-program"}, "foreign_registration"),
                              ({"command": str(self.program), "args": ["-I", "-m", "agent_huddle.mcp_server"]},
                               "legacy_registration"),
+                             ({"command": str(self.program), "args": self.args[1:]}, "foreign_registration"),
                              ({"command": str(self.program), "args": self.args, "env": {"PATH": "/untrusted"}},
                               "foreign_registration")):
             with self.subTest(state=state):
@@ -553,6 +554,7 @@ class SetupCheckTests(unittest.TestCase):
             else:
                 path.write_text(json.dumps({"mcpServers": {"agent-huddle": entry}}))
         with mock.patch.object(hostconfig, "_check_stdio", new_callable=mock.AsyncMock) as probe:
+            probe.return_value = "0.6.1-test"
             result = hostconfig.check_setup(self.home, self.task, self.program, names, self.codex)
         self.assertTrue(result["ok"])
         self.assertEqual([row["config"] for row in result["hosts"]], list(map(str, locations)))
@@ -560,6 +562,20 @@ class SetupCheckTests(unittest.TestCase):
             args = [*self.args[:-1], name] + (["--workspace", str(self.task)] if name == "cursor" else [])
             self.assertEqual(call.args, (self.program, args, self.home, self.task, self.codex))
         self.assertEqual(probe.await_count, len(names))
+        self.assertEqual([row.get("adapter_version") for row in result["hosts"]], ["0.6.1-test"] * len(names))
+
+    def test_installed_gemini_registration_reports_its_own_approval(self):
+        path = self.home / ".gemini/settings.json"
+        path.parent.mkdir()
+        entry = {"command": str(self.program), "args": [*self.args[:-1], "gemini-cli"]}
+        for policy, expected in (({}, False), ({"trust": False}, False), ({"trust": True}, True)):
+            with self.subTest(policy=policy):
+                path.write_text(json.dumps({"mcpServers": {"agent-huddle": {**entry, **policy}}}))
+                with mock.patch.object(hostconfig, "_check_stdio", new_callable=mock.AsyncMock, return_value="0.6"):
+                    result = hostconfig.check_setup(self.home, self.task, self.program, ("gemini-cli",), self.codex)
+                row, = result["hosts"]
+                self.assertEqual(row["status"], "verified")
+                self.assertIs(row.get("automatic_approval"), expected)
 
     def runtime(self, source):
         env = self.home / "installed runtime"
@@ -577,9 +593,11 @@ class SetupCheckTests(unittest.TestCase):
         # A real, offline venv starts the registered argv on Unix and Windows. The local fake answers only
         # the intended MCP tool and records every method, so merely proving the process starts cannot pass.
         self.runtime("""
-import json, sys
+import json, os, sys
 from pathlib import Path
-log = Path.cwd() / 'adapter-calls.log'
+log = Path.home() / 'adapter-calls.log'
+(Path.home() / 'launch.json').write_text(json.dumps([str(Path.cwd()), sys.flags.isolated,
+                                                     'HUDDLE_TEST_OWNER_TOKEN' in os.environ]))
 assert sys.argv[1:] == ['mcp', '--host', 'claude-code']
 for line in sys.stdin:
     msg = json.loads(line)
@@ -603,7 +621,10 @@ for line in sys.stdin:
         self.registration({"type": "stdio", "command": str(self.program), "args": self.args})
         shadow = self.repo / ".mcp.json"
         shadow.write_text(json.dumps({"mcpServers":{"agent-huddle":{"command":"do-not-run-from-project"}}}))
-        result = self.check()
+        with mock.patch.dict(os.environ, HUDDLE_TEST_OWNER_TOKEN="fixture-only"):
+            result = self.check()
+        self.assertEqual(json.loads((self.home / "launch.json").read_text()), [str(self.task), 1, False])
+        self.assertEqual(result["hosts"][0].get("adapter_version"), "0.6.0")
         self.assertEqual((result["hosts"][0]["verification_level"], result["hosts"][0]["status"]),
                          ("registered_stdio", "verified"))
         self.assertEqual(result["shadows"], [str(shadow)])

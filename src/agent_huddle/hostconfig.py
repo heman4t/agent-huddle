@@ -611,7 +611,7 @@ async def _check_stdio(command, args, home, workspace, codex_home):
                                              "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_STATE_HOME")
            if key in os.environ}
     env.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(codex_home))
-    proc = await asyncio.create_subprocess_exec(str(command), *args, cwd=home, env=env, stdin=asyncio.subprocess.PIPE,
+    proc = await asyncio.create_subprocess_exec(str(command), *args, cwd=workspace, env=env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=_CHECK_LIMIT)
     initial_error = asyncio.create_task(proc.stderr.read(4096))
 
@@ -666,9 +666,10 @@ async def _check_stdio(command, args, home, workspace, codex_home):
             info = json.loads(payload)
         if not isinstance(info, dict) or not isinstance(info.get("version"), str):
             raise _CheckFailure("adapter_error", "huddle_info returned an unrecognized result")
+        return info["version"]
 
     try:
-        await asyncio.wait_for(probe(), timeout=6)
+        return await asyncio.wait_for(probe(), timeout=6)
     finally:
         if proc.returncode is None:
             try:
@@ -722,13 +723,15 @@ def check_setup(home: Path, workspace: Path, python: Path, names: tuple, codex_h
             if name == "cursor":
                 args[-1] = str(workspace.resolve(strict=True))
             try:
-                asyncio.run(_check_stdio(python, args, home, workspace.resolve(strict=True), codex_home))
+                version = asyncio.run(_check_stdio(python, args, home, workspace.resolve(strict=True), codex_home))
             except _CheckFailure:
                 raise
             except (OSError, ValueError, TypeError, AttributeError, RecursionError, asyncio.TimeoutError):
                 raise _CheckFailure("adapter_error", "registered stdio adapter unavailable or returned invalid MCP") from None
-            row.update(status="verified", verification_level="registered_stdio",
+            row.update(status="verified", verification_level="registered_stdio", adapter_version=version,
                        detail="huddle_info replied over the registered adapter; host tool loading and approval unverified")
+            if name == "gemini-cli":
+                row["automatic_approval"] = entry.get("trust") is True
         except _CheckFailure as error:
             row.update(status=error.status, detail=str(error))
         except (ValueError, OSError, RecursionError):
