@@ -616,7 +616,8 @@ def main() -> int:
                 emit({"project": args.project, "agent": args.agent, "count": len(notices), "notices": notices})
             elif notices:
                 # Check, print and record in one turn per seat, so an overlapping hook reads this one's record.
-                # Not given the turn in time: another hook is announcing for this seat, so say nothing.
+                # Not given the turn in time: another hook is announcing for this seat, so say nothing. Where no
+                # lock can be had at all (a read-only state, no locks on its file system), due() decides alone.
                 with (nullcontext(True) if marker is None else turn(args.state)) as mine:
                     now = time.time()  # after any wait: an earlier time would read the record as a clock gone back
                     if mine and (marker is None or due(args.state, marker, args.cooldown, now)):

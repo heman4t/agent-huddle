@@ -2,9 +2,9 @@
 
 It lives in the user's state directory, never in or under a mailbox root, and nothing here writes a
 store: a mailbox may later be shared or served to other machines. Beside each state file is an empty lock
-file, so overlapping hooks of one seat take turns and the second reads the first one's record. It is a
-convenience, not a security boundary: any process of the same account can edit or delete either, which at
-worst repeats a line or holds one back until new mail arrives or the cooldown passes.
+file, so overlapping hooks of one seat take turns wherever it can be locked and the second reads the first
+one's record. It is a convenience, not a security boundary: any process of the same account can edit or
+delete either, which at worst repeats a line or holds one back until new mail arrives or the cooldown passes.
 """
 from __future__ import annotations
 
@@ -136,22 +136,40 @@ def _directories(path: Path) -> None:
     _refuse_unsafe(path)
 
 
+def _open_lock(path: Path) -> int | None:
+    """The lock file beside the state, opened; None where it cannot be made or opened though nothing there is
+    unsafe (a state the hook may not write, a lock file it may not write). Anything unsafe is refused."""
+    try:
+        _directories(path)
+        return os.open(_lock_file(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                       | getattr(os, "O_NONBLOCK", 0), 0o600)
+    except OSError:
+        _refuse_unsafe(path)  # a symlink or a wrong type the mkdir or the open failed on is still refused
+        return None
+
+
 @contextmanager
 def turn(path: Path) -> Iterator[bool]:
     """One hook of a seat at a time from due() to record(); yields False when another keeps it past _WAIT.
 
     An exclusive OS lock on the file beside the state, which is never replaced or removed: deleting a held
-    lock file would let a third hook lock a new one. The OS lets go when the process ends.
+    lock file would let a third hook lock a new one. The OS lets go when the process ends. Where no lock can be
+    made or taken for another reason (a read-only state, a file system without locks), it yields True holding
+    none: due() decides alone, as without the lock, and a record() that cannot write fails after the line.
     """
-    _directories(path)
-    lock = _lock_file(path)
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+    fd = _open_lock(path)
+    if fd is None:
+        yield True
+        return
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):  # swapped in after _refuse_unsafe looked
-            raise ProtocolError(f"refusing a non-regular file in the notices --cooldown state: {lock}")
+            raise ProtocolError(f"refusing a non-regular file in the notices --cooldown state: {_lock_file(path)}")
         end = time.monotonic() + _WAIT
-        while not (held := _try_lock(fd)) and time.monotonic() < end:
-            time.sleep(0.05)
+        try:
+            while not (held := _try_lock(fd)) and time.monotonic() < end:
+                time.sleep(0.05)
+        except OSError:  # not another hook, which is False, but a lock this file system lacks (ENOLCK, ENOTSUP)
+            held = True
         yield held
     finally:
         os.close(fd)

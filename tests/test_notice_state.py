@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -382,6 +383,89 @@ class NoticeStateTests(unittest.TestCase):
                 (lock.rmdir if name == "directory" else lock.unlink)()
                 self.assertEqual(cli(*argv), (0, LINE, ""))
         self.assertEqual(elsewhere.read_text(), "")  # never opened through the link
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX write permission, which root bypasses")
+    def test_a_state_the_hook_cannot_write_still_lets_it_say_the_line(self):
+        # A sandboxed hook may pass through the state directory but not write it: no lock, so due() decides alone.
+        argv = self.mail()
+        path = state_file(self.root, "demo", "reviewer")
+        home = self.top / "state"
+        home.mkdir(mode=0o500)
+        self.addCleanup(home.chmod, 0o700)
+        code, out, err = cli(*argv)
+        self.assertEqual((code, out), (2, LINE), err)  # said, then remembering it failed
+        self.assertIn("Permission denied", json.loads(err)["error"])
+        home.chmod(0o700)
+        self.assertEqual(cli(*argv), (0, LINE, ""))  # writable again: said, remembered, and the lock made
+        path.unlink()  # due again
+        path.with_suffix(".lock").chmod(0o400)  # a lock file this account may not open for writing
+        self.assertEqual(cli(*argv), (0, LINE, ""))
+        self.assertEqual(cli(*argv), (0, "", ""))  # remembered without the lock: the cooldown still holds
+
+    def test_a_file_system_without_locks_still_lets_the_hook_speak_but_a_busy_lock_does_not(self):
+        argv = self.mail()
+        path = state_file(self.root, "demo", "reviewer")
+        module, name = (notice_state.msvcrt, "locking") if os.name == "nt" else (notice_state.fcntl, "flock")
+        for number in (errno.ENOLCK, errno.EOPNOTSUPP):  # as some NFS and FUSE mounts answer
+            with self.subTest(error=errno.errorcode[number]), \
+                    mock.patch.object(module, name, side_effect=OSError(number, os.strerror(number))):
+                self.assertEqual(cli(*argv), (0, LINE, ""))  # no lock to take: due() decides alone
+                self.assertEqual(cli(*argv), (0, "", ""))  # and the record still holds the cooldown
+                path.unlink()
+        busy = PermissionError(errno.EACCES, "held") if os.name == "nt" else BlockingIOError(errno.EWOULDBLOCK, "held")
+        with mock.patch.object(module, name, side_effect=busy), mock.patch.object(notice_state, "_WAIT", 0.2):
+            self.assertEqual(cli(*argv), (0, "", ""))  # held by another hook past the bound: that one says the line
+        self.assertFalse(os.path.lexists(path))
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "symlinks and POSIX modes, which root bypasses")
+    def test_an_unsafe_entry_is_refused_before_printing_even_where_nothing_can_be_written(self):
+        # Made after the location was first checked, as a racing process could: going on without a lock is for a
+        # safe location that cannot be written, never for an unsafe one.
+        argv, missing = self.mail(), self.top / "missing"
+        home = self.top / "state"
+        notices = home / "agent-huddle" / "notices"
+        path = state_file(self.root, "demo", "reviewer")
+        lock = path.with_suffix(".lock")
+
+        def dangling_directory():  # creating the directory fails on it, and nothing else there can be written
+            home.mkdir()
+            notices.parent.symlink_to(missing)
+            home.chmod(0o500)
+
+        def file_for_directory():
+            notices.parent.mkdir(parents=True)
+            notices.write_text("")
+            notices.parent.chmod(0o500)
+
+        def directory_others_may_write():
+            notices.mkdir(parents=True)
+            notices.chmod(0o777)
+
+        def dangling_lock():  # opening the lock would fail on it
+            notices.mkdir(parents=True)
+            lock.symlink_to(missing)
+            notices.chmod(0o500)
+
+        for make, error in ((dangling_directory, "symlink"), (file_for_directory, "non-directory"),
+                            (directory_others_may_write, "writable by another account"), (dangling_lock, "symlink")):
+            with self.subTest(entry=make.__name__):
+                def late(*args):
+                    found = state_file(*args)
+                    make()
+                    return found
+                try:
+                    with mock.patch.object(notice_state, "state_file", late):
+                        code, out, err = cli(*argv)
+                    with self.assertRaisesRegex(ProtocolError, error), turn(path):  # refused by the turn itself
+                        self.fail("given a turn")
+                finally:
+                    for directory in (home, notices.parent, notices):
+                        if os.path.isdir(directory) and not os.path.islink(directory):
+                            directory.chmod(0o700)
+                    shutil.rmtree(home)
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertIn(error, json.loads(err)["error"])
+        self.assertFalse(os.path.lexists(missing))
 
 
 if __name__ == "__main__":

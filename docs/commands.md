@@ -138,11 +138,12 @@ counts as new mail. The remembered state lives with the caller, never in or unde
 `%LOCALAPPDATA%\agent-huddle\notices\`. One file per mailbox and seat, named by a hash, holding two numbers
 and a time: no path, name, body or session. Beside it is an empty `.lock` file of the same name: hooks of one
 seat that run at once take turns from the check to the record, so the second sees the first one's line and
-stays quiet, and one that waits more than about 2 seconds prints nothing and exits 0. A relative or missing
-state location, one inside the mailbox root, a symlink, a directory another account owns or may write, a
-directory where the file belongs, or anything but a regular file where the lock belongs is refused with exit 2,
-checked before the mailbox opens. The state is a convenience, not a security boundary: editing it can only
-repeat a line or hold one back until new mail or the cooldown.
+stays quiet, and one that waits more than about 2 seconds prints nothing and exits 0. Where no lock can be made
+or taken (a state directory the hook may not write, a file system without locks), the hook goes on without its
+turn. A relative or missing state location, one inside the mailbox root, a symlink, a directory another account
+owns or may write, a directory where the file belongs, or anything but a regular file where the lock belongs is
+refused with exit 2, checked before the mailbox opens. The state is a convenience, not a security boundary:
+editing it can only repeat a line or hold one back until new mail or the cooldown.
 
 One known case holds a line back: restoring a snapshot *into* the existing `mailbox.sqlite3` (for example with
 `cp` or SQLite's `.restore`) keeps the file's identity, so if the seat's newest row number comes back equal to
