@@ -178,8 +178,8 @@ queued ──> received ──> running ──> completed
 the actual outcome. A plain reply that needs no work still goes received, running, completed to close it.
 `send --reply-to ID --complete` closes the original you are answering as you reply: the reply is stored and the
 original is acknowledged received, running and completed in the same transaction. The reply is a new message,
-which its own recipient acknowledges as usual. If the original is already completed or failed, or has expired
-(running work included), nothing happens at all; `ack` still records how expired running work ended.
+which its own recipient acknowledges as usual. The original follows `ack`'s rules: if it is already completed or
+failed, or expired before it was started, nothing happens at all; expired work already running may still finish.
 Sending a message, a notice, `watch` or reading the inbox changes no state. Acknowledging never runs anything:
 whether a message's request is authorized is for the owner to say, not the message.
 

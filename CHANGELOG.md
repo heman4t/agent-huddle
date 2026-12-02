@@ -11,9 +11,10 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
   yet". The other fields are unchanged.
 - `send --reply-to ID --complete` (MCP: `huddle_send` with `reply_to` and `complete: true`) stores the reply and
   acknowledges the original received, running and completed in one transaction. Only the original's recipient
-  can do it, with its seat's session. An original that is already completed or failed, or has expired (running
-  work included), is refused and nothing is sent; `ack` still records how expired running work ended. When a
-  retry of a reply that was already stored cannot complete the original, the error says the reply is stored.
+  can do it, with its seat's session. It follows `ack`'s rules: an original that is already completed or failed,
+  or expired before it was started, is refused and nothing is sent; expired work that was already running may
+  still be completed. When a retry of a reply that was already stored cannot complete the original, the error
+  says the reply is stored.
 
 **Changed**
 

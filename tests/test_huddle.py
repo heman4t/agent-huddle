@@ -820,14 +820,16 @@ class HuddleTests(unittest.TestCase):
         for to, state in (("done", "completed"), ("rejected", "failed")):
             with self.subTest(original=to):
                 self.assertEqual(refused("re-" + to, to), f"cannot complete the reply-to message: it is already {state}")
-        # An expired original is refused whatever its state, running work included: the sender stopped waiting.
-        for to, state in (("expired", "queued"), ("claimed", "received"), ("late", "running")):
+        # The ack machine's rule: an expired message cannot be received or started, so one not yet running is refused.
+        for to, state in (("expired", "queued"), ("claimed", "received")):
             with self.subTest(original=to):
-                self.assertEqual(refused("re-" + to, to), "cannot complete the reply-to message: it has expired")
+                self.assertEqual(refused("re-" + to, to),
+                                 "cannot complete the reply-to message: it expired before it was started")
                 self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", to)["state"],
                                  state)
-        # ack still records how expired running work ended, as a step of its own.
-        self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "late", "--state", "completed")
+        # Work already running may finish after it expired, as with ack.
+        self.reply("re-late", "late", "--complete")
+        self.assertEqual(self.history("late")[-1], ("claude", "completed"))
         # Only the original's recipient can reply, and --complete needs a message to complete.
         self.send("asked")
         result = self.run_cli("send", "--project", "demo", "--sender", "gemini", "--recipient", "codex", "--id", "re-x",
@@ -837,7 +839,8 @@ class HuddleTests(unittest.TestCase):
                               "--body", "done", "--complete", ok=False)
         self.assertEqual(json.loads(result.stderr)["error"], "complete requires a reply-to message")
         self.assertEqual(self.history("asked"), [])
-        self.assertEqual(self.run_cli("inbox", "--project", "demo", "--agent", "codex"), [])
+        self.assertEqual([r["message_id"] for r in self.run_cli("inbox", "--project", "demo", "--agent", "codex")],
+                         ["re-late"])
 
     def test_a_reply_retry_with_complete_says_its_reply_was_already_stored(self):
         # A plain reply landed earlier; a retry adding --complete cannot close the original. Nothing new is sent, and
@@ -848,7 +851,7 @@ class HuddleTests(unittest.TestCase):
         self.finish("rejected", "failed")
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
             db.execute("UPDATE messages SET expires_at = ? WHERE message_id = 'slow'", (time.time() - 1,))
-        for to, problem in (("rejected", "it is already failed"), ("slow", "it has expired")):
+        for to, problem in (("rejected", "it is already failed"), ("slow", "it expired before it was started")):
             with self.subTest(original=to):
                 before = self.history(to)
                 result = self.reply("re-" + to, to, "--complete", ok=False)

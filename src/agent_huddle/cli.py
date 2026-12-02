@@ -328,16 +328,16 @@ class Mailbox(ChannelStore):
     def _complete(self, reply: Message, now: float, *, new: bool) -> None:
         """Step the message a reply answers to completed, as its recipient, inside the reply's transaction.
 
-        Only an open message that has not expired: an expired one's sender stopped waiting, and how expired running
-        work ended is for ack alone to record. A new reply never completes a message twice; a retry of the reply that
-        completed it is harmless.
+        The ack machine's rules, checked here first so that a retry's error can say its reply is stored: an open
+        message only, and an expired one only if it was already running, since an expired message cannot be received
+        or started. A new reply never completes a message twice; a retry of the reply that completed it is harmless.
         """
         original = self.get(reply.project, reply.reply_to)
         problem = None
         if original.state == "failed" or (new and original.state == "completed"):
             problem = f"it is already {original.state}"
-        elif original.state != "completed" and now >= original.expires_at:
-            problem = "it has expired"
+        elif original.state in ("queued", "received") and now >= original.expires_at:
+            problem = "it expired before it was started"
         if problem is not None:
             # A retry's reply was stored by an earlier send: say so, or its sender may send it again under a new ID.
             stored = "" if new else "; the reply under this id was already stored and is unchanged"

@@ -74,10 +74,10 @@ agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id I
 - `--complete` (with `--reply-to` only) also acknowledges the original as completed, in the same transaction
   as the reply. Only the original's recipient can reply, with its seat's `--session`. The original goes through
   each step `ack` would take (queued to received, running, completed), each recorded as an acknowledgement.
-  If the original is already completed or failed, or has expired (running work included), the command is
-  refused and nothing is sent. Expired running work can still be marked completed with `ack`, as a step of its
-  own. A retry of the same reply with `--complete` returns the stored reply and completes the original if it
-  is still open; if it cannot, the error says the reply was already stored.
+  If the original is already completed or failed, or expired before it was started, the command is refused
+  and nothing is sent. Expired work that was already running may still be completed, as with `ack`. A retry
+  of the same reply with `--complete` returns the stored reply and completes the original if it is still
+  open; if it cannot, the error says the reply was already stored.
 - `--ttl SECONDS` is the lifetime, more than 0 and at most 86,400, the default.
 
 Sender and recipient must differ and be on the same channel. Prints the stored message and `recipient_seat`:
