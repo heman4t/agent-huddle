@@ -135,6 +135,8 @@ class _Seat:
 @dataclass
 class _Chat:
     seat: _Seat | None = None
+    # A reader may see this chat's lease only before its join begins or after its claim commits or rolls back.
+    joining: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 class Adapter:
@@ -222,7 +224,7 @@ class Adapter:
     def _active(self, chat: _Chat) -> _Seat | None:
         """Check the current ownership without touching the mailbox or acquiring a lease."""
         while True:
-            with self._lock:
+            with chat.joining, self._lock:
                 seat = chat.seat
                 if seat is None:
                     return None
@@ -233,7 +235,7 @@ class Adapter:
                 uri = (seat.root / "mailbox.sqlite3").as_uri() + "?mode=ro"
                 with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
                     owner = _owner(db, seat.project, seat.identity)
-            with self._lock:
+            with chat.joining, self._lock:
                 if chat.seat is not seat or self._leases.get(path) is not entry:
                     continue  # a rejoin or a committed write changed the lease while we read the record
                 if self._owns(seat, entry, owner):
@@ -451,9 +453,13 @@ class Adapter:
         while True:
             pending_os_release = False
             try:
-                result = team_join_registration(registration, self.host, key.key, given["channel"],
-                                                path=Path(place["workspace"]), lease_claim=claim,
-                                                reclaimable=reclaimable)
+                with chat.joining:
+                    result = team_join_registration(registration, self.host, key.key, given["channel"],
+                                                    path=Path(place["workspace"]), lease_claim=claim,
+                                                    reclaimable=reclaimable)
+                    with self._lock:
+                        chat.seat = _Seat(registration, result["agent"], result["channel"], result["identity"],
+                                          key.key)
                 break
             except ProtocolError as error:
                 # Retry outside the transaction. Only an otherwise eligible candidate could become available.
@@ -470,8 +476,6 @@ class Adapter:
                     return {"status": "choose_channel", "problem": error.problem, "candidates": error.candidates,
                             "notice": NOTICE, "next": "Ask the owner which channel to join, then call huddle_join with it."}
                 raise
-        with self._lock:
-            chat.seat = _Seat(registration, result["agent"], result["channel"], result["identity"], key.key)
         return {**{name: result[name] for name in ("status", "selection", "route_path", "identity", "channel",
                                                    "project", "identity_claimed")},
                 "role": result["agent"], "identity_source": key.source, "workspace_source": place["workspace_source"],

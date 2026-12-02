@@ -584,6 +584,38 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("huddle_join", self.failure(adapter, "huddle_inbox", meta={"threadId": "thread-a"}))
         self.assertIn("huddle_join", self.failure(adapter, "huddle_leave", meta={"threadId": "thread-a"}))
 
+    def test_read_overlapping_a_waiting_rejoin_preserves_the_committed_lease(self):
+        from concurrent.futures import ThreadPoolExecutor, wait
+        from agent_huddle import adapter as module
+        adapter, meta = self.adapter(), {"threadId": "rejoining"}
+        former = Lease.try_acquire(lease_path(self.root, "demo", "codex-build"))
+        self.addCleanup(former.close)
+        self.call(adapter, "huddle_join", meta=meta)
+        former.close()
+        join, active = module.team_join_registration, adapter._active
+        checking, reads = threading.Event(), []
+
+        def read(chat):
+            checking.set()
+            return active(chat)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def concurrent_join(*args, lease_claim, **kwargs):
+                def claim(*args):
+                    lease_claim(*args)
+                    reads.append(pool.submit(self.call, adapter, "huddle_info", meta=meta))
+                    self.assertTrue(checking.wait(5))
+                    # Allow the read to finish against the old database or to wait for this commit.
+                    wait(reads, timeout=0.2)
+                return join(*args, lease_claim=claim, **kwargs)
+
+            with mock.patch.object(module, "team_join_registration", concurrent_join), mock.patch.object(
+                    adapter, "_active", read):
+                self.assertEqual(self.call(adapter, "huddle_join", meta=meta)["status"], "already_joined")
+        self.assertIsNotNone(reads[0].result()["joined"])
+        self.assertEqual(self.call(adapter, "huddle_info", meta=meta)["joined"]["lease"], "held")
+        self.assertIsNone(Lease.try_acquire(lease_path(self.root, "demo", "codex-build")))
+
     def test_committed_leave_cleanup_preserves_a_same_chat_rejoin(self):
         from agent_huddle import adapter as module
         adapter, meta = self.adapter(), {"threadId": "thread-a"}
