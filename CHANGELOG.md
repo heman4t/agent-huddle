@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The quickstart and tutorial use a dedicated demo mailbox. The install guide shows a roster that
+  Claude Code and Gemini CLI can join, and the upgrade guide covers existing fixed-identity seats.
+- The agent skills explain how to wait for mail while an owner-requested task is active and when to
+  stop waiting. Workspace binding recognizes managed skill copies from 0.6.0 during an update.
+
 ## 0.6.0 (2026-12-02)
 
 The mailbox format changes: the first command that opens a 0.5.0 mailbox upgrades it in place, and 0.5.0 then
