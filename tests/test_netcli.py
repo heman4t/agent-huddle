@@ -1,0 +1,173 @@
+"""Exercise the foreground hub and owner invite CLI using disposable local state."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import warnings
+
+from agent_huddle import cli, pairing
+from agent_huddle.discovery import bind
+
+
+class HubCommandTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.top = Path(temp.name).resolve()
+        self.root = self.top / "mail"
+        self.workspace = self.top / "work"
+        self.workspace.mkdir()
+        cli.create_configuration(self.root, "demo", ["builder", "reviewer"])
+        cli.Mailbox(self.root, cli.load_configuration(self.root)).close()
+        bind(self.workspace, self.root, "demo", "work", {"codex": "builder"})
+        previous = Path.cwd()
+        os.chdir(self.workspace)
+        self.addCleanup(os.chdir, previous)
+
+    def run_cli(self, *args, ok=True):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", ["agent-huddle", *args]), redirect_stdout(out), redirect_stderr(err):
+            code = cli.entrypoint()
+        self.assertEqual(code, 0 if ok else 2, err.getvalue())
+        return json.loads(out.getvalue() if ok else err.getvalue())
+
+    def test_join_refuses_an_unapproved_positional_invite_without_echoing_it(self):
+        secret = "ah1:hub.example:8770:1234-5678-9ABC-DEFG"
+        error = self.run_cli("remote", "join", secret, ok=False)
+        self.assertNotIn(secret, str(error))
+        self.assertIn("--code-stdin", str(error))
+
+    def test_prompt_stops_when_terminal_cannot_disable_echo(self):
+        from agent_huddle import clientconf, netcli, remote
+        def echo_fallback(prompt):
+            warnings.warn("cannot hide input", netcli.getpass.GetPassWarning)
+            return "must never read input with echo"
+        with mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(clientconf, "preflight_pairing"), \
+                mock.patch.object(netcli.getpass, "getpass", side_effect=echo_fallback), \
+                mock.patch.object(remote, "pair_remote", side_effect=AssertionError("input was read with echo")):
+            error = self.run_cli("remote", "join", ok=False)
+        self.assertIn("--code-stdin", error["error"])
+
+    def test_join_saves_the_proved_receipt_and_only_prints_public_fields(self):
+        from agent_huddle import clientconf, remote
+        from types import SimpleNamespace
+        line = "ah1:hub.example:8770:1234-5678-9ABC-DEFG"
+        fake = SimpleNamespace(short_key="abcd-0123-4567-89ef", reply={"credential": "private-test-value"})
+        with mock.patch.object(sys, "stdin", io.StringIO(line + "\r\n")), \
+                mock.patch.object(clientconf, "preflight_pairing") as preflight, \
+                mock.patch.object(remote, "pair_remote", return_value=fake) as pair, \
+                mock.patch.object(clientconf, "save_pairing", return_value={"project":"demo"}) as save:
+            result = self.run_cli("remote", "join", "--code-stdin", "--workspace", str(self.workspace))
+        pair.assert_called_once_with(line)
+        preflight.assert_called_once_with(workspace=self.workspace)
+        save.assert_called_once_with(fake, workspace=self.workspace)
+        self.assertEqual(result, {"project":"demo", "short_key":fake.short_key})
+
+    def test_invalid_endpoint_refused_before_any_hub_files_are_created(self):
+        for args in (("--bind", "0.0.0.0"), ("--port", "0"), ("--port", "65536")):
+            with self.subTest(args=args):
+                self.run_cli("serve", *args, ok=False)
+        self.assertFalse((self.root / "hub").exists())
+        self.assertFalse((self.root / "network.sqlite3").exists())
+
+    def test_expiring_grant_can_be_listed_and_revoked_by_id(self):
+        from agent_huddle import netcli, server
+        from agent_huddle.grants import PairingStore
+        with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
+            self.run_cli("serve")
+        invite = self.run_cli("remote", "invite", "--name", "desk", "--expires", "30d", "--full-pin")
+        self.assertGreater(invite["grant_expires_at"], 0)
+        line = pairing.parse_join_line(invite["join_line"])
+        store = PairingStore(self.root / "network.sqlite3")
+        nonce = pairing.new_nonce()
+        machine = store.redeem(peer_ip="127.0.0.1", fingerprint=line.pin, nonce=nonce,
+                               proof=pairing.client_proof(pairing.invite_key(line.code), line.pin, nonce))
+        self.assertEqual(self.run_cli("remote", "list")["machines"][0]["machine_id"], machine["machine_id"])
+        self.assertTrue(self.run_cli("remote", "revoke", machine["machine_id"])["revoked"])
+        self.assertFalse(self.run_cli("remote", "revoke", machine["machine_id"])["revoked"])
+        self.assertEqual(self.run_cli("remote", "list")["machines"], [])
+
+    def test_expiry_units(self):
+        from agent_huddle import netcli
+        for duration, seconds in (("15m", 900), ("7h", 25200), ("30d", 2592000), ("1s", 1)):
+            self.assertEqual(netcli.grant_lifetime(duration), seconds)
+        for bad in ("30", "30 days", "0d", "-3d", "1.5h", "1w"):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                netcli.grant_lifetime(bad)
+
+    def test_serve_persists_only_a_bound_endpoint_and_invite_uses_its_identity(self):
+        from agent_huddle import netcli, server
+        from agent_huddle.grants import PairingStore
+
+        with mock.patch.object(server, "PairingServer") as listen, mock.patch.object(netcli, "_serve_requests"):
+            self.run_cli("serve", "--bind", "192.168.5.7", "--port", "8870")
+            self.assertEqual([c.args[0] for c in listen.call_args_list],
+                             [("127.0.0.1", 8870), ("192.168.5.7", 8870)])
+            self.assertIs(listen.call_args_list[0].kwargs["limits"], listen.call_args_list[1].kwargs["limits"])
+            settings = self.root / "hub" / "listen.json"
+            original = settings.read_bytes()
+            listen.reset_mock()
+            self.run_cli("--root", str(self.root), "serve")
+            self.assertEqual([c.args[0] for c in listen.call_args_list],
+                             [("127.0.0.1", 8870), ("192.168.5.7", 8870)])
+            listen.side_effect = [mock.MagicMock(), OSError("address unavailable")]
+            self.run_cli("serve", "--bind", "10.1.2.3", "--port", "8871", ok=False)
+            self.assertEqual(settings.read_bytes(), original)
+        invite = self.run_cli("remote", "invite", "--name", "desk", "--roles", "builder", "--channels",
+                              "work", "--no-send", "--from", "127.0.0.0/8", "--full-pin")
+        line = pairing.parse_join_line(invite["join_line"])
+        self.assertEqual(line.addresses, (("192.168.5.7", 8870),))
+        self.assertEqual(invite["short_key"], pairing.short_key(line.pin))
+        nonce = pairing.new_nonce()
+        store = PairingStore(self.root / "network.sqlite3")
+        reply = store.redeem(peer_ip="127.0.0.1", fingerprint=line.pin, nonce=nonce,
+                             proof=pairing.client_proof(pairing.invite_key(line.code), line.pin, nonce))
+        self.assertEqual((reply["roles"], reply["channels"], reply["aliases"], reply["default_channel"],
+                          reply["send_allowed"]), (["builder"], ["work"], {"codex": "builder"}, "work", False))
+        self.assertEqual(reply["addresses"], ["192.168.5.7:8870"])
+
+    def test_default_loopback_and_grant_and_incomplete_identity(self):
+        from agent_huddle import netcli, server
+        with mock.patch.object(server, "PairingServer") as listen, mock.patch.object(netcli, "_serve_requests"):
+            self.run_cli("serve")
+            self.assertEqual([c.args[0] for c in listen.call_args_list], [("127.0.0.1", 8770)])
+        short = self.run_cli("remote", "invite", "--name", "laptop")
+        self.assertIsNone(pairing.parse_join_line(short["join_line"]).pin)
+        self.assertEqual(short["roles"], ["builder", "reviewer"])
+        self.assertIsNone(short["channels"])
+        self.assertTrue(short["send_allowed"])
+        self.run_cli("remote", "invite", "--name", "desk", "--roles", "unassigned", ok=False)
+        hub = self.root / "hub"
+        saved = (hub / "cert.pem").read_bytes()
+        (hub / "key.pem").unlink()
+        self.run_cli("remote", "invite", "--name", "desk", ok=False)
+        self.run_cli("serve", ok=False)
+        self.assertEqual((hub / "cert.pem").read_bytes(), saved)
+        self.assertFalse((hub / "key.pem").exists())
+
+    def test_an_explicit_root_uses_its_own_roster_without_the_current_checkouts_aliases(self):
+        from agent_huddle import netcli, server
+        other = self.top / "second"
+        cli.create_configuration(other, "second", ["reader", "writer"])
+        root = ("--root", str(other))
+        with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
+            self.run_cli(*root, "serve")
+        invite = self.run_cli(*root, "remote", "invite", "--project", "second", "--name", "desk")
+        self.assertEqual((invite["project"], invite["roles"], invite["aliases"], invite["default_channel"],
+                          invite["repo_ids"]), ("second", ["reader", "writer"], {}, None, []))
+        self.run_cli(*root, "remote", "invite", "--project", "demo", "--name", "wrong", ok=False)
+        self.assertFalse((self.root / "hub").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX mailbox permissions")
+    def test_serve_refuses_an_existing_shared_directory_without_creating_hub_files(self):
+        self.root.chmod(0o755)
+        self.addCleanup(self.root.chmod, 0o700)
+        self.run_cli("--root", str(self.root), "serve", ok=False)
+        self.assertFalse((self.root / "hub").exists())
+        self.assertFalse((self.root / "network.sqlite3").exists())

@@ -338,7 +338,7 @@ agent-huddle capabilities
 
 What this installed CLI supports, without opening a mailbox: `package_version`, `protocol_version`,
 `commands`, `channel_session_required_for`, `transport`, `seat_ownership` (`"cooperative"`; see
-[security.md](security.md#seat-ownership-is-cooperative)), `network_service`, `optional_interfaces`,
+[security.md](security.md#seat-ownership-is-cooperative)), `network_service`, `network_operations`, `optional_interfaces`,
 `executes_messages` (false) and `background_wake_verified` (false). `optional_interfaces` names `mcp`, the
 `agent-huddle-mcp` server that needs the `mcp` extra, and `mcp_adapter`, the `agent-huddle mcp` adapter, which
 needs none (`extra` is null) and speaks stdio.
@@ -425,6 +425,71 @@ same machine and role may take the seat. A CLI seat stays with its holder until 
 With `--host claude-code --wake`, the adapter polls its joined seat for unread mail and posts a fixed notice to
 the chat's own inbox socket. This is opt-in. It requires both `CLAUDE_CODE_MESSAGING_SOCKET` and
 `CLAUDE_CODE_MESSAGING_TOKEN`. Message IDs and bodies stay in the mailbox.
+
+### `agent-huddle serve`
+
+```text
+agent-huddle serve [--bind ADDRESS] [--port PORT]
+agent-huddle --root MAILBOX serve [--bind ADDRESS] [--port PORT]
+```
+
+Run the foreground TLS pairing endpoint for a bound checkout or an explicitly named private mailbox.
+The first start listens on `127.0.0.1:8770`. To pair a machine on your LAN, give the hub's numeric private
+address with `--bind`. An additional address shares the same port and limits with the IPv4 loopback listener.
+The first JSON line reports the advertised endpoint once all listeners are ready. Press Ctrl+C to stop.
+
+The hub keeps its certificate and private key in `hub/cert.pem` and `hub/key.pem` under the mailbox root.
+It saves a changed address or port in `hub/listen.json` after binding succeeds. The next start and the next
+invite reuse that endpoint. The listener handles pairing through `POST /v1/pair` and authenticated status
+through `POST /v1/hello`.
+An interrupted first start can leave only one identity file. For an established hub, restore its matching
+certificate and key from backup. If you have confirmed this hub was never used, move the leftover aside
+before starting again. The command preserves the existing file.
+
+### `agent-huddle remote`
+
+```text
+agent-huddle remote list
+agent-huddle --root MAILBOX remote list --project PROJECT
+agent-huddle remote invite --name NAME [--roles ROLE,...] [--channels CHANNEL,...] [--no-send]
+                           [--from CIDR] [--expires DURATION] [--full-pin]
+agent-huddle --root MAILBOX remote invite --project PROJECT --name NAME [options]
+agent-huddle remote join [--code-stdin | --code-arg LINE] [--workspace PATH]
+agent-huddle remote bind HUB_ID [--workspace PATH]
+agent-huddle remote status [HUB_ID]
+agent-huddle remote revoke MACHINE_NAME_OR_ID
+agent-huddle --root MAILBOX remote revoke --project PROJECT MACHINE_NAME_OR_ID
+```
+
+List the machines paired with this project on the local hub. Inside a bound checkout, `remote list` finds the
+project from the current directory. To select a configured project explicitly, supply both `--root` and
+`--project`. The JSON result contains `project` and a `machines` array. Each row gives the machine's
+`machine_id`, `name` and `project`. A project with no network database returns an empty list. Listing is
+read-only and works while the hub is offline.
+
+After starting the hub, run `remote invite` to issue a single-use code valid for ten minutes. Its JSON output
+shows the grant, the `join_line` to share privately with the joining machine, and the short certificate key
+to compare. `--full-pin` adds the full certificate fingerprint to the line. A loopback endpoint requires
+a tunnel for a machine elsewhere.
+
+Invites default to all base roles in the project's roster, all channels and permission to send. Narrow the grant
+with `--roles`, `--channels`, `--no-send` and an optional source network in `--from`. An invite issued from the
+bound checkout carries its matching provider aliases, permitted default channel and normalized Git origin when
+available. With an explicit mailbox and project, the invite takes its roles from that project's roster.
+Set `--expires 30d` for a machine that should lose access in 30 days. Durations accept whole seconds
+(`s`), minutes (`m`), hours (`h`) or days (`d`). The default grant lasts until revoked. The invite code
+itself always expires after ten minutes or on first use, whichever comes first.
+
+On the joining machine, run `remote join` and enter the invite at the hidden prompt. A script can send a
+single line on standard input with `--code-stdin`. Passing it with `--code-arg` exposes the invite to shell
+history and the process list. The receipt shows the short certificate key to compare with the hub, the paired
+project, and the location of the private credential file. Add `--workspace PATH` to bind a specific checkout.
+To bind a checkout later using the saved credential, run `remote bind HUB_ID` in that checkout.
+
+From a remotely bound checkout, run `remote status` to reconnect using the saved certificate and read the
+current project and permissions. Outside the checkout, supply the hub ID printed by `remote join`.
+On the hub, `remote revoke NAME` removes the paired machine's grant. Use its ID from `remote list` if the
+name appears more than once. Its next authenticated status request is refused.
 
 ### `agent-huddle seats`
 

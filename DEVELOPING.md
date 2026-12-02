@@ -28,6 +28,9 @@ built distributions.
 | `src/agent_huddle/wake.py` | The opt-in Claude Code wake: one fixed, body-free notice to the chat's own inbox socket, auth line first, with a cooldown. |
 | `src/agent_huddle/pairing.py` | Network pairing: the invite code and how a typed code is read and shown, the version 1 pairing proofs, their encodings and the short key, and the join line (`ah1:` addresses, code and optional pin). |
 | `src/agent_huddle/tlspin.py` | The hub's TLS identity: its Ed25519 key and self-signed certificate (RFC 8032 and RFC 8410, the only crypto written here), and the TLS 1.3 server, pinned-client and pairing contexts. |
+| `src/agent_huddle/netcli.py`, `server.py` | The foreground hub, owner commands, and HTTP handlers for pairing and authenticated status. |
+| `src/agent_huddle/netapi.py`, `grants.py` | Request validation, pairing rate limits, invite redemption, machine authentication and project-scoped revocation. |
+| `src/agent_huddle/remote.py`, `clientconf.py` | The pairing client, pinned reconnects, private per-hub credentials and public workspace bindings. |
 | `bootstrap.py` | Verified install, the workspace launcher (`LAUNCHER`) and the project skill (`BOUND_SKILL`). |
 
 The SQLite indexes are still named `bridge_*`, from the project's first name. Renaming them would change the
@@ -50,8 +53,9 @@ show the original expiry after a retry. If the response is lost, delivery is unk
 message with the same ID.
 To compare lifetimes on retry, the mailbox checks `created_at + ttl` against the expiry stored in SQLite.
 Very close fractional lifetimes can round to the same timestamp.
-This library entry point installs no listener. Header negotiation, authentication, grants, immutable message
-origin, wait, the hub and the client are pending.
+The foreground hub currently serves `/v1/pair` and `/v1/hello`. Exposing `/v1/send` over that listener
+still requires binding an authenticated machine to a channel seat in the mailbox transaction.
+
 ## Pairing contract for `POST /v1/pair` (version 1)
 
 `pairing.py` computes every value and proof below; the hub and the client follow the rules. The five vectors in

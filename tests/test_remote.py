@@ -1,0 +1,253 @@
+"""Client pairing over deterministic in-memory TLS/HTTP fixtures."""
+from io import BytesIO
+import json
+import ssl
+from unittest import TestCase, mock
+
+from agent_huddle import pairing, remote
+
+
+class Reply:
+    def __init__(self, body=b"", status=200, *, length=None):
+        self.status = status
+        self.length = len(body) if length is None else length
+        self.stream = BytesIO(body)
+        self.read = mock.Mock(wraps=self.stream.read)
+
+    def getheader(self, name):
+        return {"Content-Type": "application/json", "X-Huddle-Protocol": "1"}.get(name)
+
+    def close(self):
+        self.stream.close()
+
+
+class RemotePairTests(TestCase):
+    def setUp(self):
+        self.code = "0000-1111-2222-3333"
+        self.line = f"ah1:one.example:8770,two.example:8770:{self.code}"
+        self.der = b"offline test DER"
+        self.fp = pairing.fingerprint(self.der)
+        self.mach = "1" * 32
+        self.hub = "2" * 32
+        self.credential = "ah1_" + self.mach + "_" + "e" * 64
+        self.fields = dict(hub_id=self.hub, machine_id=self.mach, credential=self.credential,
+                           project="demo", roles=["builder"], channels=None, aliases={}, default_channel=None,
+                           addresses=["two.example:8770", "one.example:8770"], repo_ids=[], send_allowed=True)
+        self.conn = mock.Mock()
+        self.conn.sock.getpeercert.return_value = self.der
+        self.factory = self.enter_patch(mock.patch.object(remote, "HTTPSConnection", return_value=self.conn))
+        self.conn.getresponse.side_effect = self.reply
+
+    def enter_patch(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def reply(self, **updates):
+        method, path, = self.conn.request.call_args.args
+        self.assertEqual((method, path), ("POST", "/v1/pair"))
+        request = json.loads(self.conn.request.call_args.kwargs["body"])
+        self.assertEqual(set(request), {"nonce", "proof"})
+        key, nonce = pairing.invite_key(self.code), bytes.fromhex(request["nonce"])
+        self.assertEqual(request["proof"], pairing.client_proof(key, self.fp, nonce).hex())
+        fields = {**self.fields, **updates}
+        proof = pairing.server_proof(key, self.fp, nonce, fields["credential"]).hex()
+        return Reply(json.dumps({"server_proof": proof, **fields}).encode())
+
+    def test_one_connection_verifies_full_pin_and_returns_grant_and_der(self):
+        paired = remote.pair_remote(self.line + ":sha256=" + self.fp.hex())
+        self.assertEqual(paired.peer_der, self.der)
+        self.assertEqual(paired.short_key, pairing.short_key(self.fp))
+        self.assertEqual(paired.reply, {**self.fields, "server_proof": paired.reply["server_proof"]})
+        self.assertNotIn(self.credential, repr(paired))
+        self.assertEqual(self.conn.auto_open, 0)
+        self.conn.sock.getpeercert.assert_called_once_with(binary_form=True)
+        self.conn.close.assert_called_once()
+        self.assertEqual(self.factory.call_count, 1)
+        self.assertEqual(self.conn.request.call_args.kwargs["headers"]["X-Huddle-Protocol"], "1")
+        self.assertEqual(self.factory.call_args.kwargs["context"].minimum_version, ssl.TLSVersion.TLSv1_3)
+
+    def test_pin_mismatch_sends_nothing(self):
+        with self.assertRaisesRegex(remote.PairingError, "certificate") as caught:
+            remote.pair_remote(self.line + ":sha256=" + ("00" * 32))
+        self.assertNotIsInstance(caught.exception, remote.PairingOutcomeUnknown)
+        self.conn.request.assert_not_called()
+        self.conn.close.assert_called_once()
+        self.assertEqual(self.factory.call_count, 1)
+
+    def test_only_connect_failure_uses_next_address_and_each_call_gets_a_fresh_nonce(self):
+        first = mock.Mock()
+        first.connect.side_effect = OSError("offline fixture")
+        self.factory.side_effect = [first, self.conn, self.conn]
+        remote.pair_remote(self.line)
+        remote.pair_remote(self.line)
+        self.assertEqual([c.args[:2] for c in self.factory.call_args_list],
+                         [("one.example", 8770), ("two.example", 8770), ("one.example", 8770)])
+        first.request.assert_not_called()
+        first.close.assert_called_once()
+        self.assertEqual(len({json.loads(c.kwargs["body"])["nonce"] for c in self.conn.request.call_args_list}), 2)
+
+    def test_all_addresses_unreachable_means_nothing_sent(self):
+        self.conn.connect.side_effect = OSError("offline fixture")
+        with self.assertRaisesRegex(remote.PairingError, "Nothing sent") as caught:
+            remote.pair_remote(self.line)
+        self.assertNotIsInstance(caught.exception, remote.PairingOutcomeUnknown)
+        self.assertEqual(self.factory.call_count, 2)
+        self.conn.request.assert_not_called()
+
+    def test_lost_response_and_failed_submission_have_unknown_outcome(self):
+        for stage in ("request", "getresponse"):
+            with self.subTest(stage=stage):
+                self.factory.reset_mock()
+                getattr(self.conn, stage).side_effect = OSError(self.credential)
+                with self.assertRaises(remote.PairingOutcomeUnknown) as caught:
+                    remote.pair_remote(self.line)
+                self.assertIn("new invite", str(caught.exception))
+                self.assertIn("remote list", str(caught.exception))
+                self.assertNotIn(self.credential, str(caught.exception))
+                self.assertEqual(self.factory.call_count, 1)
+                getattr(self.conn, stage).side_effect = None
+
+    def test_unusable_200_does_not_return_credentials_or_retry(self):
+        cap = 512 * 1024
+        oversized = Reply(length=cap + 1)
+        def duplicate_field():
+            raw = self.reply().stream.getvalue()
+            return Reply(raw[:-1] + b', "send_allowed": true}')
+
+        for response in (lambda: oversized, duplicate_field, lambda: Reply(b"broken"),
+                         lambda: Reply(b"{}", length=30), lambda: self.reply(server_proof="0" * 64),
+                         lambda: self.reply(machine_id="a" * 32), lambda: self.reply(addresses=[""]),
+                         lambda: self.reply(send_allowed=1), lambda: self.reply(unexpected="field"),
+                         lambda: self.reply(hub_id="0"), lambda: self.reply(credential="ah1_wrong"),
+                         lambda: self.reply(default_channel="unset", channels=[]),
+                         lambda: self.reply(aliases={"codex": "ungranted"}),
+                         lambda: self.reply(channels="all"), lambda: self.reply(roles=[])):
+            with self.subTest(response=response):
+                self.factory.reset_mock()
+                self.conn.getresponse.side_effect = response
+                with self.assertRaises(remote.PairingOutcomeUnknown) as caught:
+                    remote.pair_remote(self.line)
+                self.assertNotIn(self.credential, str(caught.exception))
+                self.assertEqual(self.factory.call_count, 1)
+        oversized.read.assert_not_called()
+
+    def test_bounded_body_and_exact_frame_limit(self):
+        cap = 512 * 1024
+
+        def at_limit():
+            response = Reply(self.reply().stream.getvalue().ljust(cap, b" "))
+            self.addCleanup(response.read.assert_called_once_with, cap)
+            return response
+
+        self.conn.getresponse.side_effect = at_limit
+        self.assertEqual(remote.pair_remote(self.line).reply["project"], "demo")
+        response = Reply(b" " * (cap + 1))
+        response.length = None
+        self.conn.getresponse.side_effect = lambda: response
+        with self.assertRaises(remote.PairingOutcomeUnknown):
+            remote.pair_remote(self.line)
+        response.read.assert_called_once_with(cap)
+
+    def test_bad_proof_is_refused_before_reading_grant_fields(self):
+        self.conn.getresponse.side_effect = lambda: self.reply(server_proof="0" * 64, roles=None)
+        with mock.patch.object(remote, "grant_fields") as validate:
+            with self.assertRaises(remote.PairingOutcomeUnknown) as caught:
+                remote.pair_remote(self.line)
+            validate.assert_not_called()
+        self.assertIn("prove", str(caught.exception))
+
+    def test_refused_or_redirected_status_does_not_read_body_or_retry(self):
+        for status in (301, 400, 401, 429, 503):
+            with self.subTest(status=status):
+                response = Reply(self.credential.encode(), status)
+                self.conn.getresponse.side_effect = lambda: response
+                self.factory.reset_mock()
+                with self.assertRaises(remote.PairingError) as caught:
+                    remote.pair_remote(self.line)
+                self.assertNotIsInstance(caught.exception, remote.PairingOutcomeUnknown)
+                self.assertNotIn(self.credential, str(caught.exception))
+                response.read.assert_not_called()
+                self.assertEqual(self.factory.call_count, 1)
+
+
+class RemoteStatusTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from agent_huddle import tlspin
+        cls.der = tlspin.certificate(bytes(range(32)))
+
+    def setUp(self):
+        from agent_huddle import clientconf
+        self.hub = "0" * 32
+        self.machine = "1" * 32
+        self.credential = "ah1_" + self.machine + "_" + "2" * 64
+        addresses = ["one.example:8770", "two.example:8770"]
+        self.grant = dict(roles=["reader"], channels=["news"], aliases={}, default_channel="news", send_allowed=False)
+        self.hello = {"hub_id": self.hub, "project": "demo", "grant": self.grant, "server_version": "0.7.0", "protocol": 1}
+        record = dict(hub_id=self.hub, machine_id=self.machine, project="demo", credential=self.credential,
+                      roles=["writer"], channels=None, aliases={}, default_channel=None, send_allowed=True,
+                      addresses=addresses, repo_ids=[])
+        load = mock.patch.object(clientconf, "load_saved_pairing",
+                                 return_value=clientconf.SavedPairing(record=record, peer_der=self.der))
+        self.load = load.start()
+        self.addCleanup(load.stop)
+        self.conn = mock.Mock()
+        self.conn.sock.getpeercert.return_value = self.der
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(self.hello).encode())
+        factory = mock.patch.object(remote, "HTTPSConnection", return_value=self.conn)
+        self.factory = factory.start()
+        self.addCleanup(factory.stop)
+
+    def status(self):
+        return remote.remote_status(self.hub, home="disposable unused home")
+
+    def test_verified_hello_returns_current_public_grant_and_sends_bearer_only_after_pin_check(self):
+        def request(method, path, *, body, headers):
+            self.conn.connect.assert_called_once_with()
+            self.conn.sock.getpeercert.assert_called_once_with(binary_form=True)
+            self.assertEqual((method, path, json.loads(body)), ("POST", "/v1/hello", {}))
+            self.assertEqual(headers["Authorization"], "Bearer " + self.credential)
+            self.assertEqual(headers["X-Huddle-Protocol"], "1")
+        self.conn.request.side_effect = request
+        result = self.status()
+        self.assertEqual(result, self.hello)
+        self.assertNotIn(self.credential, repr(result))
+        self.assertFalse(result["grant"]["send_allowed"])
+        self.assertEqual(self.factory.call_args.kwargs["context"].verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(self.factory.call_args.kwargs["context"].minimum_version, ssl.TLSVersion.TLSv1_3)
+        self.assertEqual(self.conn.auto_open, 0)
+
+    def test_unreachable_then_changed_certificate_sends_no_bearer(self):
+        first = mock.Mock()
+        first.connect.side_effect = OSError("network unavailable")
+        self.conn.sock.getpeercert.return_value = b"other fixture"
+        self.factory.side_effect = [first, self.conn]
+        with self.assertRaisesRegex(ValueError, "certificate") as caught:
+            self.status()
+        self.assertNotIn(self.credential, str(caught.exception))
+        first.request.assert_not_called()
+        self.conn.request.assert_not_called()
+        self.assertEqual([c.args[:2] for c in self.factory.call_args_list],
+                         [("one.example", 8770), ("two.example", 8770)])
+
+    def test_wrong_hub_project_grant_or_version_is_never_returned(self):
+        for change in ({"hub_id": "f"*32}, {"project": "elsewhere"}, {"protocol": True}, {"server_version": []},
+                       {"grant": {"roles": ["builder"]}}, {"grant": {**self.grant, "send_allowed": "yes"}},
+                       {"grant": {**self.grant, "addresses": []}}, {"unexpected": self.credential}):
+            self.conn.getresponse.side_effect = lambda: Reply(json.dumps({**self.hello, **change}).encode())
+            with self.subTest(keys=list(change)), self.assertRaises(ValueError) as caught:
+                self.status()
+            self.assertNotIn(self.credential, str(caught.exception))
+
+    def test_refused_or_missing_response_never_returns_stored_grant(self):
+        for code in (301, 401, 403, 503):
+            response = Reply(self.credential.encode(), code)
+            self.conn.getresponse.side_effect = lambda: response
+            with self.assertRaisesRegex(ValueError, str(code)) as caught:
+                self.status()
+            response.read.assert_not_called()
+            self.assertNotIn(self.credential, str(caught.exception))
+        self.conn.getresponse.side_effect = OSError(self.credential)
+        with self.assertRaises(ValueError) as caught:
+            self.status()
+        self.assertNotIn(self.credential, str(caught.exception))
