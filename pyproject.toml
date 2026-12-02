@@ -46,6 +46,7 @@ source-include = [
     "INSTALL.md",
     "CHANGELOG.md",
     "docs/*.md",
+    "docs/hosts/*.md",
     "PROVIDERS.md",
     "NOTICE.md",
     "bootstrap.py",

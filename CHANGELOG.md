@@ -150,6 +150,19 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   write nothing to the mailbox, acknowledgement state and history survive `backup` and a restore, and the HTTP
   MCP transport refuses a missing or wrong token and any `Origin` before a tool runs.
 
+**Docs**
+
+- One page per host that `setup` registers ([Claude Code](docs/hosts/claude-code.md), [Codex](docs/hosts/codex.md),
+  [Gemini CLI](docs/hosts/gemini-cli.md), [Antigravity](docs/hosts/antigravity.md),
+  [Cursor](docs/hosts/cursor.md)): the one-time preview and `--yes`, what a new chat then does, what still asks
+  the owner and what cannot be done, with unconfirmed host facts marked UNVERIFIED. [security.md](docs/security.md)
+  describes the adapter's machine key, chat keys, seat ownership, leases and 600-second stale-holder rule, what
+  `setup` writes and never writes, and why it writes no automatic approval but Gemini CLI's trust. `hosts.md`,
+  `security.md` and the README no longer say Agent Huddle never writes MCP configuration. PROVIDERS.md makes the
+  adapter that `setup` registers the default and keeps `agent-huddle-mcp` for operators, and
+  [upgrading](docs/upgrading.md#05-to-06) adds `setup` and removing hand-written `agent-huddle` registrations.
+  AGENTS.md and the user-level skill say an agent never runs `setup` on its own; the owner may.
+
 ## 0.5.0 (2026-12-02)
 
 Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox format is unchanged.

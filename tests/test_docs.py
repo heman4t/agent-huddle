@@ -143,9 +143,17 @@ class DocumentTests(unittest.TestCase):
             if mcp == "false":
                 self.assertIn(f"{version} (without the MCP extra)", shown[names[system]])
 
+    def test_every_host_that_setup_registers_has_a_page_the_hosts_guide_links(self):
+        from agent_huddle.hostconfig import _HOST_CLIENTS
+        pages = sorted(page.stem for page in (ROOT / "docs" / "hosts").glob("*.md"))
+        self.assertEqual(pages, sorted(_HOST_CLIENTS))
+        guide = (ROOT / "docs" / "hosts.md").read_text(encoding="utf-8")
+        self.assertEqual([name for name in pages if f"](hosts/{name}.md)" not in guide], [])
+
     def test_every_relative_link_in_a_document_names_an_existing_file(self):
-        documents = sorted([*ROOT.glob("*.md"), *(ROOT / "docs").glob("*.md")])
+        documents = sorted([*ROOT.glob("*.md"), *(ROOT / "docs").glob("*.md"), *(ROOT / "docs" / "hosts").glob("*.md")])
         self.assertIn(ROOT / "docs" / "tutorial.md", documents)
+        self.assertIn(ROOT / "docs" / "hosts" / "codex.md", documents)
         for document in documents:
             for target in LINK.findall(document.read_text(encoding="utf-8")):
                 if re.match(r"[a-z]+:", target) or target.startswith("#"):

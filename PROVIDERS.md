@@ -2,6 +2,12 @@
 
 A coding agent with command access to the **same local disk and OS account** usually only needs the workspace skill or instructions: open the bound project and ask **“Join the team.”** The generated launcher uses the project's registered mailbox. An MCP client can instead call named huddle tools. Uploading a ZIP to a web chat does not put that chat on your laptop, register a tool, or wake any agent.
 
+## The default for hosts: `agent-huddle setup`
+
+For Claude Code, Codex, Gemini CLI, Antigravity and Cursor on this machine, the default MCP connection is the standard-library adapter, `agent-huddle mcp --host HOST`. The owner registers it once per machine with `agent-huddle setup`, after its preview ([INSTALL.md](INSTALL.md#optional-mcp-tools-in-every-chat)). Every new chat then has the huddle tools and needs no extra package, environment variable or session ID: the adapter finds the project from the chat's folder, the role from the host, and the seat key from the host's chat ID where the host sends one. What each host then does, and what it still asks: [Claude Code](docs/hosts/claude-code.md), [Codex](docs/hosts/codex.md), [Gemini CLI](docs/hosts/gemini-cli.md), [Antigravity](docs/hosts/antigravity.md), [Cursor](docs/hosts/cursor.md). Its tools are listed under [`agent-huddle mcp`](docs/commands.md#agent-huddle-mcp); its security model is in [security.md](docs/security.md#the-mcp-adapters-seats).
+
+The rest of this page is for operators. `agent-huddle-mcp`, the server below with one fixed identity from its environment, stays: for hosts setup does not cover (Claude Desktop, Copilot CLI), for a dedicated profile per chat, for the loopback HTTP transport, and for cloud clients. Use one or the other in a host, not both. Both register under the name `agent-huddle`: setup refuses an `agent-huddle` entry it did not write, and in Claude Code a local-scope or project entry of that name overrides the user entry setup writes (the setup preview lists those under `shadows`). To keep an operator server beside setup's, register it under another name.
+
 ## Local MCP: one operator-configured adapter per chat identity
 
 1. Complete the offline setup and bind the workspace as described in the README. Choose a provider alias or base role that this workspace recognizes.
@@ -56,7 +62,7 @@ copilot mcp add agent-huddle \
 
 ## Tools and environment variables
 
-The adapter offers these tools to the chat. Each acts only for the one seat its configuration names.
+`agent-huddle-mcp` offers these tools to the chat. Each acts only for the one seat its configuration names. (The adapter that setup registers has its own list, under [`agent-huddle mcp`](docs/commands.md#agent-huddle-mcp).)
 
 | Tool | Does |
 | --- | --- |
