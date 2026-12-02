@@ -18,7 +18,7 @@ import time
 from . import pairing
 from .channels import CHANNEL
 from .cli import ID_PATTERN
-from .netapi import MAX_FRAME, WireError
+from .netapi import MAX_FRAME, WireError, transport_peer
 from .workspace import normal_origin
 
 
@@ -30,18 +30,6 @@ _SECRET_BYTES = 32
 MACHINE_ID = re.compile(r"[0-9a-f]{32}")
 CREDENTIAL = re.compile(r"ah1_([0-9a-f]{32})_([0-9a-f]{64})")
 _AUTH_REFUSED = "machine authentication refused"
-
-
-def _peer_address(value):
-    if not isinstance(value, str):
-        raise ValueError("the transport peer must be a numeric IP address")
-    try:
-        peer = ipaddress.ip_address(value)
-    except ValueError:
-        raise ValueError("the transport peer must be a numeric IP address") from None
-    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped is not None:
-        return peer.ipv4_mapped
-    return peer
 
 
 def _private(path: Path, *, directory=False):
@@ -269,7 +257,7 @@ class PairingStore:
 
     def redeem(self, *, peer_ip: str, fingerprint: bytes, nonce: bytes, proof: bytes) -> dict:
         """Redeem exactly one matching live invite for the peer observed on the pairing connection."""
-        peer = _peer_address(peer_ip)
+        peer = transport_peer(peer_ip)
         if any(type(value) is not bytes or len(value) != pairing.SIZE for value in (fingerprint, nonce, proof)):
             raise ValueError("pairing requires a 32-byte fingerprint, nonce and proof")
         with self._connection() as db:
@@ -306,7 +294,7 @@ class PairingStore:
         if match is None:
             raise WireError(401, _AUTH_REFUSED)
         try:
-            peer = _peer_address(peer_ip)
+            peer = transport_peer(peer_ip)
         except ValueError:
             raise WireError(401, _AUTH_REFUSED) from None
         machine, secret = match.groups()

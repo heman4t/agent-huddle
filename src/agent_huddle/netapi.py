@@ -102,12 +102,24 @@ def send_v1(raw_bytes: bytes, *, authorized_mail) -> dict:
             "updated_at": message.updated_at, "expires_at": message.expires_at}
 
 
+def transport_peer(value):
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("the transport peer must be a numeric IP address")
+    try:
+        peer = ipaddress.ip_address(value)
+    except ValueError:
+        raise ValueError("the transport peer must be a numeric IP address") from None
+    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped is not None:
+        return peer.ipv4_mapped
+    return peer
+
+
 class PairRateLimiter:
     """Allow five attempts per numeric transport peer in a rolling minute, shared across request threads."""
 
     def __init__(self, *, clock=time.monotonic, max_sources: int = 4096):
-        if max_sources < 1:
-            raise ValueError("max_sources must be positive")
+        if type(max_sources) is not int or max_sources < 1:
+            raise ValueError("max_sources must be a positive integer")
         self._clock = clock
         self._max_sources = max_sources
         self._lock = threading.Lock()
@@ -116,14 +128,9 @@ class PairRateLimiter:
     def admit(self, peer_ip: str) -> str:
         """Charge one attempt and return the canonical address used for the grant's source check."""
         try:
-            if not isinstance(peer_ip, str):
-                raise ValueError
-            address = ipaddress.ip_address(peer_ip)
+            peer = str(transport_peer(peer_ip))
         except ValueError:
             raise WireError(400, "invalid transport peer address") from None
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            address = address.ipv4_mapped
-        peer = str(address)
 
         with self._lock:
             now = self._clock()
@@ -153,6 +160,8 @@ def pair_v1(raw_bytes: bytes | Callable[[], bytes], *, peer_ip: str, fingerprint
     An HTTP caller passes a zero-argument body reader. It validates framing and rejects a length over
     MAX_FRAME before reading. A rate-limited request never invokes the reader or enters storage.
     """
+    if type(fingerprint) is not bytes or len(fingerprint) != pairing.SIZE:
+        raise ValueError("the hub fingerprint must be 32 bytes")
     peer = limiter.admit(peer_ip)
     fields = _json_request(raw_bytes() if callable(raw_bytes) else raw_bytes)
     if not isinstance(fields, dict) or fields.keys() != {"nonce", "proof"}:

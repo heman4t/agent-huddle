@@ -277,6 +277,24 @@ class WirePairTests(unittest.TestCase):
             self.assertEqual((caught.exception.status, str(caught.exception)), (400, expected))
         self.store.redeem.assert_not_called()
 
+    def test_limiter_capacity_is_a_positive_integer(self):
+        for capacity in (False, True, 0, -1, 2.5, float("inf")):
+            with self.subTest(capacity=capacity), self.assertRaises(ValueError):
+                netapi.PairRateLimiter(max_sources=capacity)
+
+    def test_scoped_peer_and_invalid_local_pin_are_refused_before_admission(self):
+        reader = Mock(return_value=self.raw)
+        with self.assertRaises(WireError) as refusal:
+            self.pair(reader, peer="fe80::1%en0")
+        self.assertEqual(refusal.exception.status, 400)
+        for invalid in (b"", bytes(33), bytearray(32)):
+            with self.subTest(pin=invalid), self.assertRaises(ValueError):
+                netapi.pair_v1(reader, peer_ip=self.peer, fingerprint=invalid, store=self.store, limiter=self.limiter)
+        reader.assert_not_called()
+        self.store.redeem.assert_not_called()
+        for _ in range(5):
+            self.pair(self.raw)
+
     def test_rolling_admission_charges_malformed_and_store_refusals_per_peer(self):
         self.store.redeem.side_effect = WireError(401, "pairing refused")
         for tick in (0, 10, 20, 30, 40):
