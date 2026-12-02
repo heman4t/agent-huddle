@@ -115,6 +115,10 @@ class Waker:
         # Seat and message id, posted or being posted: the most recent REMEMBERED, oldest first.
         self._announced: OrderedDict[tuple[str, str, str], None] = OrderedDict()
 
+    @property
+    def enabled(self) -> bool:
+        return self._path is not None and self._token is not None
+
     def maybe_notify(self, identity: str, channel: str, message_id: str) -> bool:
         """Post one notice that mail waits for `identity` in `channel`. `message_id` is never sent: it only keeps
         one message from being announced twice. True once both lines were handed to the socket, which does not

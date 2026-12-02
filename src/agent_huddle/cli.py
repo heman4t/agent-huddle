@@ -678,6 +678,7 @@ def parser() -> argparse.ArgumentParser:
     from .hosts import HOSTS
     mcp = commands.add_parser("mcp", help="serve the huddle tools to one host's chats over stdio; the host starts it")
     mcp.add_argument("--host", required=True, choices=tuple(HOSTS), help="the host that starts this adapter")
+    mcp.add_argument("--wake", action="store_true", help="opt in to Claude Code notices for this chat's incoming mail")
     mcp.add_argument("--workspace", metavar="PATH",
                      help="the host's workspace folder; used only when the host expanded it")
     cli.set_defaults(command_names=tuple(sorted(commands.choices)))
@@ -735,7 +736,7 @@ def main() -> int:
         if args.root is not None:
             raise ProtocolError("the adapter finds each chat's mailbox from its workspace binding; omit --root")
         from .adapter import main as serve_adapter
-        return serve_adapter(args.host, args.workspace)
+        return serve_adapter(args.host, args.workspace, wake=args.wake)
     if args.command == "hosts":  # Host skill directories only: no mailbox root is resolved, read or created.
         from .hosts import run
         result, unfinished = run(Path.home(), args.action, args.host, args.yes)

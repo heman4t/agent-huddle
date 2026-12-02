@@ -415,6 +415,16 @@ class AdapterTests(unittest.TestCase):
             self.call(adapter, name, meta={"threadId": "thread-a"})
             self.assertTrue(staged.exists())
 
+    def test_wake_needs_claude_opt_in_and_a_socket_and_token(self):
+        from agent_huddle import adapter as module
+        with mock.patch.object(module, "serve_stdio"), mock.patch.object(threading.Thread, "start") as start:
+            for options in ({}, {"wake": True}):
+                with self.subTest(options=options):
+                    self.adapter(host="claude-code", **options).serve()
+            start.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "claude-code"):
+            self.adapter(wake=True)
+
     def test_only_writes_renew_a_joined_seat(self):
         adapter = self.adapter()
         meta = {"threadId": "thread-a"}
@@ -930,6 +940,26 @@ class EndToEndTests(unittest.TestCase):
                        base64.b64encode(MACHINE).decode(), *(derived(MACHINE, host, chat) for host, chat in chats),
                        *(hashlib.sha256(chat.encode()).hexdigest() for _, chat in chats)]:
             self.assertNotIn(secret.casefold(), public)
+
+    @unittest.skipIf(os.name == "nt", "native Windows uses a named pipe")
+    def test_opt_in_claude_wake_polls_joined_mail_without_changing_its_state(self):
+        from test_wake import Inbox, NOTICE, environ
+        socket_inbox = Inbox(self)
+        receiver = self.start("claude-code", args=["--wake"], **environ(socket_inbox.path))
+        receiver.call("huddle_join")
+        sender = self.start("codex")
+        meta = {"threadId": THREAD_A}
+        sender.call("huddle_join", meta=meta)
+        sender.call("huddle_send", {"recipient_role": "claude-code", "message_id": "sender-chose-this",
+                                    "body": "sender-chose-the-body"}, meta)
+        notices = socket_inbox.received(wait=2)
+        self.assertEqual(len(notices), 1)
+        auth, notice = [json.loads(line) for line in notices[0].splitlines()]
+        self.assertEqual(auth["type"], "auth")
+        self.assertEqual(notice["message"]["content"], NOTICE.format(identity="claude-code-build", channel="build"))
+        inbox = receiver.call("huddle_inbox")
+        self.assertEqual([(row["message_id"], row["state"]) for row in inbox["messages"]],
+                         [("sender-chose-this", "queued")])
 
     def test_two_threads_in_one_process_hold_two_seats(self):
         codex = self.start("codex")
