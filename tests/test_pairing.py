@@ -1,11 +1,13 @@
 """The 0.7.0 pairing code: 16 Crockford base32 characters, how a typed code is read, and errors that never repeat it.
 
-decision.md §7 N1 and design-server.md §4 set the rules.
 - 80 bits from `secrets`, shown in four groups of four.
-- O reads as 0, and I and L read as 1.
-- Spaces and ASCII hyphens are ignored.
-- Everything else is refused before case folding, so a non-ASCII lookalike cannot fold into the alphabet.
+- A typed code is read as Crockford reads it: either case, hyphens ignored, O as 0, and I or L as 1. Spaces are
+  ignored too.
+- Everything else is refused, U and line endings included. The ASCII check comes before case folding, so a non-ASCII
+  lookalike cannot fold into the alphabet.
+- Every error is one of three fixed messages, so none can carry any part of the code.
 """
+import random
 import unittest
 from unittest import mock
 
@@ -13,26 +15,52 @@ from agent_huddle import pairing
 
 CODE = "D0XA7K2MQ9TB4WFH"  # synthetic
 SHOWN = "D0XA-7K2M-Q9TB-4WFH"
-# Lookalikes that fold into the alphabet, or into an alias, under str.upper(), plus Unicode spaces and dashes.
+# Characters that upper() folds into the alphabet or an alias, plus lookalike digits and Unicode spaces and dashes.
 LOOKALIKES = (
-    "ı",  # dotless i: upper() is "I"
-    "İ",  # dotted capital I
-    "ſ",  # long s: upper() is "S"
-    "K",  # Kelvin sign
-    "О",  # Cyrillic capital O
-    "０",  # fullwidth digit zero
-    "ｋ",  # fullwidth small k
-    "٣",  # Arabic-Indic digit three: str.isdigit() is true
-    "‐",  # hyphen
-    "–",  # en dash
-    " ",  # no-break space
-    "​",  # zero-width space
+    "\u0131",  # dotless i: upper() is "I"
+    "\u0130",  # dotted capital I
+    "\u017f",  # long s: upper() is "S"
+    "\u212a",  # Kelvin sign
+    "\u041e",  # Cyrillic capital O
+    "\uff10",  # fullwidth digit zero
+    "\uff4b",  # fullwidth small k
+    "\u0663",  # Arabic-Indic digit three: str.isdigit() is true
+    "\u2010",  # hyphen
+    "\u2013",  # en dash
+    "\u00a0",  # no-break space
+    "\u3000",  # ideographic space
+    "\u200b",  # zero-width space
+    "\u0085",  # next line: str.strip() removes it
 )
+TWO_FROM_ONE = ("\u00df", "\ufb00")  # upper() gives "SS" and "FF": one character standing for two
 
 
-def windows(code):
-    """Every four-character run of a code, in both cases: what an error message must never contain."""
-    return [part for i in range(len(code) - 3) for part in (code[i:i + 4], code[i:i + 4].lower())]
+def placed(character):
+    """The character in place of a code character, and added to the code, at its start, middle and end."""
+    return ([CODE[:i] + character + CODE[i + 1:] for i in (0, 8, 15)]
+            + [CODE[:i] + character + CODE[i:] for i in (0, 8, 16)])
+
+
+class SeededSecrets:
+    """A stand-in for `secrets` with a fixed seed, offering the calls a code could be drawn with."""
+
+    def __init__(self, seed):
+        self._random = random.Random(seed)
+
+    def choice(self, sequence):
+        return self._random.choice(sequence)
+
+    def randbelow(self, bound):
+        return self._random.randrange(bound)
+
+    def randbits(self, bits):
+        return self._random.getrandbits(bits)
+
+    def token_bytes(self, count):
+        return self._random.randbytes(count)
+
+    def SystemRandom(self):  # the name the secrets module uses
+        return self._random
 
 
 class AlphabetTests(unittest.TestCase):
@@ -50,19 +78,42 @@ class NewCodeTests(unittest.TestCase):
             self.assertLessEqual(set(code), set(pairing.ALPHABET))
             self.assertEqual(pairing.normalize(code), code)
 
-    def test_new_codes_differ_and_use_the_whole_alphabet(self):
+    def test_new_codes_differ_and_every_position_uses_the_whole_alphabet(self):
         codes = [pairing.new_code() for _ in range(1000)]
         self.assertEqual(len(set(codes)), 1000)
-        # 16,000 draws: a symbol is missing with probability about 32 * (31/32)**16000, which is 0 to working precision.
-        self.assertEqual(set("".join(codes)), set(pairing.ALPHABET))
+        # A sorted, short or fixed position fails here. A correct code fails with probability about
+        # 16 * 32 * (31/32)**1000, or 8e-12.
+        for position in range(pairing.LENGTH):
+            self.assertEqual({code[position] for code in codes}, set(pairing.ALPHABET), position)
 
-    def test_every_character_comes_from_secrets(self):
-        with mock.patch.object(pairing.secrets, "choice", return_value="7") as choice:
-            self.assertEqual(pairing.new_code(), "7" * 16)
-        self.assertEqual(choice.call_args_list, [mock.call(pairing.ALPHABET)] * 16)
+    def test_the_code_comes_from_secrets_alone(self):
+        def code(seed):
+            with mock.patch.object(pairing, "secrets", SeededSecrets(seed)):
+                return pairing.new_code()
+        self.assertEqual(code(1), code(1))  # nothing but secrets supplies randomness
+        self.assertNotEqual(code(1), code(2))  # and the code depends on it
 
 
 class NormalizeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        def message(text):
+            with cls().assertRaises(ValueError) as caught:
+                pairing.normalize(text)
+            return str(caught.exception)
+        # One input for each kind of refusal: not ASCII, outside the alphabet, the wrong length.
+        cls.messages = {message("\u0131"), message("#"), message("")}
+        assert len(cls.messages) == 3, cls.messages
+
+    def refused(self, text):
+        """normalize and grouped both refuse text with the same fixed message, which therefore holds none of it."""
+        with self.assertRaises(ValueError) as caught:
+            pairing.normalize(text)
+        self.assertIn(str(caught.exception), self.messages)
+        with self.assertRaises(ValueError) as shown:
+            pairing.grouped(text)
+        self.assertEqual(str(shown.exception), str(caught.exception))
+
     def test_typed_forms_read_as_the_canonical_code(self):
         for typed in (CODE, SHOWN, SHOWN.lower(), " d0xa 7k2m-q9tb  4wfh ", "D0XA--7K2M--Q9TB--4WFH", "-" + CODE + "-"):
             with self.subTest(typed=typed):
@@ -73,34 +124,33 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(pairing.normalize("doxa-7k2m-q9tb-4wfh"), CODE)
         self.assertEqual(pairing.normalize("IiLl-ABCD-2222-EFGH"), "1111ABCD2222EFGH")
 
-    def refused(self, text):
-        with self.assertRaises(ValueError) as caught:
-            pairing.normalize(text)
-        message = str(caught.exception)
-        if any(character.isalnum() for character in text):  # "", " " and "-" are in any sentence
-            self.assertNotIn(text, message)
-        for part in windows(CODE):
-            self.assertNotIn(part, message)
-        return message
-
-    def test_every_other_ascii_character_is_refused(self):
-        # Inserted, not substituted: a character that was wrongly ignored would leave a valid code behind.
+    def test_every_other_ascii_character_is_refused_anywhere(self):
+        # Substituted, a character wrongly accepted would leave 16. Inserted, one wrongly ignored would leave the code.
         taken = set(pairing.ALPHABET) | set("OIL")
         for character in map(chr, range(128)):
             if character.upper() in taken or character in " -":
                 continue
-            with self.subTest(character=repr(character)):
-                self.refused(CODE[:8] + character + CODE[8:])
+            for text in placed(character):
+                with self.subTest(text=text):
+                    self.refused(text)
 
     def test_u_is_refused_in_either_case(self):
         self.refused(CODE[:15] + "U")
         self.refused(CODE[:15] + "u")
 
+    def test_a_line_ending_is_refused_so_a_reader_removes_it_first(self):
+        for ending in ("\n", "\r\n", "\r"):
+            with self.subTest(ending=ending):
+                self.refused(SHOWN + ending)
+
     def test_a_non_ascii_lookalike_is_refused_even_where_it_would_fold_into_the_alphabet(self):
         for character in LOOKALIKES:
+            for text in placed(character):
+                with self.subTest(text=ascii(text)):
+                    self.refused(text)
+        for character in TWO_FROM_ONE:
             with self.subTest(character=ascii(character)):
-                self.refused(CODE[:8] + character + CODE[9:])  # substituted: the length stays 16
-                self.refused(CODE[:8] + character + CODE[8:])  # inserted: a separator would be dropped
+                self.refused(CODE[:8] + character + CODE[10:])  # 15 characters, which upper() makes 16
 
     def test_a_code_has_exactly_sixteen_characters(self):
         for text in ("", " ", "-", "----", CODE[:15], SHOWN[:-1], CODE + "0", SHOWN + "-0"):
@@ -117,11 +167,6 @@ class GroupedTests(unittest.TestCase):
         for _ in range(50):
             code = pairing.new_code()
             self.assertEqual(pairing.normalize(pairing.grouped(code)), code)
-
-    def test_an_invalid_code_is_not_shown(self):
-        for text in (CODE[:15], CODE[:15] + "U", CODE[:8] + "ı" + CODE[9:]):
-            with self.subTest(text=ascii(text)), self.assertRaises(ValueError):
-                pairing.grouped(text)
 
 
 if __name__ == "__main__":

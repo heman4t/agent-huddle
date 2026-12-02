@@ -2,13 +2,10 @@
 
 A code has 16 Crockford base32 characters (80 bits), drawn from `secrets`, and is shown in four groups of four.
 
-Reading a typed code is forgiving in the Crockford way:
-- lower case is accepted;
-- spaces and ASCII hyphens are ignored;
-- O reads as 0, and I or L as 1.
-
-Everything else is refused, U included, and the ASCII check comes before any case folding, so no non-ASCII
-lookalike can fold into the alphabet. A code is a secret, so no error repeats the text it was given.
+A typed code is read as Crockford reads it: either case, hyphens ignored, O as 0, and I or L as 1. Spaces are
+ignored too. Everything else is refused, U and line endings included. The ASCII check comes before any case
+folding, so no non-ASCII lookalike can fold into the alphabet. A code is a secret, so every error is one of three
+fixed messages.
 """
 from __future__ import annotations
 
@@ -26,7 +23,11 @@ def new_code() -> str:
 
 
 def normalize(text: str) -> str:
-    """The canonical form of a typed code. Anything else raises ValueError, which names no part of the text."""
+    """The canonical form of a typed code: LENGTH characters of ALPHABET.
+
+    Anything else raises ValueError with a fixed message. A caller that reads a line removes its line ending first,
+    and nothing more: str.strip() would also drop non-ASCII spaces, which are refused here.
+    """
     if not text.isascii():
         raise ValueError("a pairing code uses only ASCII characters")
     canonical = []
