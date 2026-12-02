@@ -1072,13 +1072,24 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
     found, elsewhere = _receipt_names(files, home, paths)
     owned = {target: files[name] for target, name in found.items()}
     shadows, uncertain = _shadow_files(workspace, names, home, codex_home)
-    edits, notes = make_plan(home, python, names, codex_home, owned, allow=allow) if names else ([], [])
+    edits, notes, refused = [], [], set()
+    for name in names:
+        # One host's refusal (a commented settings file, a foreign entry) leaves the other hosts to set up.
+        try:
+            host_edits, host_notes = make_plan(home, python, (name,), codex_home, owned, allow=allow)
+        except (ValueError, OSError) as error:
+            refused.add(name)
+            notes.append(f"{name}: not set up. {error}")
+            continue
+        edits.extend(host_edits)
+        notes.extend(host_notes)
     notes.extend(map(_elsewhere_note, elsewhere))
     key_action, key_edit = _machine_key(key, owned.get(key), yes)
-    managed = {edit.host for edit in edits} | {row["host"] for row in owned.values()}
+    managed = ({edit.host for edit in edits} | {row["host"] for row in owned.values()}) - refused
     missing = [name for name in names if name not in managed]
+    # A refused host keeps the policy recorded for its earlier registration, if any.
     policy = {name: approval_policy(name, allow) if name in managed else "No managed registration; no approval written."
-              for name in names}
+              for name in names if name not in refused}
     report = {"operation": "apply" if yes else "plan", "applied": yes, "ok": not missing, "unconfigured": missing,
               "edits": [_registration_preview(edit) for edit in edits], "notes": notes, "policy": policy,
               "shadows": list(map(str, shadows)), "unexamined": list(map(str, uncertain)),

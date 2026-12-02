@@ -873,6 +873,31 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertTrue(self.setup_command(None, codex_home=lower, undo=True, yes=True)["ok"])
         self.assertFalse((upper / "config.toml").exists())
 
+    def test_one_refused_host_does_not_stop_the_others(self):
+        gemini = self.home / ".gemini" / "settings.json"
+        gemini.parent.mkdir()
+        commented = b'{\n  // Gemini CLI accepts comments here.\n  "theme": "dark"\n}\n'
+        gemini.write_bytes(commented)
+        (self.home / ".cursor").mkdir()
+        which, verify = self.native_hosts()
+        with which, verify:
+            report = self.setup_command(("gemini-cli", "cursor"), yes=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["unconfigured"], ["gemini-cli"])
+        self.assertNotIn("gemini-cli", report["policy"])
+        self.assertTrue(any(str(gemini) in note and '"agent-huddle"' in note for note in report["notes"]))
+        self.assertEqual(gemini.read_bytes(), commented)
+        self.assertIn("agent-huddle", (self.home / ".cursor" / "mcp.json").read_text())
+        # A host that setup already manages is reported as well when its entry can no longer be planned.
+        gemini.write_bytes(b'{"theme": "dark"}\n')
+        which, verify = self.native_hosts()
+        with which, verify:
+            self.setup_command(("gemini-cli",), yes=True)
+            gemini.write_bytes(gemini.read_bytes().replace(b'"command"', b'"owner": 1, "command"'))
+            plan = self.setup_command(("gemini-cli", "cursor"))
+        self.assertEqual(plan["unconfigured"], ["gemini-cli"])
+        self.assertFalse(plan["ok"])
+
     def test_undo_without_a_receipt_is_not_reported_as_success(self):
         (self.home / ".cursor").mkdir()
         self.setup_command(yes=True)
