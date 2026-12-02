@@ -381,8 +381,9 @@ mailbox. The current directory is only read, for project registrations that woul
 - `--no-allow` leaves out the one automatic approval setup can write: Gemini CLI's `trust` on the server entry.
 
 It prints one JSON line: `operation` (`plan`, `apply`, `undo` or `check`), `applied`, `ok` and the details.
-When `ok` is false (a host that cannot be registered, an undo that kept a changed file, a check that did not
-verify every host or found a project registration), the report is followed by an error line and exit 2. A
+When `ok` is false (a host that cannot be registered, an undo that kept a file or found no receipt, a check that
+did not verify every host or found a project registration), the report is followed by an error line and exit 2.
+For an undo with no receipt, the error line names where it looked. A
 refused combination or configuration is an error line and exit 2, with nothing written. Which files it may
 write, and which it never writes: [INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat).
 

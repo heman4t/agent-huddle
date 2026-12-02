@@ -88,8 +88,13 @@ class SetupCommandTests(unittest.TestCase):
         self.assertEqual(sorted(edit["host"] for edit in plan["edits"]), ["claude-code", "cursor"])
         self.assertEqual(plan["machine_key"], {"path": str(self.config / "agent-huddle" / "machine.key"), "action": "create"})
         self.assertEqual(plan["receipt"], str(self.state / "agent-huddle" / "setup" / "receipt.json"))
-        undo, _ = self.report("--undo")
-        self.assertEqual((undo["operation"], undo["applied"]), ("undo", False))
+        # An undo that finds no receipt is not ok: it exits 2 and says where it looked.
+        undo, run = self.report("--undo", code=2)
+        self.assertEqual((undo["operation"], undo["applied"], undo["ok"]), ("undo", False, False))
+        self.assertFalse(undo["result"]["receipt_found"])
+        error = json.loads(run.stderr)["error"]
+        self.assertIn("no setup receipt at " + plan["receipt"], error)
+        self.assertEqual(error, " ".join(undo["result"]["notes"]))
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(self.log.exists(), "a preview ran a host program")
 
@@ -170,9 +175,14 @@ class SetupCommandTests(unittest.TestCase):
         cursor.write_bytes(changed)
         report, run = self.report("--undo", "--yes", code=2)
         self.assertEqual((report["operation"], report["applied"], report["ok"]), ("undo", True, False))
-        self.assertEqual(report["result"]["kept"], [str(cursor)])
-        self.assertIn(str(cursor), json.loads(run.stderr)["error"])
+        # The machine key stays while a registration that needs it does.
+        key = self.config / "agent-huddle" / "machine.key"
+        self.assertEqual(report["result"]["kept"], [str(cursor), str(key)])
+        error = json.loads(run.stderr)["error"]
+        self.assertIn(str(cursor), error)
+        self.assertNotIn("no setup receipt", error)
         self.assertEqual(cursor.read_bytes(), changed)
+        self.assertTrue(key.is_file())
 
     def test_a_host_that_cannot_be_registered_exits_2_after_the_report(self):
         before = self.snapshot()

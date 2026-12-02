@@ -33,7 +33,7 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   `--check` calls one read-only tool through each registration and writes nothing. An interrupted `--yes`
   finishes when repeated with the same options, even after a kill, or is reversed by `--undo --yes`. A read-only
   or hard-linked file is never replaced: setup refuses it only when it needs a change, and undo keeps it and
-  undoes the other files. `--host` limits the hosts and
+  undoes the other files. An undo that finds no receipt exits 2 and names where it looked. `--host` limits the hosts and
   `--no-allow` leaves out Gemini CLI's automatic approval. This changes a rule: Agent Huddle used to write no host
   settings or MCP configuration, and `setup --yes` does, at user level and only when the owner runs it. It writes
   no sandbox, approval-policy, permission-list or hook settings. The files are listed in
