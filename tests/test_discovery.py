@@ -127,6 +127,67 @@ class DiscoveryTests(unittest.TestCase):
             self.discover()
         self.assertEqual(self.discover(self.project)['project'], 'demo')
 
+    def test_remote_marker_stops_local_bind_and_discovery_at_the_nearest_workspace(self):
+        self.bind()
+        nested = self.sub / '.agent-huddle'
+        nested.mkdir()
+        remote = nested / 'remote.json'
+        remote.write_text('a remote descriptor with incomplete JSON')
+        with self.assertRaisesRegex(ValueError, 'remote.json'):
+            self.discover()
+        with self.assertRaisesRegex(ValueError, 'remote.json'):
+            self.bind()
+        self.assertFalse((nested / 'team.json').exists())
+        self.assertEqual(self.discover(self.project)['project'], 'demo')
+        (self.marker.parent / 'remote.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'both'):
+            self.discover(self.project)
+
+    def test_local_bind_preserves_a_dangling_remote_marker(self):
+        self.marker.parent.mkdir()
+        remote = self.marker.with_name('remote.json')
+        try:
+            remote.symlink_to(self.base / 'missing')
+        except OSError as error:
+            self.skipTest(f'symlinks unavailable: {error}')
+        with self.assertRaisesRegex(ValueError, 'remote.json'):
+            self.bind()
+        self.assertTrue(remote.is_symlink())
+        self.assertFalse(self.marker.exists())
+
+    def test_remote_markers_stop_local_fallback_in_linked_worktrees(self):
+        self.bind()
+        lane, _ = self.worktree()
+        nested = self.project / 'src' / '.agent-huddle'
+        nested.mkdir()
+        remote = nested / 'remote.json'
+        remote.write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'remote.json'):
+            self.discover(lane / 'src')
+        with self.assertRaisesRegex(ValueError, 'remote.json'):
+            self.bind(workspace=lane / 'src')
+        self.assertFalse((lane / '.agent-huddle' / 'team.json').exists())
+        remote.unlink()
+        (lane / '.agent-huddle').mkdir()
+        (lane / '.agent-huddle' / 'remote.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'remote.json'):
+            self.discover(lane / 'src')
+
+    def test_local_binder_rechecks_the_remote_marker_in_its_publication_lock(self):
+        from agent_huddle import discovery
+        real_lock = discovery.binding_lock
+
+        @contextmanager
+        def remote_finishes_first(directory):
+            with real_lock(directory):
+                (directory / 'remote.json').write_text('{}')
+                yield
+
+        with patch.object(discovery, 'binding_lock', remote_finishes_first):
+            with self.assertRaisesRegex(ValueError, 'remote.json'):
+                self.bind()
+        self.assertFalse(self.marker.exists())
+
     def test_root_and_roster_revalidated_and_alias_shadows_refused(self):
         for aliases in ({'codex':'missing'},{'planner':'reviewer'},{'a':'planner','b':'planner'},{'planner-build':'reviewer'}):
             with self.subTest(aliases=aliases),self.assertRaises(ValueError):
