@@ -415,6 +415,36 @@ class AdapterTests(unittest.TestCase):
             self.call(adapter, name, meta={"threadId": "thread-a"})
             self.assertTrue(staged.exists())
 
+    def test_wake_only_notifies_the_current_process_of_a_resumed_claude_chat(self):
+        from agent_huddle.leases import release_seat
+        workspace = self.top / "claude"
+        workspace.mkdir()
+        bind(workspace, self.root, "demo", "build", {"claude-code": "cursor"})
+        self.env["CLAUDE_CODE_SESSION_ID"] = "resuming"
+        old, waiting, resumed = (self.adapter("claude-code", cwd=str(workspace), wake=True) for _ in range(3))
+        self.call(old, "huddle_join")
+        release_seat(self.root, "demo", "cursor-build", yes=True)
+        self.call(waiting, "huddle_join")
+        self.message("incoming", "codex-build", "cursor-build")
+
+        def poll(adapter, expected):
+            before = self.record("cursor-build")
+            with mock.patch.object(adapter._closing, "wait", side_effect=[False, True]), mock.patch.object(
+                    adapter._waker, "maybe_notify") as notify, mock.patch.object(
+                    Lease, "try_acquire", side_effect=AssertionError("a wake poll tried to acquire a lease")):
+                adapter._watch_mail()
+            self.assertEqual(notify.call_args_list, [mock.call("cursor-build", "build", "incoming")] if expected else [])
+            self.assertEqual(self.record("cursor-build"), before)
+
+        poll(old, False)  # it holds the old OS lock; its replacement owns the waiting registration
+        poll(waiting, True)
+        self.assertIsNone(Lease.try_acquire(lease_path(self.root, "demo", "cursor-build")))
+        old.close()
+        self.call(resumed, "huddle_join")
+        poll(waiting, False)  # its replacement now holds the lock under the same session
+        poll(resumed, True)
+        self.assertEqual(self.call(resumed, "huddle_inbox")["messages"][0]["state"], "queued")
+
     def test_wake_needs_claude_opt_in_and_a_socket_and_token(self):
         from agent_huddle import adapter as module
         with mock.patch.object(module, "serve_stdio"), mock.patch.object(threading.Thread, "start") as start:

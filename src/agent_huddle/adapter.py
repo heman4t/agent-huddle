@@ -311,21 +311,33 @@ class Adapter:
         return "held" if entry is not None and entry[1] is not None else "waiting"
 
     def _watch_mail(self) -> None:
-        """Look only at the joined Claude chat's incoming mail, using the same seat check as huddle_inbox."""
+        """Check ownership and incoming mail in one read snapshot, without changing a chat or its lease."""
         while not self._closing.wait(1):
             with self._lock:
-                seats = [chat.seat for chat in self._chats.values() if chat.seat is not None]
-            for seat in seats:
+                chats = list(self._chats.values())
+            for chat in chats:
+                with chat.joining, self._lock:
+                    seat = chat.seat
+                    if seat is None:
+                        continue
+                    path = seat.lease_file
+                    entry = self._leases.get(path)
                 try:
                     with _mail(seat, read_only=True) as box:
+                        if not self._owns(seat, entry, _owner(box.db, seat.project, seat.identity)):
+                            continue
                         row = box.db.execute("""SELECT message_id FROM messages WHERE project=? AND recipient=?
                             AND state='queued' AND expires_at>? AND body!=''
                             ORDER BY created_at DESC, message_id DESC LIMIT 1""",
                             (seat.project, seat.identity, time.time())).fetchone()
                 except (OSError, sqlite3.Error, ValueError):
                     continue  # The seat may have been released or the mailbox may be temporarily unavailable.
-                if row and not self._closing.is_set():
-                    self._waker.maybe_notify(seat.identity, seat.channel, row[0])
+                if row is None:
+                    continue
+                with chat.joining, self._lock:
+                    if chat.seat is not seat or self._leases.get(path) is not entry or self._closing.is_set():
+                        continue
+                self._waker.maybe_notify(seat.identity, seat.channel, row[0])
 
     def serve(self, *, stdin=None, stdout=None) -> None:
         if self._waker is not None and self._waker.enabled:
