@@ -326,14 +326,25 @@ class PairingStore:
             return {"hub_id": hub[0], "machine_id": machine, **fields}
 
     def revoke(self, machine_id, *, project) -> dict:
-        """Remove only this project's machine. A repeated or unrelated request reports revoked=False."""
+        """Remove one machine by exact ID or unique project-local name. ID-shaped selectors always mean IDs."""
         if not isinstance(project, str) or not ID_PATTERN.fullmatch(project):
             raise ValueError("invalid project")
-        if not isinstance(machine_id, str) or not MACHINE_ID.fullmatch(machine_id):
-            raise ValueError("invalid machine id")
+        if not isinstance(machine_id, str) or not ID_PATTERN.fullmatch(machine_id):
+            raise ValueError("invalid machine name or id")
+        target = machine_id if MACHINE_ID.fullmatch(machine_id) else None
+        try:
+            self.path.lstat()
+        except FileNotFoundError:
+            return {"project": project, "machine_id": target, "revoked": False}
         with self._connection(operator=True) as db:
-            changed = db.execute("DELETE FROM machines WHERE project=? AND machine_id=?", (project, machine_id)).rowcount
-        return {"project": project, "machine_id": machine_id, "revoked": changed == 1}
+            if target is None:
+                rows = db.execute("SELECT machine_id FROM machines WHERE project=? AND name=? LIMIT 2",
+                                  (project, machine_id)).fetchall()
+                if len(rows) > 1:
+                    raise ValueError("ambiguous machine name; use the machine id from remote list")
+                target = rows[0][0] if rows else None
+            changed = db.execute("DELETE FROM machines WHERE project=? AND machine_id=?", (project, target)).rowcount
+        return {"project": project, "machine_id": target, "revoked": changed == 1}
 
     def list_machines(self, *, project) -> list[dict]:
         """List this project's paired machines, without creating the store or selecting credential hashes."""

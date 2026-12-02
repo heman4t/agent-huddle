@@ -260,6 +260,31 @@ class PairingStoreTests(unittest.TestCase):
         self.assertNotIn(mid, errors[0])
         self.assertNotIn(token, errors[0])
 
+    def test_revoking_a_unique_project_name_returns_its_id_and_leaves_the_other_project_untouched(self):
+        first, _ = self.redeem(self.invite())
+        other, _ = self.redeem(self.invite(project="other"))
+        self.assertEqual(self.store.revoke("laptop", project="demo"),
+                         {"project": "demo", "machine_id": first["machine_id"], "revoked": True})
+        self.assertEqual(self.store.revoke("laptop", project="demo"),
+                         {"project": "demo", "machine_id": None, "revoked": False})
+        self.assertEqual(self.store.list_machines(project="other")[0]["machine_id"], other["machine_id"])
+        absent = self.path.parent / "absent" / "network.sqlite3"
+        self.assertFalse(PairingStore(absent).revoke("laptop", project="demo")["revoked"])
+        self.assertFalse(absent.parent.exists())
+
+    def test_duplicate_names_require_an_id_and_an_id_retry_never_selects_another_machines_name(self):
+        first, _ = self.redeem(self.invite())
+        second, _ = self.redeem(self.invite())
+        mid = first["machine_id"]
+        named_after_id, _ = self.redeem(self.invite(name=mid))
+        with self.assertRaisesRegex(ValueError, "ambiguous.*machine id"):
+            self.store.revoke("laptop", project="demo")
+        self.assertEqual(len(self.store.list_machines(project="demo")), 3)
+        self.assertTrue(self.store.revoke(mid, project="demo")["revoked"])
+        self.assertFalse(self.store.revoke(mid, project="demo")["revoked"])
+        self.assertEqual(self.store.revoke("laptop", project="demo")["machine_id"], second["machine_id"])
+        self.assertEqual(self.store.list_machines(project="demo")[0]["machine_id"], named_after_id["machine_id"])
+
     def test_revocation_is_project_scoped_repeatable_and_preserves_other_grants(self):
         first, _ = self.redeem(self.invite())
         second, _ = self.redeem(self.invite(project="other"))
