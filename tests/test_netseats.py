@@ -89,6 +89,19 @@ class RemoteSeatTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT identity FROM seats").fetchall(), [("builder-work",)])
 
+    def test_expired_grant_no_longer_reserves_a_seat_against_an_authorized_join(self):
+        with patch("agent_huddle.grants.time.time", return_value=1000):
+            temporary = self.machine(grant_expires_at=1010)
+            self.join(temporary)
+        with patch("agent_huddle.grants.time.time", return_value=1009), self.assertRaises(WireError) as active:
+            self.join(self.first)
+        self.assertEqual(active.exception.status, 409)
+        with patch("agent_huddle.grants.time.time", return_value=1010):
+            with self.assertRaises(WireError) as expired:
+                self.join(temporary)
+            self.assertEqual(expired.exception.status, 401)
+            self.assertEqual(self.join(self.first)["status"], "joined")
+
     def test_retry_extends_the_lease_and_a_failed_lease_write_rolls_back_the_seat(self):
         self.join()
         self.clock.time.return_value += 599

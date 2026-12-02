@@ -73,7 +73,8 @@ and occupied or ambiguous seats 409.
 
 The hub reads the current grant and writes the seat and lease in one SQLite transaction. Revocation first
 invalidates the credential, then removes the matching machine's seats. If cleanup is interrupted, a retry,
-hub startup or an authorized join can finish it. Mail stays in the mailbox for the next seat holder.
+hub startup or an authorized join can finish it. Startup and authorized joins also release seats whose
+grant has expired. Mail stays in the mailbox for the next seat holder.
 
 ## Pairing contract for `POST /v1/pair` (version 1)
 

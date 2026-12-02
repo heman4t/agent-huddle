@@ -361,10 +361,13 @@ class PairingStore:
 
     @staticmethod
     def _release_orphans(db, *, project=None, machine_id=None):
-        # A missing machine is the durable revocation record. A local holder may already have reused its seat.
-        filters = ["NOT EXISTS (SELECT 1 FROM net.machines AS m "
-                   "WHERE m.project=r.project AND m.machine_id=r.machine_id)"]
+        # An expired or revoked grant no longer owns seats. A local holder may already have reused one.
+        owner = "SELECT 1 FROM net.machines AS m WHERE m.project=r.project AND m.machine_id=r.machine_id"
         args = []
+        if db.execute("PRAGMA net.user_version").fetchone()[0] >= 2:
+            owner += " AND (m.grant_expires_at IS NULL OR m.grant_expires_at > ?)"
+            args.append(time.time())
+        filters = [f"NOT EXISTS ({owner})"]
         if project is not None:
             filters.append("r.project=?")
             args.append(project)
