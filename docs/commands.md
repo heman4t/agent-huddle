@@ -393,9 +393,11 @@ agent-huddle mcp --host HOST [--workspace PATH]
 
 The MCP adapter that an agent host starts for its chats, one process per chat or one for several. It speaks
 MCP on stdin and stdout and needs only the standard library. `--host` is one of the names `hosts` takes; that
-name, or the team's alias for it, is the chat's role. `--workspace` is the host's workspace folder, used only
-when the host has filled it in (no `${` left). It refuses `--root`: each chat's mailbox comes from the binding
-of the folder it works in. The tools are `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`,
+name, or the team's alias for it, is the chat's role. The chat's folder is the first usable one of: the roots
+the host's MCP client lists (the adapter asks for them when the client says it has roots, and again when it
+says they changed), `CLAUDE_PROJECT_DIR` for Claude Code, `--workspace`, and the adapter's working folder.
+`--workspace` is the host's workspace folder, used only when the host has filled it in (no `${` left). It
+refuses `--root`: each chat's mailbox comes from the binding of the folder it works in. The tools are `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`,
 `huddle_inbox`, `huddle_read`, `huddle_ack`, `huddle_wait` (at most 45 seconds) and `huddle_channels`. Nothing
 is written before the first `huddle_join`. A seat it takes stays locked to the chat until `huddle_leave`,
 stdin closes, SIGTERM, or the process ends. The adapter records each seat it takes in the mailbox, with the

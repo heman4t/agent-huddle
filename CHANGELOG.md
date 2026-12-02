@@ -9,8 +9,9 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
 
 - `agent-huddle mcp --host HOST [--workspace PATH]`: an MCP adapter that needs only the standard library, for an
   agent host to start for its chats. A chat joins with `huddle_join` and no session ID from the owner. The
-  adapter finds the project from the host's workspace folder, the role from `--host` or the team's alias for
-  it, and the chat's seat key from the host's chat ID (Codex `_meta.threadId`, Claude Code
+  adapter finds the project from the folders the host's MCP client lists as its roots (asked for once the client
+  has started, and again when it says they changed; never taken from a tool call), else from the host's
+  workspace folder; the role from `--host` or the team's alias for it; and the chat's seat key from the host's chat ID (Codex `_meta.threadId`, Claude Code
   `CLAUDE_CODE_SESSION_ID`) or else a random key. The key is an HMAC under a machine secret that the first join
   creates (`machine.key` in `~/.config/agent-huddle/`, `%LOCALAPPDATA%\agent-huddle\` on Windows); adapters that
   start together, or after one that died while creating it, use one key, and no tool shows it. While the chat

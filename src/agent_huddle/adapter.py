@@ -47,7 +47,7 @@ from .diagnostics import _schema
 from .foundation import NOTICE, brief_directory, foundation, routed, team_foundation
 from .leases import Lease, lease_path
 from .mailbox_ops import _UNAVAILABLE, _ExistingMailbox, _mail
-from .mcp_stdio import Text, Tool, ToolError, serve as serve_stdio
+from .mcp_stdio import Roots, Text, Tool, ToolError, serve as serve_stdio
 from .team import ChannelChoice, _candidates, _role, team_join_registration, team_leave_registration
 from .workspace import WorkspacePin
 
@@ -153,6 +153,7 @@ class Adapter:
         self._workspace = workspace
         self._cwd = cwd
         self._environ = dict(os.environ if environ is None else environ)
+        self._roots = Roots()  # the client's MCP roots, as serve() learns them
         self._lock = threading.Lock()  # guards the tables below; never held while waiting on the mailbox
         self._closing = threading.Event()
         self._keys: ChatSeat | None = None
@@ -238,10 +239,11 @@ class Adapter:
         return seat
 
     def _place(self, pin: WorkspacePin, workspace: str | None) -> dict:
-        # MCP roots need a request to the client, which mcp_stdio does not send; the host's other signals follow.
+        """The chat's place: the roots its client listed over the transport first, never any from a tool call's
+        arguments or _meta, then the host's other signals; workspace, the model's path, only when none is usable."""
         claude = self._environ.get("CLAUDE_PROJECT_DIR") if self.host == "claude-code" else None
-        return pin.resolve(claude_project_dir=claude, cursor_workspace=self._workspace, cwd=self._cwd,
-                           workspace=workspace)
+        return pin.resolve(roots=self._roots.uris(), claude_project_dir=claude, cursor_workspace=self._workspace,
+                           cwd=self._cwd, workspace=workspace)
 
     def _release(self, path: Path, session: str) -> None:
         """Release the lease of one seat if that chat still holds it here: only the caller that takes it out of the
@@ -271,7 +273,7 @@ class Adapter:
 
     def serve(self, *, stdin=None, stdout=None) -> None:
         try:
-            serve_stdio(self.tools(), instructions=INSTRUCTIONS, stdin=stdin, stdout=stdout)
+            serve_stdio(self.tools(), instructions=INSTRUCTIONS, stdin=stdin, stdout=stdout, roots=self._roots)
         finally:
             self.close()
 

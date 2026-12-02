@@ -18,7 +18,7 @@ built distributions.
 | `src/agent_huddle/hosts.py` | `hosts plan|install|uninstall` and the user-level skill text (`SKILL`). |
 | `src/agent_huddle/diagnostics.py`, `snapshot.py` | `doctor` and `backup`. |
 | `src/agent_huddle/mcp_server.py` | The optional env-bound MCP server, `agent-huddle-mcp` (needs the `mcp` extra). |
-| `src/agent_huddle/mcp_stdio.py` | MCP over stdio with the standard library only: the JSON-RPC wire, version negotiation and shutdown. The caller passes the tool table. |
+| `src/agent_huddle/mcp_stdio.py` | MCP over stdio with the standard library only: the JSON-RPC wire, version negotiation, the client's roots and shutdown. The caller passes the tool table. |
 | `src/agent_huddle/hostconfig.py` | `setup`: the preview, apply, undo and check of the user-level MCP registrations, with the receipt, backups and machine key. |
 | `src/agent_huddle/adapter.py` | `agent-huddle mcp`: the MCP adapter's tools, and the seat and lease each chat holds. |
 | `src/agent_huddle/mailbox_ops.py` | Reading and writing the mailbox as one joined seat, for both MCP servers. |

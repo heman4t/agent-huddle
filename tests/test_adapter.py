@@ -607,30 +607,47 @@ CLAUDE_CHAT = "e2e-private-claude-session-9e4b"
 
 
 class _AdapterProcess:
-    """One real `agent-huddle mcp` process. call() sends one request and reads its answer before the next."""
+    """One real `agent-huddle mcp` process. call() sends one request and reads its answer before the next.
 
-    def __init__(self, test, host, cwd, env):
-        self.test, self.mid, self.output = test, 0, []
+    With roots (a list of folders), the client declares the roots capability and answers each roots/list request the
+    adapter sends with them; self.asked counts those requests. Without, any request from the adapter fails the test."""
+
+    def __init__(self, test, host, cwd, env, args=(), roots=None):
+        self.test, self.mid, self.output, self.roots, self.asked = test, 0, [], roots, 0
         self.errors = tempfile.TemporaryFile(mode="w+t")
-        self.child = subprocess.Popen([sys.executable, "-B", "-m", "agent_huddle", "mcp", "--host", host], cwd=cwd,
-                                      env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors,
-                                      text=True, encoding="utf-8")
+        self.child = subprocess.Popen([sys.executable, "-B", "-m", "agent_huddle", "mcp", "--host", host, *args],
+                                      cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=self.errors, text=True, encoding="utf-8")
         self.guard = threading.Timer(30, self.child.kill)
         self.guard.start()
         test.addCleanup(self.stop)
-        reply = self.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+        capabilities = {} if roots is None else {"roots": {"listChanged": True}}
+        reply = self.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": capabilities,
                                             "clientInfo": {"name": "e2e", "version": "0"}})
         test.assertEqual(reply["result"]["protocolVersion"], "2025-11-25")
-        self.child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        self.notify("notifications/initialized")
+
+    def notify(self, method):
+        self.child.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
+        self.child.stdin.flush()
 
     def request(self, method, params):
         self.mid += 1
         self.child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.mid, "method": method, "params": params}) + "\n")
         self.child.stdin.flush()
-        line = self.child.stdout.readline()
-        self.test.assertTrue(line, f"stdout closed before the answer to {method} (exit {self.child.poll()})")
-        self.output.append(line)
-        reply = json.loads(line)
+        while True:
+            line = self.child.stdout.readline()
+            self.test.assertTrue(line, f"stdout closed before the answer to {method} (exit {self.child.poll()})")
+            self.output.append(line)
+            reply = json.loads(line)
+            if "method" not in reply:
+                break
+            self.test.assertIsNotNone(self.roots, f"unexpected request from the adapter: {reply}")
+            self.test.assertEqual(reply["method"], "roots/list")
+            self.asked += 1
+            self.child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": reply["id"], "result": {
+                "roots": [{"uri": Path(folder).as_uri()} for folder in self.roots]}}) + "\n")
+            self.child.stdin.flush()
         self.test.assertEqual(reply["id"], self.mid)
         return reply
 
@@ -672,7 +689,7 @@ class EndToEndTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        top = Path(temp.name).resolve()
+        self.top = top = Path(temp.name).resolve()
         self.workspace, self.root, home = top / "repo", top / "mail", top / "home"
         self.workspace.mkdir()
         home.mkdir()
@@ -688,10 +705,23 @@ class EndToEndTests(unittest.TestCase):
             stream.write(MACHINE)
         self.processes = []
 
-    def start(self, host, **extra):
-        process = _AdapterProcess(self, host, self.workspace, {**self.env, **extra})
+    def start(self, host, *, cwd=None, args=(), roots=None, **extra):
+        process = _AdapterProcess(self, host, self.workspace if cwd is None else cwd, {**self.env, **extra}, args,
+                                  roots)
         self.processes.append(process)
         return process
+
+    def folder(self, name, project="demo"):
+        """A checkout bound to project demo in this mailbox, or to another project in a mailbox of its own."""
+        folder = self.top / name
+        folder.mkdir()
+        root = self.root
+        if project != "demo":
+            root = self.top / f"mail-{project}"
+            create_configuration(root, project, ["codex", "claude-code"])
+            Mailbox(root, load_configuration(root)).close()
+        bind(folder, root, project, "build", {})
+        return folder
 
     def seats(self):
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
@@ -719,6 +749,50 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(self.seats(), {"codex-build": derived(MACHINE, "codex", THREAD_A),
                                         "codex-review": derived(MACHINE, "codex", THREAD_B)})
         self.assertEqual(codex.call("huddle_info", meta={"threadId": THREAD_B})["joined"]["identity"], "codex-review")
+        self.assert_nothing_private_was_printed()
+
+    def test_the_clients_roots_come_before_every_folder_the_adapter_knows_of_itself(self):
+        # Found by Codex: with roots naming "first" and a bound working folder "decoy", huddle_info chose the decoy.
+        decoy = self.folder("decoy", project="other")
+        meta = {"threadId": THREAD_A}
+        for case, (host, args, extra) in {
+                "working folder": ("codex", (), {}),
+                "--workspace": ("codex", ("--workspace", str(decoy)), {}),
+                "CLAUDE_PROJECT_DIR": ("claude-code", (), {"CLAUDE_PROJECT_DIR": str(decoy),
+                                                          "CLAUDE_CODE_SESSION_ID": CLAUDE_CHAT})}.items():
+            with self.subTest(case=case):
+                listing = self.start(host, cwd=decoy, args=args, roots=[self.workspace], **extra)
+                info = listing.call("huddle_info", meta=meta)
+                self.assertEqual((info["project"], info["workspace"], info["workspace_source"]),
+                                 ("demo", str(self.workspace), "roots"))
+                self.assertEqual(listing.asked, 1)
+                plain = self.start(host, cwd=decoy, args=args, **extra)  # a client that lists no roots
+                self.assertEqual(plain.call("huddle_info", meta=meta)["project"], "other")
+                # Roots count only from the client's own answer, never from a tool call.
+                spoofed = {**meta, "roots": [{"uri": self.workspace.as_uri()}]}
+                self.assertEqual(plain.call("huddle_info", meta=spoofed)["project"], "other")
+                self.assertIn("unexpected argument", plain.call("huddle_info", {"roots": [str(self.workspace)]})[1])
+        self.assert_nothing_private_was_printed()
+
+    def test_a_change_of_roots_moves_the_chat_within_its_project_and_is_refused_as_a_switch_across(self):
+        second, decoy = self.folder("second"), self.folder("decoy", project="other")
+        meta = {"threadId": THREAD_A}
+        codex = self.start("codex", cwd=decoy, roots=[self.workspace])
+        joined = codex.call("huddle_join", meta=meta)
+        self.assertEqual((joined["identity"], joined["workspace_source"]), ("codex-build", "roots"))
+        codex.roots = [second]
+        codex.notify("notifications/roots/list_changed")
+        info = codex.call("huddle_info", meta=meta)
+        self.assertEqual((info["project"], info["workspace"], info["joined"]["identity"]),
+                         ("demo", str(second), "codex-build"))
+        self.assertEqual(codex.asked, 2)
+        codex.roots = [decoy]
+        codex.notify("notifications/roots/list_changed")
+        info = codex.call("huddle_info", meta=meta)
+        self.assertIn("stays with its first project, demo", info["problem"])
+        self.assertIsNone(info["project"])
+        self.assertIn("stays with its first project", codex.call("huddle_join", meta=meta)[1])
+        self.assertEqual(self.seats(), {"codex-build": derived(MACHINE, "codex", THREAD_A)})
         self.assert_nothing_private_was_printed()
 
     def test_a_held_seat_is_refused_and_taken_at_once_after_its_holder_is_killed(self):

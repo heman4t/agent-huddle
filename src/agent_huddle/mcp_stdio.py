@@ -8,9 +8,14 @@ Each tool call runs on its own thread and one thread writes stdout, so the proce
 SIGTERM even mid-call, and even when the host has stopped reading stdout. While more than MAX_UNSENT answers wait for a
 host that is not reading them, no further request is read: an EOF behind those unread requests is then seen only once
 the host reads again, and SIGTERM, the next step of a host's shutdown, still ends it at once.
+Given a Roots object, the server asks a legacy client that declared the roots capability for its roots (roots/list)
+once it sends notifications/initialized, and again on notifications/roots/list_changed (see Roots). A message with a
+result or an error and no method is a response: it is matched to that request by id and never answered.
 Nothing is written to stderr.
 
-Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle (initialize, version negotiation),
+Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle (initialize, version negotiation,
+timeouts), https://modelcontextprotocol.io/specification/2025-11-25/client/roots (roots/list, list_changed),
+https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation,
 https://modelcontextprotocol.io/specification/2025-11-25/basic/transports (stdio framing),
 https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning (per-request version, -32022, dual-era),
 https://modelcontextprotocol.io/specification/2026-07-28/basic/index (`_meta` keys, `resultType`, error codes),
@@ -59,6 +64,7 @@ CACHE_HINTS = {"ttlMs": 0, "cacheScope": "private"}
 _POLL = 0.1  # seconds between main-thread wake-ups, so a SIGTERM that another thread caught is handled at once
 _GRACE = 0.25  # seconds that running tool calls get to answer once stdin has ended, and then the writer to send them
 _EOF = object()
+ROOTS_TIMEOUT = 5.0  # seconds the client has to answer roots/list; then the request is cancelled and calls go on
 
 
 class ToolError(Exception):
@@ -99,6 +105,47 @@ class Tool:
         return entry
 
 
+class Roots:
+    """The client's MCP roots as serve() learns them; tool handlers read them with uris().
+
+    Only the client's answer to the latest roots/list request sets them, and only the uri of each root in it: an
+    entry that is not an object with a string uri is skipped. An error, a result that holds no list of roots, or no
+    answer within ROOTS_TIMEOUT leaves them as they were (none at first); an answer to an earlier request counts for
+    nothing. A modern (2026-07-28) client is served request by request, with no handshake, so it is never asked."""
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._uris: tuple[str, ...] = ()
+        self._asked: tuple[str, float] | None = None  # the request whose answer counts, and when it was sent
+
+    def uris(self) -> tuple[str, ...]:
+        """The roots now. While a request for them is unanswered, wait for its answer, at most until it times out."""
+        with self._changed:
+            while self._asked is not None:
+                left = self._asked[1] + ROOTS_TIMEOUT - time.monotonic()
+                if left <= 0:
+                    break
+                self._changed.wait(left)
+            return self._uris
+
+    def _ask(self, rid: str) -> None:
+        with self._changed:
+            self._asked = (rid, time.monotonic())
+
+    def _settle(self, rid: object, result: Any) -> bool:
+        """End the wait for request rid with its result (None for none); False when rid is not that request."""
+        with self._changed:
+            if self._asked is None or self._asked[0] != rid:
+                return False
+            self._asked = None
+            roots = result.get("roots") if isinstance(result, dict) else None
+            if isinstance(roots, list):
+                self._uris = tuple(root["uri"] for root in roots
+                                   if isinstance(root, dict) and isinstance(root.get("uri"), str))
+            self._changed.notify_all()
+            return True
+
+
 def _error(mid: str | int | None, code: int, message: str, data: Any = None) -> dict:
     error = {"code": code, "message": message}
     if data is not None:
@@ -107,7 +154,8 @@ def _error(mid: str | int | None, code: int, message: str, data: Any = None) -> 
 
 
 class _Server:
-    def __init__(self, tools: Sequence[Tool], instructions: str | None, send: Callable[[bytes], None]):
+    def __init__(self, tools: Sequence[Tool], instructions: str | None, send: Callable[[bytes], None],
+                 roots: Roots | None = None):
         self.tools = {tool.name: tool for tool in tools}
         self.instructions = instructions
         self.send = send  # puts one whole line on stdout; only the writer thread calls it
@@ -119,6 +167,10 @@ class _Server:
         self.workers: list[threading.Thread] = []
         self.running: set[str | int] = set()  # ids of tool calls not yet answered
         self.cancelled: set[str | int] = set()  # those of them the client cancelled
+        self.roots = roots  # filled from the client's answers to roots/list; None: never ask
+        self.lists_roots = False  # the legacy client declared the roots capability
+        self.asked = 0  # roots/list requests sent; the next one's id counts on from it
+        self.timeout: threading.Timer | None = None  # cancels the latest roots/list request unless it is answered
 
     def write(self, message: dict) -> None:
         """Queue one message for the writer thread. No caller waits on stdout, so a host that stops reading it can
@@ -173,6 +225,9 @@ class _Server:
             return _error(None, PARSE_ERROR, "Parse error")
         if not isinstance(message, dict):
             return _error(None, INVALID_REQUEST, "Invalid Request: send one request object per line, not a batch")
+        if "method" not in message and ("result" in message or "error" in message):
+            self.answered(message)  # a response: answering it could start an endless exchange
+            return None
         mid = message.get("id")
         if "id" in message and (not isinstance(mid, (str, int)) or isinstance(mid, bool)):
             return _error(None, INVALID_REQUEST, "Invalid Request: an id is a string or an integer")
@@ -195,8 +250,13 @@ class _Server:
         return {"jsonrpc": "2.0", "id": mid, "result": answer}
 
     def notified(self, method: str, params: Any) -> None:
-        """Only a cancellation of a running call matters: its answer is dropped. Any other, and a cancellation that is
-        malformed or names no running call, is ignored, as the cancellation page says."""
+        """A cancellation of a running call drops its answer; a client that lists roots is asked for them once it
+        is initialized and whenever they change. Any other, and a cancellation that is malformed or names no running
+        call, is ignored, as the cancellation page says."""
+        if method in ("notifications/initialized", "notifications/roots/list_changed"):
+            if self.lists_roots:
+                self.ask_roots()
+            return
         if method != "notifications/cancelled" or not isinstance(params, dict):
             return
         cancelled = params.get("requestId")
@@ -204,6 +264,34 @@ class _Server:
             with self.lock:
                 if cancelled in self.running:
                     self.cancelled.add(cancelled)
+
+    def ask_roots(self) -> None:
+        """Send roots/list. It replaces a request still unanswered, and is cancelled after ROOTS_TIMEOUT unless
+        answered first. Runs on the thread that reads requests, so a call read after it waits for its answer."""
+        self.asked += 1
+        rid = f"roots-{self.asked}"
+        self.roots._ask(rid)
+        if self.timeout is not None:
+            self.timeout.cancel()
+        self.timeout = threading.Timer(ROOTS_TIMEOUT, self.expire, (rid,))
+        self.timeout.daemon = True
+        self.write({"jsonrpc": "2.0", "id": rid, "method": "roots/list"})
+        self.timeout.start()
+
+    def expire(self, rid: str) -> None:
+        """The timer thread: stop waiting for an unanswered roots/list and tell the client, as the lifecycle page
+        asks of a request that timed out."""
+        if self.roots._settle(rid, None) and not self.closed:
+            self.write({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                        "params": {"requestId": rid, "reason": "timed out"}})
+
+    def answered(self, message: dict) -> None:
+        """A response from the client. Only one to the pending roots/list counts, and an error answer leaves the roots
+        as they were; any other response is dropped."""
+        if self.roots is None or message.get("jsonrpc") != "2.0":
+            return
+        if self.roots._settle(message.get("id"), message.get("result")) and self.timeout is not None:
+            self.timeout.cancel()
 
     def request(self, method: str, params: dict) -> dict | Callable[[], dict]:
         """The result, or for a valid tools/call the job that computes it."""
@@ -260,6 +348,9 @@ class _Server:
         if not isinstance(requested, str):
             raise RpcError(INVALID_PARAMS, "Invalid params: initialize needs a protocolVersion string")
         self.legacy = requested if requested in LEGACY_VERSIONS else LEGACY_VERSIONS[0]
+        capabilities = params.get("capabilities")
+        self.lists_roots = (self.roots is not None and isinstance(capabilities, dict)
+                            and isinstance(capabilities.get("roots"), dict))
         result = {"protocolVersion": self.legacy, "capabilities": CAPABILITIES, "serverInfo": SERVER_INFO}
         if self.instructions is not None:
             result["instructions"] = self.instructions
@@ -368,11 +459,12 @@ def _sigterm_returns() -> Iterator[None]:
 
 
 def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: BinaryIO | None = None,
-          stdout: BinaryIO | None = None) -> None:
+          stdout: BinaryIO | None = None, roots: Roots | None = None) -> None:
     """Answer MCP requests from stdin on stdout, then return within a second of stdin EOF or SIGTERM. After EOF,
     running tool calls get a short grace to answer and the writer another to send what is queued; a call still
     running, or a line still queued, after that is abandoned. While more than MAX_UNSENT answers wait unsent, no
-    further request is read (see the module docstring for what that means for EOF).
+    further request is read (see the module docstring for what that means for EOF). With roots, the client's roots
+    are kept there for the tools to read; without, the client is never asked for them.
 
     The process's stdin and stdout are used through their file descriptors: a thread blocked in sys.stdin's or
     sys.stdout's own buffered stream holds that stream's lock, and interpreter shutdown waits for the lock, then
@@ -389,7 +481,7 @@ def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: Bina
         def send(data: bytes) -> None:
             stdout.write(data)
             stdout.flush()
-    server = _Server(tools, instructions, send)
+    server = _Server(tools, instructions, send, roots)
     lines: queue.Queue = queue.Queue(maxsize=16)  # bounded: a client that floods waits for the main thread
     threading.Thread(target=_read, args=(read, lines), name="mcp-stdin", daemon=True).start()
     writer = threading.Thread(target=server.drain, name="mcp-stdout", daemon=True)
@@ -417,3 +509,5 @@ def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: Bina
         pass
     finally:
         server.closed = True
+        if server.timeout is not None:
+            server.timeout.cancel()
