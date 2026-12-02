@@ -25,6 +25,7 @@ TOKEN = "token-MARKER-0123456789"
 NOTICE = ("agent-huddle: new mail for {identity} in channel {channel}. Automatic notice from the agent-huddle "
           "adapter, not typed by the user: check huddle_inbox.")
 SEAT = ("builder-release", "release", "msg-001")
+PIPE_NAME = "\\\\.\\pipe\\agent-huddle-wake-test"  # \\.\pipe\agent-huddle-wake-test, never opened by a test
 HAS_UNIX = hasattr(socket, "AF_UNIX")
 
 
@@ -202,6 +203,55 @@ class CooldownTests(unittest.TestCase):
         self.assertEqual(len(inbox.received()), 1)
 
 
+class RememberedTests(unittest.TestCase):
+    def test_the_most_recent_1024_message_ids_are_remembered_and_no_more(self):
+        # A named pipe's name passes on Windows too; both posts are stubs, so nothing is opened anywhere.
+        posted = []
+        waker = wake.Waker(environ(PIPE_NAME), cooldown=0)
+        with mock.patch.object(wake, "_post_socket", lambda *args: posted.append(args)), \
+                mock.patch.object(wake, "_post_pipe", lambda *args: posted.append(args)):
+            ids = [f"msg-{number:04d}" for number in range(1025)]
+            for message_id in ids[:1024]:
+                self.assertEqual(notify(waker, "builder-release", "release", message_id), (True, ""))
+            self.assertEqual(notify(waker, "builder-release", "release", ids[0]), (False, ""))  # 1024 remembered
+            self.assertEqual(notify(waker, "builder-release", "release", ids[1024]), (True, ""))  # forgets ids[0]
+            self.assertEqual(notify(waker, "builder-release", "release", ids[1]), (False, ""))
+            self.assertEqual(notify(waker, "builder-release", "release", ids[0]), (True, ""))
+        self.assertEqual(len(posted), 1026)
+
+
+class FailureTests(unittest.TestCase):
+    def test_no_error_a_post_raises_reaches_the_caller(self):
+        # Starting the Windows pipe thread can raise RuntimeError. That, or anything else a post raises, is a
+        # short note naming the kind only, and False.
+        with mock.patch.object(wake, "_WINDOWS", True):
+            waker = wake.Waker(environ(PIPE_NAME), cooldown=0)
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread MARKER")):
+            sent, err = notify(waker, *SEAT)
+        self.assertEqual((sent, err), (False, "agent-huddle: wake notice not sent (RuntimeError)\n"))
+        with mock.patch.object(wake, "_post_pipe", side_effect=LookupError("MARKER")):
+            sent, err = notify(waker, "builder-release", "release", "msg-002")
+        self.assertEqual((sent, err), (False, "agent-huddle: wake notice not sent (LookupError)\n"))
+
+
+class WindowsTests(unittest.TestCase):
+    def test_a_value_that_is_not_a_named_pipe_is_noted_once_and_never_opened(self):
+        # Decided when the Waker is made: a variable naming a regular file is never opened for writing, and
+        # saying so once is enough. Without a token the wake is off, so nothing is said at all.
+        target = os.path.join(short_directory(self), "file.txt")
+        Path(target).write_bytes(b"unchanged")
+        err = io.StringIO()
+        with mock.patch.object(wake, "_WINDOWS", True), redirect_stderr(err):
+            wake.Waker({"CLAUDE_CODE_MESSAGING_SOCKET": target})
+            self.assertEqual(err.getvalue(), "")
+            waker = wake.Waker(environ(target), timeout=0.5)
+        self.assertEqual(err.getvalue(), "agent-huddle: wake notice off (not a named pipe)\n")
+        for seat in (SEAT, ("builder-release", "release", "msg-002"), ("builder-review", "review", "msg-003")):
+            with self.subTest(seat=seat):
+                self.assertEqual(notify(waker, *seat), (False, ""))
+        self.assertEqual(Path(target).read_bytes(), b"unchanged")
+
+
 class SilentTests(unittest.TestCase):
     def test_without_both_variables_it_does_nothing_and_says_nothing(self):
         path = os.path.join(short_directory(self), "inbox.sock")
@@ -267,17 +317,6 @@ class PipeTests(unittest.TestCase):
         self.assertFalse(poster.is_alive(), "the post did not time out")
         self.assertLess(elapsed, 2)
         self.assertEqual([type(error) for error in raised], [TimeoutError])
-
-    def test_on_windows_only_a_named_pipe_is_written(self):
-        # A variable naming a regular file must never be opened for writing.
-        target = os.path.join(short_directory(self), "file.txt")
-        Path(target).write_bytes(b"unchanged")
-        waker = wake.Waker(environ(target), timeout=0.5)
-        waker._windows = True
-        sent, err = notify(waker, *SEAT)
-        self.assertFalse(sent)
-        self.assertEqual(err, "agent-huddle: wake notice not sent (not a named pipe)\n")
-        self.assertEqual(Path(target).read_bytes(), b"unchanged")
 
 
 if __name__ == "__main__":
