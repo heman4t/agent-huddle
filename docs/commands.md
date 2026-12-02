@@ -436,6 +436,10 @@ Preview a stranded seat to see its role, host and last write. Add `--yes` to rel
 can join even while the former process holds its lock. Its lease shows `waiting` until a later write acquires
 the lock. The former holder discovers the release on its next call. Mail addressed to the seat is preserved.
 
+If the waiting chat restarts with the same chat key, `huddle_join` waits up to five seconds for the former
+holder's lock. While that lock is held, the new adapter cannot tell whether its own previous process is still
+waiting. If the join reports the seat is held, retry after the former holder releases the lock or exits.
+
 ### `bootstrap.py`
 
 ```text
