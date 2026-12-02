@@ -47,6 +47,11 @@ def derived(machine: bytes, host: str, chat: str) -> str:
     return "m1-" + base64.b32encode(digest).decode("ascii")[:26]
 
 
+def fingerprint(machine: bytes) -> str:
+    """The machine's fingerprint as chatseat.py documents it."""
+    return hmac.digest(machine, b"machine-fingerprint-v1", "sha256").hex()[:32]
+
+
 class LocalAdapterSurfaceTests(unittest.TestCase):
     """Adopted from Codex's draft (test_adapter_surface.py); PYTHONPATH is made absolute, as the child runs elsewhere."""
 
@@ -126,6 +131,12 @@ class AdapterTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
             return dict(db.execute("SELECT identity, session FROM seats WHERE project='demo'"))
 
+    def owners(self):
+        """identity -> (session, role, host, machine) of each seat an adapter chat holds."""
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            return {row[0]: row[1:] for row in db.execute(
+                "SELECT identity, session, role, host, machine FROM adapter_seats WHERE project='demo'")}
+
     def message(self, message_id, sender, recipient, body="hello", state="queued"):
         now = time.time()
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
@@ -196,6 +207,85 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.seats(), {"codex-build": "cli-session"})
         self.assertIsNotNone(lease := Lease.try_acquire(lease_path(self.root, "demo", "codex-build")))
         lease.close()
+
+    def test_a_join_records_the_machine_role_host_and_chat_that_hold_the_seat(self):
+        started = time.time()
+        self.call(self.adapter(), "huddle_join", meta={"threadId": "thread-a"})
+        machine = self.key_file.read_bytes()
+        self.assertEqual(self.owners(), {"codex-build": (derived(machine, "codex", "thread-a"), "codex", "codex",
+                                                         fingerprint(machine))})
+        self.assertNotIn(machine.hex(), json.dumps(self.owners()))
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            (seen,) = db.execute("SELECT last_seen FROM adapter_seats").fetchone()
+        self.assertLessEqual(started, seen)
+        self.assertLessEqual(seen, time.time())
+
+    def test_a_cli_seat_is_never_taken_whatever_its_session_looks_like(self):
+        # The CLI accepts a session that looks like an adapter's key; only the adapter's own record counts.
+        team_join_registration(self.registration, "codex", "m1-" + "A" * 26, "build")
+        self.assertIn("held", self.failure(self.adapter(), "huddle_join", meta={"threadId": "thread-a"}))
+        self.assertEqual(self.seats(), {"codex-build": "m1-" + "A" * 26})
+        self.assertEqual(self.owners(), {})
+
+    def test_an_adapter_seat_of_another_machine_or_role_is_never_taken(self):
+        first = self.adapter()
+        self.call(first, "huddle_join", meta={"threadId": "thread-a"})
+        first.close()  # its lease is free
+        owned = self.owners()["codex-build"]
+        for column, value in (("machine", fingerprint(b"another-machine-key-of-32-bytes!")), ("role", "cursor")):
+            with self.subTest(column=column):
+                with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+                    db.execute(f"UPDATE adapter_seats SET {column}=?", (value,))
+                self.assertIn("held", self.failure(self.adapter(), "huddle_join", meta={"threadId": "thread-c"}))
+                self.assertEqual(self.seats(), {"codex-build": owned[0]})
+                with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+                    db.execute("UPDATE adapter_seats SET machine=?, role=?", (owned[3], owned[1]))
+        taken = self.call(self.adapter(), "huddle_join", meta={"threadId": "thread-c"})
+        self.assertEqual(taken["identity"], "codex-build")
+        self.assertEqual(self.owners()["codex-build"][0], derived(self.key_file.read_bytes(), "codex", "thread-c"))
+
+    def test_the_record_goes_with_the_seat_on_leave_from_the_adapter_or_the_cli(self):
+        adapter = self.adapter()
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        self.call(adapter, "huddle_leave", meta={"threadId": "thread-a"})
+        self.assertEqual((self.seats(), self.owners()), ({}, {}))
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        adapter.close()
+        key = derived(self.key_file.read_bytes(), "codex", "thread-a")
+        box = Mailbox(self.root, load_configuration(self.root))
+        try:
+            box.membership("demo", "codex", "build", key, leave=True)
+        finally:
+            box.close()
+        self.assertEqual((self.seats(), self.owners()), ({}, {}))
+
+    def test_the_first_join_upgrades_a_050_store_and_records_its_seat(self):
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:  # as 0.5.0 left it, with mail
+            db.execute("DROP TABLE adapter_seats")
+            db.execute("DROP TABLE messages")
+            db.execute("""CREATE TABLE messages (
+                project TEXT NOT NULL, message_id TEXT NOT NULL,
+                sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
+                body TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+                state TEXT NOT NULL, updated_at REAL NOT NULL,
+                PRIMARY KEY (project, message_id),
+                FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id))""")
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       ("demo", "m-1", "cursor-build", "codex-build", None, "hello", 0, 9999999999, "queued", 0))
+        adapter = self.adapter()
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        self.assertEqual(list(self.owners()), ["codex-build"])
+        self.assertEqual([m["message_id"] for m in self.call(adapter, "huddle_inbox", meta={"threadId": "thread-a"})
+                          ["messages"]], ["m-1"])
+
+    def test_doctor_and_backup_accept_a_store_with_adapter_seats(self):
+        from agent_huddle.diagnostics import doctor
+        from agent_huddle.snapshot import backup
+        self.call(self.adapter(), "huddle_join", meta={"threadId": "thread-a"})
+        self.assertTrue(doctor(self.root)["ready"])
+        self.assertTrue(backup(self.root, self.top / "snapshot")["verified"])
+        with closing(sqlite3.connect(self.top / "snapshot" / "mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT identity, role FROM adapter_seats").fetchall(), [("codex-build", "codex")])
 
     def test_leave_releases_the_seat_and_its_lease(self):
         adapter = self.adapter()

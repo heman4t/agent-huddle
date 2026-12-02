@@ -398,7 +398,9 @@ when the host has filled it in (no `${` left). It refuses `--root`: each chat's 
 of the folder it works in. The tools are `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`,
 `huddle_inbox`, `huddle_read`, `huddle_ack`, `huddle_wait` (at most 45 seconds) and `huddle_channels`. Nothing
 is written before the first `huddle_join`. A seat it takes stays locked to the chat until `huddle_leave`,
-stdin closes, SIGTERM, or the process ends.
+stdin closes, SIGTERM, or the process ends. The adapter records each seat it takes in the mailbox, with the
+chat's role and a fingerprint of the machine. Once the holder's process has ended, another chat of the same role
+on the same machine may take that seat; a seat joined from the CLI has no such record and is never taken over.
 
 ### `bootstrap.py`
 

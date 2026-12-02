@@ -482,10 +482,11 @@ class HuddleTests(unittest.TestCase):
         shutil.copy(self.root / "config.json", fresh)
         subprocess.run([sys.executable, str(SCRIPT), "--root", str(fresh), "init"], check=True, capture_output=True,
                        timeout=10, env=self.env)
-        def layout(path):
+        def layout(path):  # the same upgrade adds the adapter's seat records
             with closing(sqlite3.connect(path)) as db:
-                return [db.execute(f"PRAGMA table_info({table})").fetchall()
-                        for table in ("messages", "acknowledgments", "seats")]
+                return [db.execute(f"PRAGMA {pragma}({table})").fetchall()
+                        for table in ("messages", "acknowledgments", "seats", "adapter_seats")
+                        for pragma in ("table_info", "foreign_key_list")]
         self.assertEqual(layout(database), layout(fresh / "mailbox.sqlite3"))
         def indexes(path):  # partial indexes name the open and finished states, withdrawn among them now
             with closing(sqlite3.connect(path)) as db:
@@ -497,6 +498,7 @@ class HuddleTests(unittest.TestCase):
             self.assertEqual(sorted(db.execute("SELECT * FROM messages")), sorted(row + ("handoff",) for row in rows))
             self.assertEqual(db.execute("SELECT * FROM acknowledgments ORDER BY event_id").fetchall(), acks)
             self.assertEqual(db.execute("SELECT * FROM seats").fetchall(), seats)
+            self.assertEqual(db.execute("SELECT * FROM adapter_seats").fetchall(), [])  # a CLI seat has no record
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         before = database.read_bytes()  # upgraded once: opening it again writes nothing
         self.run_cli("inbox", "--project", "demo", "--agent", "claude")

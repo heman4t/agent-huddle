@@ -10,6 +10,8 @@ A signal is read only from the host that sends it, so a variable inherited from 
 A host's chat ID becomes "m1-" + the first 26 base32 characters of HMAC-SHA256(machine key, "seat-key-v1|<host>|<id>"),
 never a bare hash: the Claude session ID is also the name of its transcript file. The machine key is 32 random bytes
 in <config dir>/agent-huddle/machine.key, created 0600 on first use; `agent-huddle setup` may have made it already.
+The machine's fingerprint, which the adapter records beside each seat it holds, is the first 32 hex characters of
+HMAC-SHA256(machine key, "machine-fingerprint-v1"): it tells this machine's seats apart without revealing the key.
 Neither the machine key, a host's chat ID nor a derived key appears in any repr or error of this module.
 """
 from __future__ import annotations
@@ -59,7 +61,7 @@ def _encode(digest: bytes) -> str:
 class ChatSeat:
     """The seat keys of one adapter process for one host. resolve(meta) is called per request."""
 
-    __slots__ = ("host", "_machine_key", "_claude", "_random")
+    __slots__ = ("host", "fingerprint", "_machine_key", "_claude", "_random")
 
     def __init__(self, *, host: str, machine_key: bytes, environ: Mapping[str, str] | None = None):
         if not isinstance(host, str) or not _HOST.fullmatch(host):
@@ -68,6 +70,7 @@ class ChatSeat:
             raise ProtocolError(f"the machine key must be {_KEY_BYTES} bytes")
         environ = os.environ if environ is None else environ
         self.host = host
+        self.fingerprint = hmac.digest(machine_key, b"machine-fingerprint-v1", hashlib.sha256).hex()[:32]
         self._machine_key = machine_key
         self._claude = _chat_id(environ.get(CLAUDE_SESSION), CLAUDE_SESSION) if host == "claude-code" else None
         self._random: str | None = None

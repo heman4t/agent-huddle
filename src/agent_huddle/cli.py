@@ -93,14 +93,28 @@ def positive_bound(value: float, maximum: float, name: str) -> None:
         raise ProtocolError(f"{name} must be greater than zero and at most {maximum}")
 
 
+# Which adapter chat holds a seat: its session (the chat's derived key), role, host, the fingerprint of the machine
+# it runs on and when it last made a call. The adapter writes the row in the join's transaction; the row goes when
+# its seat row does, on any leave (the check is deferred to COMMIT, as the join writes the seat row after this one).
+# A seat without a row was joined from the CLI, and no adapter takes it over.
+ADAPTER_SEATS = """CREATE TABLE IF NOT EXISTS adapter_seats (
+    project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, role TEXT NOT NULL, host TEXT NOT NULL,
+    machine TEXT NOT NULL, last_seen REAL NOT NULL,
+    PRIMARY KEY (project, identity),
+    FOREIGN KEY (project, identity) REFERENCES seats(project, identity) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+)"""
+
+
 def upgrade(db: sqlite3.Connection) -> None:
     """Check the layout inside the caller's write transaction, upgrading a 0.5.0 store in place, then the indexes.
 
-    0.5.0 had no kind column; each of its messages was acknowledged step by step, as a handoff is now.
+    0.5.0 had no kind column and no adapter_seats table; each of its messages was acknowledged step by step, as a
+    handoff is now, and each of its seats was joined from the CLI.
     """
     try:
         if _schema(db, previous=True):
             db.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'handoff'")
+            db.execute(ADAPTER_SEATS)
             # Their conditions now name withdrawn too; 0.5.0's would no longer match the queries that use them.
             db.execute("DROP INDEX IF EXISTS bridge_open")
             db.execute("DROP INDEX IF EXISTS bridge_retire")
@@ -154,6 +168,7 @@ class Mailbox(ChannelStore):
             project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, joined_at REAL NOT NULL,
             PRIMARY KEY (project, identity), UNIQUE (project, session)
         )""")
+        self.db.execute(ADAPTER_SEATS)
         upgrade(self.db)
 
     def close(self) -> None:

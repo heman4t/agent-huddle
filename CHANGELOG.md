@@ -13,9 +13,13 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   it, and the chat's seat key from the host's chat ID (Codex `_meta.threadId`, Claude Code
   `CLAUDE_CODE_SESSION_ID`) or else a random key. The key is an HMAC under a machine secret that the first join
   creates (`machine.key` in `~/.config/agent-huddle/`, `%LOCALAPPDATA%\agent-huddle\` on Windows), and no tool
-  shows it. While the chat runs, a lock file in the mailbox's `leases/` folder holds its seat; once its process
-  ends, another chat of the same role on this machine may take that seat at once. A seat joined from the CLI is
-  never taken over. Its tools are `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`, `huddle_inbox`,
+  shows it. While the chat runs, a lock file in the mailbox's `leases/` folder holds its seat. In the same
+  transaction as the seat, the adapter records which chat holds it: the chat's key, its role and host, a
+  fingerprint of this machine (an HMAC under the machine key, never the key) and when it was last active. Another
+  chat takes a held seat only when that record exists and names its own machine, role, project and seat, and the
+  holder's process has ended; it then gets the seat at once. A seat with no record, which is every seat joined
+  from the CLI whatever its session looks like, is never taken over. The record goes with the seat when it is
+  left. Its tools are `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`, `huddle_inbox`,
   `huddle_read`, `huddle_ack`, `huddle_wait` (up to 45 seconds) and `huddle_channels`. `agent-huddle-mcp` is
   unchanged.
 - `send` and the MCP `huddle_send` report `recipient_seat`: `held` when a chat holds the recipient's seat,
@@ -53,11 +57,12 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
 **Changed**
 
 - Every message has a `kind`, stored in a new column and shown in its JSON. The first command, `team-join` or
-  MCP write tool that opens a 0.5.0 mailbox adds the column in one transaction; every message, acknowledgement
-  and seat is kept, and each existing message becomes a `handoff`, acknowledged as before. `doctor`, `backup` and
-  `team-info` read a 0.5.0 mailbox without changing it; an MCP read tool says `mailbox has the 0.5.0 layout`
-  until something writes it. A 0.5.0 runtime refuses an upgraded mailbox with `incompatible mailbox schema:
-  columns or primary key of messages` (exit 2) and writes nothing to it.
+  MCP write tool that opens a 0.5.0 mailbox adds the column, and the MCP adapter's `adapter_seats` table, in one
+  transaction; every message, acknowledgement and seat is kept, and each existing message becomes a `handoff`,
+  acknowledged as before. `doctor`, `backup` and `team-info` read a 0.5.0 mailbox without changing it; an MCP
+  read tool says `mailbox has the 0.5.0 layout` until something writes it. A 0.5.0 runtime refuses an upgraded
+  mailbox with `incompatible mailbox schema: columns or primary key of messages` (exit 2) and writes nothing to
+  it.
 - Retention keeps a retired message's acknowledgements. It still clears the body 24 hours after the message
   finished (or after a never-claimed message expired), but the record of who set which state and when stays.
   The acknowledgements never held a body. The `retention` field of `init` keeps `removed_acknowledgments`, now

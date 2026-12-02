@@ -8,8 +8,11 @@ at most a channel and, when the host names no usable folder, a workspace. For ea
 - its seat: the team's channel order (team.py: existing, named, path route, default, single vacant), under a lease
   (leases.py) that this process holds while the chat holds the seat.
 The lease ends with huddle_leave, at stdin EOF or SIGTERM (serve() returns, then every lease is closed), or with the
-process, however it ends. A seat whose lease is free and whose holder is an adapter chat (its session starts "m1-")
-goes at once to the next chat of the same role on this machine; a seat joined from the CLI is never taken over.
+process, however it ends. With the seat row, the join records in the same transaction which adapter chat holds the
+seat (the adapter_seats table): its session, role, host and this machine's fingerprint (chatseat.py). Another chat
+takes a held seat over only when that record exists and names this machine and this chat's role, project and seat,
+and the seat's lease is free; it then gets the seat at once. A seat with no record, which is every seat joined from
+the CLI whatever its session text, is never taken over.
 The seat key is the seat's session: no result, error or output shows it, and no tool takes a session, take-over,
 machine key or root. Nothing is written before the first huddle_join, which may create the machine key.
 """
@@ -28,7 +31,7 @@ import time
 
 from . import __version__
 from .channels import ProtocolError, channel_seats, roster
-from .chatseat import PREFIX, ChatSeat, load_machine_key, machine_key_path
+from .chatseat import ChatSeat, load_machine_key, machine_key_path
 from .cli import RETENTION_SECONDS, TRANSITIONS, json_line, load_configuration, validate_id
 from .diagnostics import _schema
 from .foundation import NOTICE, brief_directory, foundation, routed, team_foundation
@@ -75,6 +78,14 @@ def _take(arguments: dict, spec: dict) -> dict:
             raise ProtocolError(f"{name} has the wrong type")
         values[name] = value
     return values
+
+
+def _owner(db, project: str, identity: str) -> tuple | None:
+    """(session, role, machine) of the adapter chat recorded as the seat's holder now; None for a vacant seat or one
+    joined from the CLI, whatever its session looks like."""
+    return db.execute("""SELECT a.session, a.role, a.machine FROM adapter_seats a JOIN seats s
+        ON s.project=a.project AND s.identity=a.identity AND s.session=a.session
+        WHERE a.project=? AND a.identity=?""", (project, identity)).fetchone()
 
 
 @dataclass
@@ -200,7 +211,8 @@ class Adapter:
 
     def join(self, arguments: dict, meta: dict) -> dict:
         given = _take(arguments, {"channel": (str, None), "workspace": (str, None)})
-        key = self._chat_keys(create=True).resolve(meta)
+        keys = self._chat_keys(create=True)
+        key = keys.resolve(meta)
         with self._lock:
             if self._closing.is_set():
                 raise ProtocolError("this adapter is shutting down")
@@ -210,6 +222,12 @@ class Adapter:
         root = Path(os.path.realpath(registration["root"]))
         taken: list[Lease] = []
 
+        def record(db, project, role, identity, session):
+            """This chat's ownership of the seat, written with the claim; the seat row follows in this transaction."""
+            db.execute("INSERT OR REPLACE INTO adapter_seats(project,identity,session,role,host,machine,last_seen) "
+                       "VALUES(?,?,?,?,?,?,?)", (project, identity, session, role, self.host, keys.fingerprint,
+                                                 time.time()))
+
         def claim(db, project, role, identity, previous, requested, on_rollback):
             """Inside the join's write transaction: hold the chosen seat's lease, or refuse the seat."""
             path = lease_path(root, project, identity)
@@ -218,10 +236,12 @@ class Adapter:
             if mine is not None:  # this process holds it already
                 if mine[0] != requested:
                     raise ProtocolError(f"requested seat {identity} is held by another chat of this adapter")
+                record(db, project, role, identity, requested)
                 taken.append(mine[1])
                 return
-            if previous not in (None, requested) and not previous.startswith(PREFIX):
-                return  # joined outside an adapter: never taken over; the join refuses it as held
+            mover = previous not in (None, requested)  # another chat holds the seat
+            if mover and _owner(db, project, identity) != (previous, role, keys.fingerprint):
+                return  # no record of an adapter chat of this machine and role: the join refuses it as held
             lease = Lease.try_acquire(path)
             if lease is None:
                 raise ProtocolError(f"requested seat {identity} is held by a running chat")
@@ -233,9 +253,10 @@ class Adapter:
                 lease.close()
                 raise ProtocolError("this adapter is shutting down")
             on_rollback(lambda: self._release(path, lease))
-            if previous not in (None, requested):  # an adapter chat whose process has ended: its seat moves here
+            if mover:  # an adapter chat whose process has ended: its seat moves here
                 db.execute("DELETE FROM seats WHERE project=? AND identity=? AND session=?",
-                           (project, identity, previous))
+                           (project, identity, previous))  # its record goes with it
+            record(db, project, role, identity, requested)
             taken.append(lease)
 
         try:
