@@ -6,12 +6,13 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from http.client import HTTPException, HTTPSConnection, HTTPResponse
 import json
+import math
 import re
 import ssl
 
 from . import pairing, tlspin
 from .channels import CHANNEL
-from .cli import ID_PATTERN
+from .cli import DEFAULT_KIND, ID_PATTERN, KINDS
 from .grants import grant_fields
 from .netapi import MAX_FRAME, _json_request
 
@@ -51,6 +52,34 @@ _JOIN_ERRORS = {
     401: "The hub refused the join authentication (HTTP 401).",
     403: "The hub refused the join as outside this machine's grant (HTTP 403).",
     409: "The requested seat is held or channel selection is ambiguous (HTTP 409).",
+}
+_MSG_STATES = frozenset({"queued", "received", "running", "completed", "failed", "withdrawn"})
+_RECIPIENT_SEATS = frozenset({"held", "vacant", "not_a_seat"})
+_SEND_FIELDS = frozenset({"message_id", "state", "kind", "recipient", "recipient_seat",
+                          "created_at", "updated_at", "expires_at"})
+_INBOX_ITEM_FIELDS = frozenset({"message_id", "sender", "state", "kind", "created_at", "expires_at", "from_machine"})
+_SHOW_FIELDS = frozenset({"project", "message_id", "sender", "recipient", "reply_to", "body", "created_at",
+                          "expires_at", "state", "updated_at", "kind", "expired", "from_machine"})
+_SEND_ERRORS = {
+    400: "The hub rejected the send request as invalid (HTTP 400).",
+    401: "The hub refused the send authentication (HTTP 401).",
+    403: "The hub refused the send request for this seat or grant (HTTP 403).",
+    409: "The seat is no longer held (HTTP 409).",
+    413: "The send request exceeds 512 KiB (HTTP 413).",
+    503: "The hub is temporarily busy (HTTP 503); retry with the same message ID.",
+}
+_INBOX_ERRORS = {
+    400: "The hub rejected the inbox request as invalid (HTTP 400).",
+    401: "The hub refused the inbox authentication (HTTP 401).",
+    403: "The hub refused the inbox request for this seat or grant (HTTP 403).",
+    503: "The hub is temporarily busy (HTTP 503).",
+}
+_SHOW_ERRORS = {
+    400: "The hub rejected the show request as invalid (HTTP 400).",
+    401: "The hub refused the show authentication (HTTP 401).",
+    403: "The hub refused the show request for this seat or grant (HTTP 403).",
+    404: "Message unavailable (HTTP 404).",
+    503: "The hub is temporarily busy (HTTP 503).",
 }
 
 
@@ -156,7 +185,7 @@ def _checked_status(response, record):
 
 
 def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_project=None,
-                 label: str, handle_response):
+                 label: str, handle_response, extra_headers: dict[str, str] | None = None):
     """POST JSON to a paired hub after TLS verification and exact DER comparison on the same socket.
 
     Only a connection failure before HTTP submission tries the next saved address. Once the request is sent,
@@ -170,6 +199,12 @@ def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_projec
     if len(body) > MAX_FRAME:
         raise ValueError("Request body exceeds 512 KiB. No credential sent.")
     context = tlspin.pinned_context(saved.peer_der)
+    headers = {
+        "Authorization": "Bearer " + saved.record["credential"], "Content-Type": "application/json",
+        "X-Huddle-Protocol": "1", "Connection": "close",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
     for address in saved.record["addresses"]:
         host, port = pairing.parse_address(address)
         with closing(HTTPSConnection(host, port, context=context, timeout=5)) as conn:
@@ -186,9 +221,7 @@ def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_projec
                 raise ValueError("Hub certificate mismatch. No credential sent.")
             lost = False
             try:
-                conn.request("POST", path, body=body, headers={
-                    "Authorization": "Bearer " + saved.record["credential"], "Content-Type": "application/json",
-                    "X-Huddle-Protocol": "1", "Connection": "close"})
+                conn.request("POST", path, body=body, headers=headers)
                 with closing(conn.getresponse()) as response:
                     return handle_response(response, saved.record)
             except (OSError, HTTPException):
@@ -279,3 +312,200 @@ def remote_join(hub_id, *, role: str, key: str, channel: str | None = None,
         hub_id, "/v1/join", payload, home=home, expected_project=expected_project, label="join",
         handle_response=lambda response, record: _checked_join(
             response, record, role=role, key=key, channel=channel, routes=route_list))
+
+
+def _finite_number(value) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _valid_from_machine(value) -> bool:
+    return value is None or (isinstance(value, str) and bool(_MACHINE_ID.fullmatch(value)))
+
+
+def _require_seat_key(key: str, operation: str) -> None:
+    if not isinstance(key, str) or not _SEAT_KEY.fullmatch(key):
+        raise ValueError(f"Invalid seat key for remote {operation}")
+
+
+def _checked_send(response, record, *, key: str, recipient: str, message_id: str, expected_kind: str) -> dict:
+    """Validate the public receipt returned by POST /v1/send."""
+    if response.status != 200:
+        raise ValueError(_SEND_ERRORS.get(response.status,
+                                          f"The hub refused the send request (HTTP {response.status})."))
+    invalid = False
+    try:
+        reply = _json_request(_response_bytes(response))
+        if (not isinstance(reply, dict) or reply.keys() != _SEND_FIELDS
+                or reply["message_id"] != message_id or reply["recipient"] != recipient
+                or not isinstance(reply["state"], str) or reply["state"] not in _MSG_STATES
+                or reply["kind"] != expected_kind
+                or not isinstance(reply["recipient_seat"], str) or reply["recipient_seat"] not in _RECIPIENT_SEATS
+                or not _finite_number(reply["created_at"]) or not _finite_number(reply["updated_at"])
+                or not _finite_number(reply["expires_at"])
+                or reply["updated_at"] < reply["created_at"] or reply["expires_at"] < reply["created_at"]):
+            raise ValueError
+        serialized = json.dumps(reply)
+        if record["credential"] in serialized or key in serialized:
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        invalid = True
+    if invalid:
+        raise ValueError("Invalid send response from the paired hub")
+    return reply
+
+
+def remote_send(hub_id, *, key: str, sender: str, recipient: str, message_id: str, body: str,
+                reply_to: str | None = None, ttl: int | float | None = None, kind: str | None = None,
+                complete: bool = False, home=None, expected_project=None) -> dict:
+    """Send one message over POST /v1/send using the pinned TLS path and X-Huddle-Seat-Key.
+
+    The caller supplies message_id so explicit retries remain idempotent; never auto-retry after submission.
+    """
+    _require_seat_key(key, "send")
+    if not isinstance(sender, str) or not ID_PATTERN.fullmatch(sender):
+        raise ValueError("Invalid sender for remote send")
+    if not isinstance(recipient, str) or not ID_PATTERN.fullmatch(recipient):
+        raise ValueError("Invalid recipient for remote send")
+    if not isinstance(message_id, str) or not ID_PATTERN.fullmatch(message_id):
+        raise ValueError("Invalid message_id for remote send")
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError("Invalid body for remote send")
+    try:
+        encoded_body = body.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("Message body must contain valid Unicode") from None
+    if len(encoded_body) > 65536:
+        raise ValueError("Message body exceeds 65536 UTF-8 bytes")
+    if reply_to is not None and (not isinstance(reply_to, str) or not ID_PATTERN.fullmatch(reply_to)):
+        raise ValueError("Invalid reply_to for remote send")
+    if ttl is not None and (not _finite_number(ttl) or ttl <= 0 or ttl > 86400):
+        raise ValueError("Invalid ttl for remote send")
+    if kind is not None and (not isinstance(kind, str) or kind not in KINDS):
+        raise ValueError("Invalid kind for remote send")
+    if type(complete) is not bool:
+        raise ValueError("complete must be a boolean")
+    if complete and reply_to is None:
+        raise ValueError("complete requires reply_to")
+    payload: dict[str, object] = {"sender": sender, "recipient": recipient, "id": message_id, "body": body}
+    if reply_to is not None:
+        payload["reply_to"] = reply_to
+    if ttl is not None:
+        payload["ttl"] = ttl
+    if kind is not None:
+        payload["kind"] = kind
+    if complete:
+        payload["complete"] = True
+    expected_kind = DEFAULT_KIND if kind is None else kind
+    return _post_pinned(
+        hub_id, "/v1/send", payload, home=home, expected_project=expected_project, label="send",
+        extra_headers={"X-Huddle-Seat-Key": key},
+        handle_response=lambda response, record: _checked_send(
+            response, record, key=key, recipient=recipient, message_id=message_id, expected_kind=expected_kind))
+
+
+def _checked_inbox(response, record, *, key: str, max_items: int) -> dict:
+    """Validate the paged inbox listing returned by POST /v1/inbox."""
+    if response.status != 200:
+        raise ValueError(_INBOX_ERRORS.get(response.status,
+                                           f"The hub refused the inbox request (HTTP {response.status})."))
+    invalid = False
+    try:
+        reply = _json_request(_response_bytes(response))
+        if (not isinstance(reply, dict) or reply.keys() != {"messages", "has_more"}
+                or type(reply["has_more"]) is not bool or not isinstance(reply["messages"], list)
+                or len(reply["messages"]) > max_items):
+            raise ValueError
+        for item in reply["messages"]:
+            if (not isinstance(item, dict) or item.keys() != _INBOX_ITEM_FIELDS
+                    or not isinstance(item["message_id"], str) or not ID_PATTERN.fullmatch(item["message_id"])
+                    or not isinstance(item["sender"], str) or not ID_PATTERN.fullmatch(item["sender"])
+                    or not isinstance(item["state"], str) or item["state"] not in _MSG_STATES
+                    or not isinstance(item["kind"], str) or item["kind"] not in KINDS
+                    or not _finite_number(item["created_at"]) or not _finite_number(item["expires_at"])
+                    or item["expires_at"] < item["created_at"]
+                    or not _valid_from_machine(item["from_machine"])):
+                raise ValueError
+        serialized = json.dumps(reply)
+        if record["credential"] in serialized or key in serialized:
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        invalid = True
+    if invalid:
+        raise ValueError("Invalid inbox response from the paired hub")
+    return reply
+
+
+def remote_inbox(hub_id, *, key: str, agent: str, limit: int | None = None, offset: int | None = None,
+                 home=None, expected_project=None) -> dict:
+    """List one page of unfinished mail for a held remote seat over POST /v1/inbox."""
+    _require_seat_key(key, "inbox")
+    if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
+        raise ValueError("Invalid agent for remote inbox")
+    if limit is not None and (type(limit) is not int or limit < 1 or limit > 50):
+        raise ValueError("limit must be an integer between 1 and 50")
+    if offset is not None and (type(offset) is not int or offset < 0 or offset > 1_000_000):
+        raise ValueError("offset must be an integer between 0 and 1000000")
+    payload: dict[str, object] = {"agent": agent}
+    if limit is not None:
+        payload["limit"] = limit
+    if offset is not None:
+        payload["offset"] = offset
+    max_items = 20 if limit is None else limit
+    return _post_pinned(
+        hub_id, "/v1/inbox", payload, home=home, expected_project=expected_project, label="inbox",
+        extra_headers={"X-Huddle-Seat-Key": key},
+        handle_response=lambda response, record: _checked_inbox(response, record, key=key, max_items=max_items))
+
+
+def _checked_show(response, record, *, key: str, agent: str, message_id: str) -> dict:
+    """Validate one message payload plus from_machine returned by POST /v1/show."""
+    if response.status != 200:
+        raise ValueError(_SHOW_ERRORS.get(response.status,
+                                          f"The hub refused the show request (HTTP {response.status})."))
+    invalid = False
+    try:
+        reply = _json_request(_response_bytes(response))
+        if (not isinstance(reply, dict) or reply.keys() != _SHOW_FIELDS
+                or reply["project"] != record["project"]
+                or reply["message_id"] != message_id
+                or reply["recipient"] != agent
+                or not isinstance(reply["sender"], str) or not ID_PATTERN.fullmatch(reply["sender"])
+                or reply["reply_to"] is not None
+                and (not isinstance(reply["reply_to"], str) or not ID_PATTERN.fullmatch(reply["reply_to"]))
+                or not isinstance(reply["body"], str)
+                or not _finite_number(reply["created_at"]) or not _finite_number(reply["updated_at"])
+                or not _finite_number(reply["expires_at"])
+                or reply["updated_at"] < reply["created_at"] or reply["expires_at"] < reply["created_at"]
+                or not isinstance(reply["state"], str) or reply["state"] not in _MSG_STATES
+                or not isinstance(reply["kind"], str) or reply["kind"] not in KINDS
+                or type(reply["expired"]) is not bool
+                or not _valid_from_machine(reply["from_machine"])):
+            raise ValueError
+        serialized = json.dumps(reply)
+        if record["credential"] in serialized or key in serialized:
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        invalid = True
+    if invalid:
+        raise ValueError("Invalid show response from the paired hub")
+    return reply
+
+
+def remote_show(hub_id, *, key: str, agent: str, message_id: str, home=None, expected_project=None) -> dict:
+    """Read one message addressed to a held remote seat over POST /v1/show."""
+    _require_seat_key(key, "show")
+    if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
+        raise ValueError("Invalid agent for remote show")
+    if not isinstance(message_id, str) or not ID_PATTERN.fullmatch(message_id):
+        raise ValueError("Invalid message_id for remote show")
+    payload = {"agent": agent, "id": message_id}
+    return _post_pinned(
+        hub_id, "/v1/show", payload, home=home, expected_project=expected_project, label="show",
+        extra_headers={"X-Huddle-Seat-Key": key},
+        handle_response=lambda response, record: _checked_show(
+            response, record, key=key, agent=agent, message_id=message_id))

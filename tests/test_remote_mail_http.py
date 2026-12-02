@@ -14,7 +14,7 @@ import unittest
 from agent_huddle import pairing, tlspin
 from agent_huddle.clientconf import load_saved_pairing, save_pairing
 from agent_huddle.grants import PairingStore
-from agent_huddle.remote import pair_remote
+from agent_huddle.remote import pair_remote, remote_inbox, remote_join, remote_send, remote_show
 from agent_huddle.server import PairingServer
 
 
@@ -59,7 +59,7 @@ class RemoteMailHTTPTests(unittest.TestCase):
         line = pairing.join_line((self.address,), code, self.pin)
         receipt = save_pairing(pair_remote(line), home=home)
         machine = load_saved_pairing(receipt["hub_id"], home=home)
-        joined = self.post(machine, "join", {"role": role, "key": self.key, "channel": "work"})
+        joined = remote_join(receipt["hub_id"], home=home, expected_project="demo", role=role, key=self.key, channel="work")
         self.assertEqual(joined["identity"], role + "-work")
         return machine
 
@@ -116,6 +116,36 @@ class RemoteMailHTTPTests(unittest.TestCase):
         answer = self.post(builder, "show", {"agent": "builder-work", "id": "answer"})
         self.assertEqual((answer["body"], answer["reply_to"], answer["from_machine"]),
                          ("received " + nonce, "first-remote", reviewer.record["machine_id"]))
+
+    def test_paired_clients_exchange_and_complete_a_request(self):
+        builder = self.machine("builder").record
+        reviewer = self.machine("reviewer").record
+        self.assertNotEqual(builder["machine_id"], reviewer["machine_id"])
+        hub = builder["hub_id"]
+        self.assertEqual(hub, reviewer["hub_id"])
+        first = dict(key=self.key, home=self.top / "builder", expected_project="demo")
+        second = dict(key=self.key, home=self.top / "reviewer", expected_project="demo")
+        nonce = secrets.token_hex(12)
+        request = dict(sender="builder-work", recipient="reviewer-work", message_id="question", body=nonce, kind="request")
+        sent = remote_send(hub, **first, **request)
+        self.assertEqual(remote_send(hub, **first, **request), sent)
+        page = remote_inbox(hub, **second, agent="reviewer-work", limit=1)
+        self.assertFalse(page["has_more"])
+        self.assertEqual([m["message_id"] for m in page["messages"]], ["question"])
+        question = remote_show(hub, **second, agent="reviewer-work", message_id="question")
+        self.assertEqual((question["body"], question["from_machine"]), (nonce, builder["machine_id"]))
+        remote_send(hub, **second, sender="reviewer-work", recipient="builder-work", message_id="answer",
+                    body="received " + question["body"], reply_to="question", complete=True)
+        self.assertEqual(remote_inbox(hub, **second, agent="reviewer-work")["messages"], [])
+        self.assertEqual(remote_show(hub, **second, agent="reviewer-work", message_id="question")["state"], "completed")
+        answers = remote_inbox(hub, **first, agent="builder-work")["messages"]
+        self.assertEqual([m["message_id"] for m in answers], ["answer"])
+        answer = remote_show(hub, **first, agent="builder-work", message_id="answer")
+        self.assertEqual((answer["body"], answer["from_machine"], answer["reply_to"]),
+                         ("received " + nonce, reviewer["machine_id"], "question"))
+        self.store.revoke(reviewer["machine_id"], project="demo")
+        with self.assertRaisesRegex(ValueError, "401"):
+            remote_inbox(hub, **second, agent="reviewer-work")
 
     def test_read_only_machine_can_read_but_cannot_send_and_revoke_refuses_its_credential(self):
         writer = self.machine("builder")
