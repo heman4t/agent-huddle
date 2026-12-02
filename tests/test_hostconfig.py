@@ -492,6 +492,21 @@ class HostFormatTests(unittest.TestCase):
             same = {path: {'after':hashlib.sha256(edit.after).hexdigest()}}
             self.assertEqual(self.plan(['gemini-cli'],same,allow=allow)[0],[])
 
+    def test_a_batch_file_registrar_never_gets_characters_cmd_would_reinterpret(self):
+        # On Windows, claude and gemini are often .cmd shims, which run through cmd.exe.
+        for suffix, folder, refused in (('.cmd', 'R&D', True), ('.CMD', '100%', True), ('.bat', 'caret^', True),
+                                        ('.cmd', 'Program Files (x86)', False), ('.exe', 'R&D', False)):
+            with self.subTest(suffix=suffix, folder=folder), \
+                    mock.patch('shutil.which', side_effect=lambda name: str(self.native / (name + suffix))):
+                self.python = self.home / folder / 'python'
+                for host in ('claude-code', 'gemini-cli'):
+                    if refused:
+                        with self.assertRaisesRegex(ValueError, 'cmd.exe'):
+                            self.plan([host])
+                    else:
+                        (edit,), _ = self.plan([host])
+                        self.assertIn(str(self.python), edit.command)
+
     def test_config_presence_and_native_path_are_both_considered(self):
         self.config('.claude.json', b'{}')
         self.config('other-codex-home/config.toml', b'')

@@ -749,7 +749,12 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
                     head += ("--trust",)
                     entry["trust"] = True
                 command = (*head, "agent-huddle", str(python), "--", *args)
-        after = (_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
+            # A .cmd or .bat client runs through cmd.exe, which does not follow the quoting subprocess uses.
+            if (Path(command[0]).suffix.lower() in (".bat", ".cmd")
+                    and any(re.search(r'["%!^&|<>\r\n]', part) for part in command)):
+                raise ValueError(f"{host}: {command[0]} is a batch file, and cmd.exe would misread a character in "
+                                 f"{python}. Install under a path without \" % ! ^ & | < >, or register by hand.")
+        after =(_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
         if pending and (hashlib.sha256(after).hexdigest() != recorded["after"] if exact
                         else _entry_removal(host, after, None)[0] != recorded["entry_sha256"]):
             raise ValueError(f"setup was interrupted for {path}. Repeat with the same settings to finish it.")
