@@ -102,11 +102,11 @@ serve one chat or several.
   when stdin closes and on SIGTERM, and the operating system frees it when the process ends, however it ends.
   The next adapter chat of the same role on this machine may then take the seat at once. On Windows the system
   frees a dead process's lock only when it gets round to it, so a takeover there can take a moment.
-- **Stale holders.** A process can outlive its chat: Codex can keep the processes of closed threads running
-  ([issue 17832](https://github.com/openai/codex/issues/17832)), and their locks never free. So a seat whose
-  holder has made no huddle tool call for 600 seconds is stale: another adapter chat of the same role on this
-  machine may take it, although the lock is still held. A chat that stays idle longer than that may find its
-  seat taken and has to join again.
+- **Stranded holders.** A host can keep a closed chat's process running. Its OS lock stays authoritative,
+  regardless of the time since its last write. From the local CLI the owner can preview and explicitly release
+  the seat with `seats release --project P --seat S` and `--yes`. The next chat can join while the former
+  holder's lock is still held. The mailbox records a waiting lease until the new holder obtains the lock on a
+  write. Read tools verify seat ownership without updating the mailbox or acquiring a lock.
 
 Leases and ownership records are cooperative between the processes of one OS account; nothing enforces them
 against the same user. Any process of your account can read the machine key, work out a chat's key from its ID,

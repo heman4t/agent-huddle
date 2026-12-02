@@ -399,7 +399,7 @@ write, and which it never writes: [INSTALL.md](../INSTALL.md#optional-mcp-tools-
 ### `agent-huddle mcp`
 
 ```text
-agent-huddle mcp --host HOST [--workspace PATH]
+agent-huddle mcp --host HOST [--workspace PATH] [--wake]
 ```
 
 The MCP adapter that an agent host starts for its chats, one process per chat or one for several. It speaks MCP
@@ -417,9 +417,23 @@ or `huddle_join` finds, for the life of the process. A seat it takes stays locke
 from the CLI is unlocked at the chat's next call. With `--host codex`, a call that writes and carries no
 `_meta.threadId` is refused, since one Codex process may serve several chats; `huddle_info` says so in
 `identity_problem`. The adapter records each seat it takes in the mailbox, with the chat's role, a fingerprint of
-the machine and the time of the chat's last call. Once the holder's process has ended, or the holder has made no
-call for 10 minutes, another chat of the same role on the same machine may take that seat; a seat joined from the
-CLI has no such record and is never taken over.
+the machine and the time of the chat's last write. Inbox checks and other read tools leave that time, the
+mailbox and lease files untouched. Once the holder's process releases its lock, another adapter chat of the
+same machine and role may take the seat. A CLI seat stays with its holder until explicitly released.
+
+With `--host claude-code --wake`, the adapter polls its joined seat for unread mail and posts a fixed notice to
+the chat's own inbox socket. This is opt-in. It requires both `CLAUDE_CODE_MESSAGING_SOCKET` and
+`CLAUDE_CODE_MESSAGING_TOKEN`. Message IDs and bodies stay in the mailbox.
+
+### `agent-huddle seats`
+
+```text
+agent-huddle --root MAILBOX seats release --project PROJECT --seat SEAT [--yes]
+```
+
+Preview a stranded seat to see its role, host and last write. Add `--yes` to release it. The next chat
+can join even while the former process holds its lock. Its lease shows `waiting` until a later write acquires
+the lock. The former holder discovers the release on its next call. Mail addressed to the seat is preserved.
 
 ### `bootstrap.py`
 

@@ -63,10 +63,9 @@ When a chat ends:
   ends it through a job object (Codex's code). The seat's lock is then free, and the next Codex chat of the same
   role on this machine takes the seat.
 - Codex can keep the process of a closed thread running
-  ([issue 17832](https://github.com/openai/codex/issues/17832), open). Its lock is then never freed. So the
-  adapter treats a seat as stale once its holder has made no huddle tool call for 600 seconds: another Codex
-  chat of the same role on this machine may then take it, although the old process still runs
-  ([security.md](../security.md#the-mcp-adapters-seats)).
+  ([issue 17832](https://github.com/openai/codex/issues/17832)). Its lock can remain held. The owner can
+  preview the holder from the CLI and release the stranded seat with `seats release --project P --seat S --yes`.
+  [Seat ownership](../security.md#the-mcp-adapters-seats)
 
 ## What still asks
 

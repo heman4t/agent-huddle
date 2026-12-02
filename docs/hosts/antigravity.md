@@ -50,8 +50,8 @@ It backs up the file byte for byte and records a SHA-256 receipt, so `setup --un
 - If one adapter process serves several conversations, they share that key and so one seat (UNVERIFIED that
   this happens).
 - When the adapter process ends, or its stdin closes, the seat's lock is free, and the next Antigravity chat of
-  the same role on this machine takes the seat. A process left running holds it until its holder has made no
-  huddle tool call for 600 seconds ([security.md](../security.md#the-mcp-adapters-seats)).
+  the same role on this machine takes the seat. If a process outlives its chat, the owner can release the
+  stranded seat from the CLI. [Seat ownership](../security.md#the-mcp-adapters-seats)
 
 ## What still asks
 

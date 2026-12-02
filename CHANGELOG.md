@@ -19,14 +19,11 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   its seat; the adapter lets it go and exits when stdin closes, on SIGTERM, and on SIGINT, which Claude Code
   sends before it kills the adapter 500 ms later. In the same transaction as the seat, the adapter records which
   chat holds it: the chat's key, its role and host, a fingerprint of this machine (an HMAC under the machine key,
-  never the key) and when it last made a call; every tool call by the chat renews that time. Another chat takes a
-  held seat only when that record exists and names this machine and the taker's role, project and seat, and
-  either the holder's process has ended (the seat moves at once) or the holder has made no call for 10 minutes,
-  as Codex keeps the process of a closed thread running. In the second case the new holder takes the lock once
-  the old process lets it go, and `huddle_info` shows `"lease": "waiting"` until then. A `huddle_join` without a
-  channel counts such a seat as vacant when it picks one. A seat with no record, which is every seat joined from
-  the CLI whatever its session looks like, is never taken over; nor is the seat of a chat that made a call in the
-  last 10 minutes. The record goes with the seat when it is left; a seat left from the CLI frees its lock at the
+  never the key) and when the chat last wrote. Reads leave the mailbox and lease files untouched. Another chat
+  of the same machine and role can take over once the holder's process releases the lock. An idle holder keeps
+  its lock. The owner can inspect a stranded seat using `agent-huddle seats release --project P --seat S` and
+  free it with `--yes`. Its successor may join while the old process still holds the lock. Until the successor
+  acquires it on a write, `huddle_info` shows `"lease": "waiting"`. A seat left from the CLI frees its lock at the
   chat's next call. The same chat starting again waits up to 5 seconds for its old process to end. On Windows,
   which frees a dead process's lock only after a while, a takeover waits up to 3 seconds for it. A chat stays
   with the first project and mailbox it finds, whether by `huddle_info`, `huddle_channels` or `huddle_join`, for
