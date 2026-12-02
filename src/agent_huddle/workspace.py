@@ -30,15 +30,24 @@ from .discovery import _HEADER, _MAX_CONFIG, Unbound, _owned, _scope, discover, 
 _SCP = re.compile(r"(?:[^@/:]+@)?([^/:]+):(.*)\Z")  # git@host:team/repo.git
 _KEY = re.compile(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(?:=[ \t]*(.*))?\Z")
 _ESCAPES = {"n": "\n", "t": "\t", "b": "\b", "\\": "\\", '"': '"'}
+_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}  # each scheme's default port
 
 
 def normal_origin(url: str) -> str | None:
-    """host/path of a remote URL, so every spelling of one repository matches: the scheme, user, password, port,
-    the host's letter case, surrounding slashes and a trailing .git are dropped. None for a local path."""
+    """host/path of a remote URL, so every spelling of one repository matches: the scheme, user, password, the
+    scheme's default port, the host's letter case, surrounding slashes and a trailing .git are dropped. Another port
+    stays (host:port/path), as it names another server. None for a local path or a port that is not a number."""
     url = url.strip()
+    port = None
     if "://" in url:
         parts = urlsplit(url)
         host, path = parts.hostname, parts.path
+        try:
+            port = parts.port
+        except ValueError:
+            return None
+        if port == _PORTS.get(parts.scheme.lower()):
+            port = None
     else:
         match = _SCP.fullmatch(url)
         if match is None:
@@ -49,6 +58,8 @@ def normal_origin(url: str) -> str | None:
     path = path.strip("/")
     if path.endswith(".git"):
         path = path[:-4].rstrip("/")
+    if port is not None:
+        host = f"{host}:{port}"
     return f"{host.lower()}/{path}" if path else None
 
 
@@ -136,6 +147,16 @@ def _root_path(uri: object) -> Path | None:
     return Path(url2pathname(parts.path))
 
 
+def _same_folder(root: str | None, pinned: str | None) -> bool:
+    """Whether two mailbox roots are one folder: compared on disk, as a case-insensitive one spells it two ways."""
+    if root is None or pinned is None:
+        return root == pinned
+    try:
+        return os.path.samefile(root, pinned)
+    except OSError:  # one of them is gone
+        return False
+
+
 class WorkspacePin:
     """One chat's workspace resolution, pinned to the first project it finds.
 
@@ -203,7 +224,7 @@ class WorkspacePin:
         pin = (binding, None if registration is None else registration["root"], project)
         if self._pin is None:
             self._pin = pin
-        elif pin != self._pin:
+        elif pin[0::2] != self._pin[0::2] or not _same_folder(pin[1], self._pin[1]):
             raise ProtocolError(f"this chat stays with its first project, {self._pin[2]}; {place} (from {source}) "
                                 "belongs to another project or mailbox. Start a new chat to work there")
         return {"workspace": os.path.realpath(place), "workspace_source": source, "project": project,

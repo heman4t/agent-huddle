@@ -20,6 +20,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from unittest import mock
 
 import agent_huddle
 from agent_huddle.cli import Mailbox, create_configuration, json_line, load_configuration
@@ -29,7 +30,7 @@ from agent_huddle.team import team_join_registration
 
 SOURCE = str(Path(agent_huddle.__file__).resolve().parents[1])
 READ_ONLY = ("huddle_info", "huddle_inbox", "huddle_read", "huddle_channels", "huddle_wait")
-WRITING = ("huddle_send", "huddle_join", "huddle_ack", "huddle_leave")
+WRITING = ("huddle_send", "huddle_join", "huddle_ack", "huddle_leave", "huddle_withdraw")
 RESERVED = {"take_over", "session", "machine_key", "root"}
 
 
@@ -45,6 +46,11 @@ def private_env(home: Path) -> dict:
 def derived(machine: bytes, host: str, chat: str) -> str:
     digest = hmac.digest(machine, f"seat-key-v1|{host}|{chat}".encode(), "sha256")
     return "m1-" + base64.b32encode(digest).decode("ascii")[:26]
+
+
+def fingerprint(machine: bytes) -> str:
+    """The machine's fingerprint as chatseat.py documents it."""
+    return hmac.digest(machine, b"machine-fingerprint-v1", "sha256").hex()[:32]
 
 
 class LocalAdapterSurfaceTests(unittest.TestCase):
@@ -126,6 +132,24 @@ class AdapterTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
             return dict(db.execute("SELECT identity, session FROM seats WHERE project='demo'"))
 
+    def owners(self):
+        """identity -> (session, role, host, machine) of each seat an adapter chat holds."""
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            return {row[0]: row[1:] for row in db.execute(
+                "SELECT identity, session, role, host, machine FROM adapter_seats WHERE project='demo'")}
+
+    def record(self, identity="codex-build"):
+        """(last_seen, locked) of the adapter record of one seat."""
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            return db.execute("SELECT last_seen, locked FROM adapter_seats WHERE project='demo' AND identity=?",
+                              (identity,)).fetchone()
+
+    def age(self, seconds, identity="codex-build"):
+        """As if the seat's holder had made no call for this many seconds."""
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE adapter_seats SET last_seen=? WHERE project='demo' AND identity=?",
+                       (time.time() - seconds, identity))
+
     def message(self, message_id, sender, recipient, body="hello", state="queued"):
         now = time.time()
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
@@ -167,7 +191,61 @@ class AdapterTests(unittest.TestCase):
         again = self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
         self.assertEqual((again["status"], again["identity"]), ("already_joined", "codex-build"))
         self.assertEqual(self.call(adapter, "huddle_info", meta={"threadId": "thread-a"})["joined"],
-                         {"identity": "codex-build", "channel": "build"})
+                         {"identity": "codex-build", "channel": "build", "lease": "held"})
+
+    def test_codex_writes_nothing_for_a_call_without_its_thread_id_and_info_says_so(self):
+        # One Codex process may serve several chats; a process-wide random key would merge them into one seat.
+        adapter = self.adapter()
+        info = self.call(adapter, "huddle_info")
+        self.assertEqual(info["identity_source"], "random")
+        self.assertIn("_meta.threadId", info["identity_problem"])
+        writes = (("huddle_join", {}), ("huddle_leave", {}), ("huddle_ack", {"message_id": "m-1", "state": "received"}),
+                  ("huddle_send", {"recipient_role": "cursor", "message_id": "m-2", "body": "hi"}),
+                  ("huddle_withdraw", {"message_id": "m-1"}))
+        for name, arguments in writes:
+            with self.subTest(name=name, joined=False):
+                self.assertIn("_meta.threadId", self.failure(adapter, name, arguments))
+        self.assertFalse(self.key_file.parent.exists(), "a refused call created the machine key")
+        self.assertEqual(self.seats(), {})
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        self.assertNotIn("identity_problem", self.call(adapter, "huddle_info", meta={"threadId": "thread-a"}))
+        self.message("m-1", "cursor-build", "codex-build")
+        for name, arguments in writes:  # nor once a thread of this process holds a seat
+            with self.subTest(name=name, joined=True):
+                self.assertIn("_meta.threadId", self.failure(adapter, name, arguments, {"threadId": ""}))
+        self.assertEqual(list(self.seats()), ["codex-build"])
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT message_id, state FROM messages").fetchall(), [("m-1", "queued")])
+        cursor = self.adapter(host="cursor")  # other hosts send no chat ID; their random key is the chat's own
+        self.assertNotIn("identity_problem", self.call(cursor, "huddle_info"))
+        self.assertEqual(self.call(cursor, "huddle_join")["identity"], "cursor-build")
+
+    def test_a_chat_stays_with_the_first_project_it_looked_at_before_it_joins(self):
+        # Found by Codex: info and channels each used a throwaway pin, so a chat saw one project, then another.
+        other, unbound = self.top / "other-repo", self.top / "unbound"
+        other.mkdir()
+        unbound.mkdir()
+        create_configuration(self.top / "other-mail", "other", ["codex", "cursor"])
+        Mailbox(self.top / "other-mail", load_configuration(self.top / "other-mail")).close()
+        bind(other, self.top / "other-mail", "other", "build", {})
+        adapter = self.adapter(cwd="")  # the host names no folder, so the model's path counts
+        first, second = {"threadId": "thread-a"}, {"threadId": "thread-b"}
+        self.assertIn("problem", self.call(adapter, "huddle_info", {"workspace": str(unbound)}, first))  # pins nothing
+        self.assertEqual(self.call(adapter, "huddle_info", {"workspace": str(self.workspace)}, first)["project"], "demo")
+        moved = self.call(adapter, "huddle_info", {"workspace": str(other)}, first)
+        self.assertIsNone(moved["project"])
+        self.assertIn("stays with its first project, demo", moved["problem"])
+        self.assertIn("stays with its first project, demo",
+                      self.failure(adapter, "huddle_channels", {"workspace": str(other)}, first))
+        self.assertEqual(self.call(adapter, "huddle_channels", {"workspace": str(self.workspace)}, first)["project"],
+                         "demo")
+        self.assertEqual(self.call(adapter, "huddle_info", {"workspace": str(other)}, second)["project"], "other")
+        self.assertFalse(self.key_file.parent.exists(), "a look created the machine key")
+        self.assertIn("stays with its first project, demo",
+                      self.failure(adapter, "huddle_join", {"workspace": str(other)}, first))
+        self.assertEqual(self.call(adapter, "huddle_join", {"workspace": str(self.workspace)}, first)["project"], "demo")
+        self.assertIn("stays with its first project, other",
+                      self.failure(adapter, "huddle_join", {"workspace": str(self.workspace)}, second))
 
     def test_two_threads_in_one_adapter_hold_two_seats(self):
         adapter = self.adapter()
@@ -197,6 +275,238 @@ class AdapterTests(unittest.TestCase):
         self.assertIsNotNone(lease := Lease.try_acquire(lease_path(self.root, "demo", "codex-build")))
         lease.close()
 
+    def test_a_join_records_the_machine_role_host_and_chat_that_hold_the_seat(self):
+        started = time.time()
+        self.call(self.adapter(), "huddle_join", meta={"threadId": "thread-a"})
+        machine = self.key_file.read_bytes()
+        self.assertEqual(self.owners(), {"codex-build": (derived(machine, "codex", "thread-a"), "codex", "codex",
+                                                         fingerprint(machine))})
+        self.assertNotIn(machine.hex(), json.dumps(self.owners()))
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            (seen,) = db.execute("SELECT last_seen FROM adapter_seats").fetchone()
+        self.assertLessEqual(started, seen)
+        self.assertLessEqual(seen, time.time())
+
+    def test_a_cli_seat_is_never_taken_whatever_its_session_looks_like(self):
+        # The CLI accepts a session that looks like an adapter's key; only the adapter's own record counts.
+        team_join_registration(self.registration, "codex", "m1-" + "A" * 26, "build")
+        self.assertIn("held", self.failure(self.adapter(), "huddle_join", meta={"threadId": "thread-a"}))
+        self.assertEqual(self.seats(), {"codex-build": "m1-" + "A" * 26})
+        self.assertEqual(self.owners(), {})
+
+    def test_an_adapter_seat_of_another_machine_or_role_is_never_taken(self):
+        first = self.adapter()
+        self.call(first, "huddle_join", meta={"threadId": "thread-a"})
+        first.close()  # its lease is free
+        owned = self.owners()["codex-build"]
+        for column, value in (("machine", fingerprint(b"another-machine-key-of-32-bytes!")), ("role", "cursor")):
+            with self.subTest(column=column):
+                with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+                    db.execute(f"UPDATE adapter_seats SET {column}=?", (value,))
+                self.assertIn("held", self.failure(self.adapter(), "huddle_join", meta={"threadId": "thread-c"}))
+                self.assertEqual(self.seats(), {"codex-build": owned[0]})
+                with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+                    db.execute("UPDATE adapter_seats SET machine=?, role=?", (owned[3], owned[1]))
+        taken = self.call(self.adapter(), "huddle_join", meta={"threadId": "thread-c"})
+        self.assertEqual(taken["identity"], "codex-build")
+        self.assertEqual(self.owners()["codex-build"][0], derived(self.key_file.read_bytes(), "codex", "thread-c"))
+
+    def test_the_record_goes_with_the_seat_on_leave_from_the_adapter_or_the_cli(self):
+        adapter = self.adapter()
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        self.call(adapter, "huddle_leave", meta={"threadId": "thread-a"})
+        self.assertEqual((self.seats(), self.owners()), ({}, {}))
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        adapter.close()
+        key = derived(self.key_file.read_bytes(), "codex", "thread-a")
+        box = Mailbox(self.root, load_configuration(self.root))
+        try:
+            box.membership("demo", "codex", "build", key, leave=True)
+        finally:
+            box.close()
+        self.assertEqual((self.seats(), self.owners()), ({}, {}))
+
+    def as_050(self):
+        """Make the store as 0.5.0 left it, with one message for codex-build."""
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("DROP TABLE adapter_seats")
+            db.execute("DROP TABLE messages")
+            db.execute("""CREATE TABLE messages (
+                project TEXT NOT NULL, message_id TEXT NOT NULL,
+                sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
+                body TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+                state TEXT NOT NULL, updated_at REAL NOT NULL,
+                PRIMARY KEY (project, message_id),
+                FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id))""")
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       ("demo", "m-1", "cursor-build", "codex-build", None, "hello", 0, 9999999999, "queued", 0))
+
+    def test_the_first_join_upgrades_a_050_store_and_records_its_seat(self):
+        self.as_050()
+        adapter = self.adapter()
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        self.assertEqual(list(self.owners()), ["codex-build"])
+        self.assertEqual([m["message_id"] for m in self.call(adapter, "huddle_inbox", meta={"threadId": "thread-a"})
+                          ["messages"]], ["m-1"])
+
+    def test_channels_lists_a_050_store_as_it_is(self):
+        # Found by Codex: the listing refused a store that the next write would upgrade, as diagnostics accepts it.
+        self.as_050()
+        listing = self.call(self.adapter(), "huddle_channels", meta={"threadId": "thread-a"})
+        self.assertEqual(listing["channels"], [{"channel": "build", "purpose": None, "held": False,
+                                                "path_match": False}])
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:  # read, not upgraded
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='adapter_seats'").fetchone())
+        self.assertFalse(self.key_file.parent.exists())
+
+    def test_a_join_without_arguments_takes_back_a_seat_whose_adapter_chat_has_ended(self):
+        # Review finding: with no default channel and one channel, the only seat counted as occupied for good.
+        workspace = self.top / "undefaulted"
+        workspace.mkdir()
+        bind(workspace, self.root, "demo", None, {})
+        first = self.adapter(cwd=str(workspace))
+        self.call(first, "huddle_join", {"channel": "build"}, {"threadId": "thread-a"})
+        second = self.adapter(cwd=str(workspace))
+        self.assertIn("no vacant channel", self.failure(second, "huddle_join", meta={"threadId": "thread-b"}))
+        first.close()  # its process ends
+        taken = self.call(second, "huddle_join", meta={"threadId": "thread-b"})
+        self.assertEqual((taken["status"], taken["selection"], taken["identity"]), ("joined", "waiting", "codex-build"))
+        self.assertEqual(self.seats(), {"codex-build": derived(self.key_file.read_bytes(), "codex", "thread-b")})
+
+    def test_a_join_without_arguments_never_counts_a_cli_seat_as_vacant(self):
+        workspace = self.top / "undefaulted"
+        workspace.mkdir()
+        registration = bind(workspace, self.root, "demo", None, {})
+        team_join_registration(registration, "codex", "cli-session", "build")
+        self.assertIn("no vacant channel", self.failure(self.adapter(cwd=str(workspace)), "huddle_join",
+                                                        meta={"threadId": "thread-b"}))
+        self.assertEqual(self.seats(), {"codex-build": "cli-session"})
+
+    def test_the_same_chat_restarting_reattaches_while_its_old_process_ends(self):
+        from agent_huddle import adapter as module
+        old = self.adapter()
+        self.call(old, "huddle_join", meta={"threadId": "thread-a"})
+        ending = threading.Timer(0.5, old.close)  # the old process still holds the lock for a moment
+        ending.start()
+        self.addCleanup(ending.cancel)
+        new = self.adapter()
+        started = time.monotonic()
+        again = self.call(new, "huddle_join", meta={"threadId": "thread-a"})
+        self.assertLess(time.monotonic() - started, module._REATTACH)
+        self.assertEqual((again["status"], again["identity"]), ("already_joined", "codex-build"))
+        self.assertEqual(self.call(new, "huddle_info", meta={"threadId": "thread-a"})["joined"]["lease"], "held")
+        self.assertEqual(self.record()[1], 1)
+        # A process of the same chat that goes on running keeps the seat; the restart stops waiting and says so.
+        with mock.patch.object(module, "_REATTACH", 0.3):
+            started = time.monotonic()
+            self.assertIn("held by a running chat",
+                          self.failure(self.adapter(), "huddle_join", meta={"threadId": "thread-a"}))
+            self.assertGreaterEqual(time.monotonic() - started, 0.3)
+
+    def test_every_call_by_the_holder_marks_it_active(self):
+        adapter = self.adapter()
+        meta = {"threadId": "thread-a"}
+        self.call(adapter, "huddle_join", meta=meta)
+        self.message("m-1", "cursor-build", "codex-build")
+        for name, arguments in (("huddle_info", {}), ("huddle_channels", {}), ("huddle_inbox", {}),
+                                ("huddle_read", {"message_id": "m-1"}),
+                                ("huddle_ack", {"message_id": "m-1", "state": "received"}),
+                                ("huddle_wait", {"seconds": 0.1}),
+                                ("huddle_send", {"recipient_role": "cursor", "message_id": "m-2", "body": "hi"}),
+                                ("huddle_withdraw", {"message_id": "m-2"})):
+            with self.subTest(name=name):
+                self.age(300)
+                before = time.time()
+                self.call(adapter, name, arguments, meta)
+                self.assertGreaterEqual(self.record()[0], before)
+
+    def test_a_quiet_holder_whose_lock_is_still_held_is_taken_over_after_ten_minutes(self):
+        # Codex keeps the process of a closed thread running (openai/codex#17832), so its lock is never freed.
+        quiet, taker = self.adapter(), self.adapter()
+        self.call(quiet, "huddle_join", meta={"threadId": "thread-a"})
+        self.age(590)
+        self.assertIn("held by a running chat", self.failure(taker, "huddle_join", meta={"threadId": "thread-b"}))
+        self.age(601)
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:  # never by another machine
+            db.execute("UPDATE adapter_seats SET machine=?", (fingerprint(b"another-machine-key-of-32-bytes!"),))
+        self.assertIn("held", self.failure(taker, "huddle_join", meta={"threadId": "thread-b"}))
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE adapter_seats SET machine=?", (fingerprint(self.key_file.read_bytes()),))
+        taken = self.call(taker, "huddle_join", meta={"threadId": "thread-b"})
+        self.assertEqual((taken["status"], taken["identity"]), ("joined", "codex-build"))
+        self.assertEqual(self.seats(), {"codex-build": derived(self.key_file.read_bytes(), "codex", "thread-b")})
+        self.assertEqual(self.call(taker, "huddle_info", meta={"threadId": "thread-b"})["joined"]["lease"], "waiting")
+        self.assertEqual(self.record()[1], 0)
+        # The quiet chat learns on its next call and lets the lock go; the new holder takes it on its next call.
+        self.assertIn("no longer holds its seat", self.failure(quiet, "huddle_inbox", meta={"threadId": "thread-a"}))
+        self.assertIsNone(self.call(quiet, "huddle_info", meta={"threadId": "thread-a"})["joined"])
+        self.assertEqual(self.call(taker, "huddle_info", meta={"threadId": "thread-b"})["joined"]["lease"], "held")
+        self.assertEqual(self.record()[1], 1)
+
+    def test_an_active_holder_keeps_its_seat_even_while_it_waits_for_the_lock(self):
+        from agent_huddle import adapter as module
+        quiet, waiting, other = self.adapter(), self.adapter(), self.adapter()
+        self.call(quiet, "huddle_join", meta={"threadId": "thread-a"})
+        started = time.monotonic()
+        self.assertIn("held by a running chat", self.failure(other, "huddle_join", meta={"threadId": "thread-c"}))
+        self.assertLess(time.monotonic() - started, 1 + module._TAKEOVER)
+        self.age(601)
+        self.call(waiting, "huddle_join", meta={"threadId": "thread-b"})
+        quiet.close()  # the lock is free now, but the seat's holder is active and has not taken it yet
+        self.assertIn("held", self.failure(other, "huddle_join", meta={"threadId": "thread-c"}))
+        self.assertEqual(self.seats(), {"codex-build": derived(self.key_file.read_bytes(), "codex", "thread-b")})
+        self.assertEqual(self.call(waiting, "huddle_info", meta={"threadId": "thread-b"})["joined"]["lease"], "held")
+
+    def test_a_quiet_thread_of_this_process_hands_its_seat_and_lease_to_another(self):
+        adapter = self.adapter()  # one Codex process serving two threads; the first was closed and stays quiet
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        self.assertIn("held by another chat", self.failure(adapter, "huddle_join", meta={"threadId": "thread-b"}))
+        self.age(601)
+        self.assertEqual(self.call(adapter, "huddle_join", meta={"threadId": "thread-b"})["identity"], "codex-build")
+        self.assertEqual(self.call(adapter, "huddle_info", meta={"threadId": "thread-b"})["joined"]["lease"], "held")
+        self.assertIn("no longer holds its seat", self.failure(adapter, "huddle_inbox", meta={"threadId": "thread-a"}))
+        self.assertIsNone(Lease.try_acquire(lease_path(self.root, "demo", "codex-build")))  # still held, by thread-b
+        self.assertEqual(self.record()[1], 1)
+
+    def test_a_join_without_arguments_applies_the_same_rules_to_a_quiet_holder(self):
+        workspace = self.top / "undefaulted"
+        workspace.mkdir()
+        bind(workspace, self.root, "demo", None, {})
+        quiet, waiting, other = (self.adapter(cwd=str(workspace)) for _ in range(3))
+        self.call(quiet, "huddle_join", {"channel": "build"}, {"threadId": "thread-a"})
+        self.assertIn("no vacant channel", self.failure(waiting, "huddle_join", meta={"threadId": "thread-b"}))
+        self.age(601)
+        taken = self.call(waiting, "huddle_join", meta={"threadId": "thread-b"})
+        self.assertEqual((taken["selection"], taken["identity"]), ("waiting", "codex-build"))
+        quiet.close()  # the lease is free, but its new holder is active and still waits for it
+        self.assertIn("no vacant channel", self.failure(other, "huddle_join", meta={"threadId": "thread-c"}))
+        self.assertEqual(self.seats(), {"codex-build": derived(self.key_file.read_bytes(), "codex", "thread-b")})
+
+    def test_a_takeover_waits_a_few_seconds_for_windows_to_free_a_dead_holders_lock(self):
+        # Windows frees the lock of a process that died "eventually"; a takeover retries instead of failing at once.
+        from agent_huddle import adapter as module
+        dead = self.adapter()
+        self.call(dead, "huddle_join", meta={"threadId": "thread-a"})
+        dead.close()
+        lingering = Lease.try_acquire(lease_path(self.root, "demo", "codex-build"))
+        self.addCleanup(lingering.close)
+        freed = threading.Timer(0.5, lingering.close)
+        freed.start()
+        self.addCleanup(freed.cancel)
+        with mock.patch.object(module, "_TAKEOVER", 3.0):
+            taken = self.call(self.adapter(), "huddle_join", meta={"threadId": "thread-b"})
+        self.assertEqual((taken["status"], taken["identity"]), ("joined", "codex-build"))
+        self.assertEqual(self.record()[1], 1)
+
+    def test_doctor_and_backup_accept_a_store_with_adapter_seats(self):
+        from agent_huddle.diagnostics import doctor
+        from agent_huddle.snapshot import backup
+        self.call(self.adapter(), "huddle_join", meta={"threadId": "thread-a"})
+        self.assertTrue(doctor(self.root)["ready"])
+        self.assertTrue(backup(self.root, self.top / "snapshot")["verified"])
+        with closing(sqlite3.connect(self.top / "snapshot" / "mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT identity, role FROM adapter_seats").fetchall(), [("codex-build", "codex")])
+
     def test_leave_releases_the_seat_and_its_lease(self):
         adapter = self.adapter()
         self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
@@ -210,6 +520,53 @@ class AdapterTests(unittest.TestCase):
         lease.close()
         self.assertIn("huddle_join", self.failure(adapter, "huddle_inbox", meta={"threadId": "thread-a"}))
         self.assertIn("huddle_join", self.failure(adapter, "huddle_leave", meta={"threadId": "thread-a"}))
+
+    def test_leave_frees_the_lease_of_a_seat_removed_outside_the_adapter(self):
+        # Found by Codex: a leave that found its seat row gone kept the lease, so no other chat could take the seat.
+        from agent_huddle import adapter as module
+        adapter, thread = self.adapter(), {"threadId": "thread-a"}
+        path = lease_path(self.root, "demo", "codex-build")
+
+        def cli_leave(*_):  # as `agent-huddle leave` with the chat's session
+            box = Mailbox(self.root, load_configuration(self.root))
+            try:
+                box.membership("demo", "codex", "build", derived(self.key_file.read_bytes(), "codex", "thread-a"),
+                               leave=True)
+            finally:
+                box.close()
+
+        real = module.team_leave_registration
+        for when in ("before the call", "during the call"):
+            with self.subTest(when=when):
+                self.call(adapter, "huddle_join", meta=thread)
+                self.assertIsNone(Lease.try_acquire(path))
+                if when == "before the call":
+                    cli_leave()
+                    self.failure(adapter, "huddle_leave", meta=thread)
+                else:  # after huddle_leave has found its seat, before its own leave runs
+                    with mock.patch.object(module, "team_leave_registration",
+                                           lambda *args, **kwargs: cli_leave() or real(*args, **kwargs)):
+                        self.failure(adapter, "huddle_leave", meta=thread)
+                self.assertEqual(self.seats(), {})
+                lease = Lease.try_acquire(path)
+                self.assertIsNotNone(lease, "the lease outlived its seat")
+                lease.close()
+                self.assertIn("huddle_join", self.failure(adapter, "huddle_inbox", meta=thread))
+
+    def test_a_join_that_meets_the_shutdown_takes_no_seat_and_keeps_no_lease(self):
+        adapter = self.adapter()
+        real = Lease.try_acquire.__func__
+
+        def closing_meanwhile(cls, path):  # the adapter closes while the join is taking the lease
+            adapter.close()
+            return real(cls, path)
+
+        with mock.patch.object(Lease, "try_acquire", classmethod(closing_meanwhile)):
+            self.assertIn("shutting down", self.failure(adapter, "huddle_join", meta={"threadId": "thread-a"}))
+        self.assertEqual((self.seats(), self.owners()), ({}, {}))
+        lease = Lease.try_acquire(lease_path(self.root, "demo", "codex-build"))
+        self.assertIsNotNone(lease, "the join kept the lease after the adapter closed")
+        lease.close()
 
     def test_serve_releases_every_lease_when_stdin_ends(self):
         adapter = self.adapter()
@@ -259,6 +616,15 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(([m["message_id"] for m in woken["messages"]], woken["timed_out"]), (["m-1"], False))
         self.assertNotIn("hello", json.dumps(woken))
 
+    def test_wait_skips_queued_mail_that_has_expired(self):
+        adapter = self.adapter()
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        self.message("m-1", "cursor-build", "codex-build")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:  # it can no longer be claimed
+            db.execute("UPDATE messages SET expires_at=? WHERE message_id='m-1'", (time.time() - 1,))
+        quiet = self.call(adapter, "huddle_wait", {"seconds": 0.3}, {"threadId": "thread-a"})
+        self.assertEqual((quiet["messages"], quiet["timed_out"]), ([], True))
+
     def test_read_is_one_escaped_json_line_with_no_structured_copy(self):
         from agent_huddle.mcp_stdio import _Server
         adapter = self.adapter()
@@ -299,6 +665,56 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.failure(codex, "huddle_ack", {"message_id": "m-1", "state": "failed"},
                                       {"threadId": "thread-a"}), "message unavailable")
         self.assertEqual(self.call(cursor, "huddle_inbox")["messages"], [])
+
+    def test_kinds_and_withdraw_work_as_in_the_cli(self):
+        # Found by Codex: the adapter had neither, and listed a withdrawn message as open work.
+        codex, cursor = self.adapter(), self.adapter(host="cursor")
+        thread = {"threadId": "thread-a"}
+        self.call(codex, "huddle_join", meta=thread)
+        self.call(cursor, "huddle_join")
+        for message_id, kind in (("ask", "request"), ("fyi", "note"), ("job", None), ("oops", None)):
+            sent = self.call(codex, "huddle_send", {"recipient_role": "cursor", "message_id": message_id,
+                                                    "body": "text", **({"kind": kind} if kind else {})}, thread)
+            self.assertEqual(sent["kind"], kind or "handoff")
+        self.assertIn("kind must be", self.failure(codex, "huddle_send", {
+            "recipient_role": "cursor", "message_id": "bad", "body": "text", "kind": "chore"}, thread))
+        self.assertEqual(self.failure(cursor, "huddle_withdraw", {"message_id": "oops"}), "message unavailable")
+        for _ in range(2):  # a repeat is harmless
+            self.assertEqual(self.call(codex, "huddle_withdraw", {"message_id": "oops"}, thread),
+                             {"message_id": "oops", "state": "withdrawn"})
+        listed = {"ask": "request", "fyi": "note", "job": "handoff"}
+        self.assertEqual({m["message_id"]: m["kind"] for m in self.call(cursor, "huddle_inbox")["messages"]}, listed)
+        self.assertEqual({m["message_id"]: m["kind"] for m in self.call(cursor, "huddle_wait", {"seconds": 1})
+                          ["messages"]}, listed)
+        self.assertEqual(json.loads(self.call(cursor, "huddle_read", {"message_id": "oops"}))["state"], "withdrawn")
+        self.assertIn("withdrawn", self.failure(cursor, "huddle_ack", {"message_id": "oops", "state": "received"}))
+        self.assertEqual(self.call(cursor, "huddle_ack", {"message_id": "fyi", "state": "completed"})["state"],
+                         "completed")
+        for state in ("received", "running"):
+            self.call(cursor, "huddle_ack", {"message_id": "ask", "state": state})
+        self.assertEqual(self.failure(cursor, "huddle_ack", {"message_id": "ask", "state": "completed"}),
+                         "message ask is a request: answer it with huddle_send with reply_to=ask and complete=true, "
+                         "or huddle_ack failed")
+        self.call(cursor, "huddle_send", {"recipient_role": "codex", "message_id": "re-ask", "body": "because",
+                                          "reply_to": "ask", "complete": True})
+        self.assertEqual(json.loads(self.call(cursor, "huddle_read", {"message_id": "ask"}))["state"], "completed")
+        for state in ("received", "running"):
+            self.call(cursor, "huddle_ack", {"message_id": "job", "state": state})
+        self.assertIn("cannot withdraw: the message is already running",
+                      self.failure(codex, "huddle_withdraw", {"message_id": "job"}, thread))
+
+    def test_read_hides_a_finished_or_withdrawn_message_a_day_after_its_last_change(self):
+        adapter = self.adapter()
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        for state in ("completed", "failed", "withdrawn"):
+            with self.subTest(state=state):
+                self.message(state, "cursor-build", "codex-build", state=state)
+                self.assertEqual(json.loads(self.call(adapter, "huddle_read", {"message_id": state},
+                                                      {"threadId": "thread-a"}))["state"], state)
+                with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:  # its body not yet retired
+                    db.execute("UPDATE messages SET updated_at=? WHERE message_id=?", (time.time() - 86400, state))
+                self.assertEqual(self.failure(adapter, "huddle_read", {"message_id": state}, {"threadId": "thread-a"}),
+                                 "message unavailable")
 
     def test_no_tool_takes_a_session_root_key_or_take_over_and_unknown_arguments_are_refused(self):
         adapter = self.adapter()
@@ -366,30 +782,47 @@ CLAUDE_CHAT = "e2e-private-claude-session-9e4b"
 
 
 class _AdapterProcess:
-    """One real `agent-huddle mcp` process. call() sends one request and reads its answer before the next."""
+    """One real `agent-huddle mcp` process. call() sends one request and reads its answer before the next.
 
-    def __init__(self, test, host, cwd, env):
-        self.test, self.mid, self.output = test, 0, []
+    With roots (a list of folders), the client declares the roots capability and answers each roots/list request the
+    adapter sends with them; self.asked counts those requests. Without, any request from the adapter fails the test."""
+
+    def __init__(self, test, host, cwd, env, args=(), roots=None):
+        self.test, self.mid, self.output, self.roots, self.asked = test, 0, [], roots, 0
         self.errors = tempfile.TemporaryFile(mode="w+t")
-        self.child = subprocess.Popen([sys.executable, "-B", "-m", "agent_huddle", "mcp", "--host", host], cwd=cwd,
-                                      env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors,
-                                      text=True, encoding="utf-8")
+        self.child = subprocess.Popen([sys.executable, "-B", "-m", "agent_huddle", "mcp", "--host", host, *args],
+                                      cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=self.errors, text=True, encoding="utf-8")
         self.guard = threading.Timer(30, self.child.kill)
         self.guard.start()
         test.addCleanup(self.stop)
-        reply = self.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+        capabilities = {} if roots is None else {"roots": {"listChanged": True}}
+        reply = self.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": capabilities,
                                             "clientInfo": {"name": "e2e", "version": "0"}})
         test.assertEqual(reply["result"]["protocolVersion"], "2025-11-25")
-        self.child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        self.notify("notifications/initialized")
+
+    def notify(self, method):
+        self.child.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
+        self.child.stdin.flush()
 
     def request(self, method, params):
         self.mid += 1
         self.child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.mid, "method": method, "params": params}) + "\n")
         self.child.stdin.flush()
-        line = self.child.stdout.readline()
-        self.test.assertTrue(line, f"stdout closed before the answer to {method} (exit {self.child.poll()})")
-        self.output.append(line)
-        reply = json.loads(line)
+        while True:
+            line = self.child.stdout.readline()
+            self.test.assertTrue(line, f"stdout closed before the answer to {method} (exit {self.child.poll()})")
+            self.output.append(line)
+            reply = json.loads(line)
+            if "method" not in reply:
+                break
+            self.test.assertIsNotNone(self.roots, f"unexpected request from the adapter: {reply}")
+            self.test.assertEqual(reply["method"], "roots/list")
+            self.asked += 1
+            self.child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": reply["id"], "result": {
+                "roots": [{"uri": Path(folder).as_uri()} for folder in self.roots]}}) + "\n")
+            self.child.stdin.flush()
         self.test.assertEqual(reply["id"], self.mid)
         return reply
 
@@ -431,7 +864,7 @@ class EndToEndTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        top = Path(temp.name).resolve()
+        self.top = top = Path(temp.name).resolve()
         self.workspace, self.root, home = top / "repo", top / "mail", top / "home"
         self.workspace.mkdir()
         home.mkdir()
@@ -447,10 +880,23 @@ class EndToEndTests(unittest.TestCase):
             stream.write(MACHINE)
         self.processes = []
 
-    def start(self, host, **extra):
-        process = _AdapterProcess(self, host, self.workspace, {**self.env, **extra})
+    def start(self, host, *, cwd=None, args=(), roots=None, **extra):
+        process = _AdapterProcess(self, host, self.workspace if cwd is None else cwd, {**self.env, **extra}, args,
+                                  roots)
         self.processes.append(process)
         return process
+
+    def folder(self, name, project="demo"):
+        """A checkout bound to project demo in this mailbox, or to another project in a mailbox of its own."""
+        folder = self.top / name
+        folder.mkdir()
+        root = self.root
+        if project != "demo":
+            root = self.top / f"mail-{project}"
+            create_configuration(root, project, ["codex", "claude-code"])
+            Mailbox(root, load_configuration(root)).close()
+        bind(folder, root, project, "build", {})
+        return folder
 
     def seats(self):
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
@@ -480,6 +926,50 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(codex.call("huddle_info", meta={"threadId": THREAD_B})["joined"]["identity"], "codex-review")
         self.assert_nothing_private_was_printed()
 
+    def test_the_clients_roots_come_before_every_folder_the_adapter_knows_of_itself(self):
+        # Found by Codex: with roots naming "first" and a bound working folder "decoy", huddle_info chose the decoy.
+        decoy = self.folder("decoy", project="other")
+        meta = {"threadId": THREAD_A}
+        for case, (host, args, extra) in {
+                "working folder": ("codex", (), {}),
+                "--workspace": ("codex", ("--workspace", str(decoy)), {}),
+                "CLAUDE_PROJECT_DIR": ("claude-code", (), {"CLAUDE_PROJECT_DIR": str(decoy),
+                                                          "CLAUDE_CODE_SESSION_ID": CLAUDE_CHAT})}.items():
+            with self.subTest(case=case):
+                listing = self.start(host, cwd=decoy, args=args, roots=[self.workspace], **extra)
+                info = listing.call("huddle_info", meta=meta)
+                self.assertEqual((info["project"], info["workspace"], info["workspace_source"]),
+                                 ("demo", str(self.workspace), "roots"))
+                self.assertEqual(listing.asked, 1)
+                plain = self.start(host, cwd=decoy, args=args, **extra)  # a client that lists no roots
+                self.assertEqual(plain.call("huddle_info", meta=meta)["project"], "other")
+                # Roots count only from the client's own answer, never from a tool call.
+                spoofed = {**meta, "roots": [{"uri": self.workspace.as_uri()}]}
+                self.assertEqual(plain.call("huddle_info", meta=spoofed)["project"], "other")
+                self.assertIn("unexpected argument", plain.call("huddle_info", {"roots": [str(self.workspace)]})[1])
+        self.assert_nothing_private_was_printed()
+
+    def test_a_change_of_roots_moves_the_chat_within_its_project_and_is_refused_as_a_switch_across(self):
+        second, decoy = self.folder("second"), self.folder("decoy", project="other")
+        meta = {"threadId": THREAD_A}
+        codex = self.start("codex", cwd=decoy, roots=[self.workspace])
+        joined = codex.call("huddle_join", meta=meta)
+        self.assertEqual((joined["identity"], joined["workspace_source"]), ("codex-build", "roots"))
+        codex.roots = [second]
+        codex.notify("notifications/roots/list_changed")
+        info = codex.call("huddle_info", meta=meta)
+        self.assertEqual((info["project"], info["workspace"], info["joined"]["identity"]),
+                         ("demo", str(second), "codex-build"))
+        self.assertEqual(codex.asked, 2)
+        codex.roots = [decoy]
+        codex.notify("notifications/roots/list_changed")
+        info = codex.call("huddle_info", meta=meta)
+        self.assertIn("stays with its first project, demo", info["problem"])
+        self.assertIsNone(info["project"])
+        self.assertIn("stays with its first project", codex.call("huddle_join", meta=meta)[1])
+        self.assertEqual(self.seats(), {"codex-build": derived(MACHINE, "codex", THREAD_A)})
+        self.assert_nothing_private_was_printed()
+
     def test_a_held_seat_is_refused_and_taken_at_once_after_its_holder_is_killed(self):
         holder, other = self.start("codex"), self.start("codex")
         self.assertEqual(holder.call("huddle_join", meta={"threadId": THREAD_A})["identity"], "codex-build")
@@ -491,7 +981,8 @@ class EndToEndTests(unittest.TestCase):
         holder.child.wait(timeout=5)
         started = time.monotonic()
         taken = other.call("huddle_join", meta={"threadId": THREAD_C})
-        self.assertLess(time.monotonic() - started, 2)
+        from agent_huddle.adapter import _TAKEOVER  # Windows frees a killed holder's lock only after a while
+        self.assertLess(time.monotonic() - started, 2 + _TAKEOVER)
         self.assertEqual((taken["status"], taken["identity"]), ("joined", "codex-build"))
         self.assertEqual(self.seats(), {"codex-build": derived(MACHINE, "codex", THREAD_C)})
         self.assert_nothing_private_was_printed()
@@ -529,9 +1020,17 @@ class EndToEndTests(unittest.TestCase):
         self.assert_nothing_private_was_printed()
 
 
-@unittest.skipIf(os.name == "nt", "SIGTERM is POSIX")
+@unittest.skipIf(os.name == "nt", "SIGTERM and SIGINT are POSIX; a Windows host closes stdin and ends the process")
 class SignalTests(unittest.TestCase):
     def test_sigterm_ends_the_adapter_cleanly_and_frees_its_seat(self):
+        self.check(signal.SIGTERM, 1.5)
+
+    def test_sigint_frees_the_seat_and_ends_the_adapter_within_half_a_second(self):
+        # Claude Code ends a stdio server with SIGINT and kills it 500 ms later; Python's default would raise
+        # KeyboardInterrupt wherever the main thread happened to be.
+        self.check(signal.SIGINT, 0.5)
+
+    def check(self, signum, seconds):
         with tempfile.TemporaryDirectory() as temp:
             top = Path(temp).resolve()
             workspace, root, home = top / "repo", top / "mail", top / "home"
@@ -559,9 +1058,9 @@ class SignalTests(unittest.TestCase):
                     path = lease_path(root, "demo", "codex-build")
                     self.assertIsNone(Lease.try_acquire(path))
                     started = time.monotonic()
-                    child.send_signal(signal.SIGTERM)
+                    child.send_signal(signum)
                     self.assertEqual(child.wait(timeout=5), 0)
-                    self.assertLess(time.monotonic() - started, 1.5)
+                    self.assertLess(time.monotonic() - started, seconds)
                     self.assertEqual(child.stderr.read(), "")
                 finally:
                     guard.cancel()

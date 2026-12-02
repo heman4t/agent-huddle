@@ -86,9 +86,11 @@ channels have equally specific paths covering where you work. The JSON names onl
 **`multiple vacant channels: [...]`** or **`no vacant channel found for this role; ...`.** No route, no default,
 and not exactly one waiting seat. Pass `--channel NAME`, or ask the owner which channel this chat should take.
 
-**`requested seat SEAT is held by another session`.** Another chat holds that seat. There is no take-over:
-ask the holder to `leave`, or use another channel. If the holding chat is gone and its session is lost, the seat
-stays held; use another channel name for the work.
+**`requested seat SEAT is held by another session`.** Another chat holds that seat. There is no take-over from
+the CLI, and the MCP adapter takes over only a seat it recorded for one of its chats of the same role on this
+machine, once that chat's process has ended or it has made no call for 10 minutes
+([`agent-huddle mcp`](commands.md#agent-huddle-mcp)). Ask the holder to `leave`, or use another channel. If the
+holding chat is gone and its session is lost, the seat stays held; use another channel name for the work.
 
 **`session already holds SEAT; leave that seat explicitly before switching`.** A session holds one seat per
 project. Leave it with the [`leave`](commands.md#agent-huddle-leave) command and your session, then join the

@@ -34,10 +34,26 @@ RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (fa
                     "withdrawn": "withdrawn by its sender"}
 # Before work starts, a sender may withdraw its message: a terminal state, reached outside the ack machine.
 WITHDRAWABLE = ("queued", "received")
+# The final states: nothing more is owed, and the body is retired 24h after the last change. As SQL, for the
+# queries that must match the partial indexes, which name the same states.
+FINISHED = ("completed", "failed", "withdrawn")
+FINISHED_SQL = "(" + ",".join(f"'{state}'" for state in FINISHED) + ")"
 # What a message asks of its recipient: a note nothing, a request an answer, a handoff each acknowledgement.
 KINDS = ("note", "request", "handoff")
 # What every message was before kinds existed: it is acknowledged step by step.
 DEFAULT_KIND = "handoff"
+# Why a request is not completed by an acknowledgement alone, and how to answer it, in each interface's words.
+REQUEST_HINT = "message {id} is a request: answer it with {reply}, or {fail}"
+
+
+class UnansweredRequest(ProtocolError):
+    """An acknowledgement that would complete a request without its answer. The text gives the CLI's commands;
+    an MCP server words the same hint with its tools."""
+
+    def __init__(self, message_id: str):
+        self.message_id = message_id
+        super().__init__(REQUEST_HINT.format(id=message_id, reply=f"send --reply-to {message_id} --complete",
+                                             fail="ack failed"))
 
 
 @dataclass(frozen=True)
@@ -93,14 +109,29 @@ def positive_bound(value: float, maximum: float, name: str) -> None:
         raise ProtocolError(f"{name} must be greater than zero and at most {maximum}")
 
 
+# Which adapter chat holds a seat: its session (the chat's derived key), role, host, the fingerprint of the machine
+# it runs on, when it last made a call, and whether it holds the seat's lock (1) or still waits for a quiet
+# holder's process to free it (0). The adapter writes the row in the join's transaction; the row goes when its seat
+# row does, on any leave (the check is deferred to COMMIT, as the join writes the seat row after this one). A seat
+# without a row was joined from the CLI, and no adapter takes it over.
+ADAPTER_SEATS = """CREATE TABLE IF NOT EXISTS adapter_seats (
+    project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, role TEXT NOT NULL, host TEXT NOT NULL,
+    machine TEXT NOT NULL, last_seen REAL NOT NULL, locked INTEGER NOT NULL,
+    PRIMARY KEY (project, identity),
+    FOREIGN KEY (project, identity) REFERENCES seats(project, identity) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+)"""
+
+
 def upgrade(db: sqlite3.Connection) -> None:
     """Check the layout inside the caller's write transaction, upgrading a 0.5.0 store in place, then the indexes.
 
-    0.5.0 had no kind column; each of its messages was acknowledged step by step, as a handoff is now.
+    0.5.0 had no kind column and no adapter_seats table; each of its messages was acknowledged step by step, as a
+    handoff is now, and each of its seats was joined from the CLI.
     """
     try:
         if _schema(db, previous=True):
             db.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'handoff'")
+            db.execute(ADAPTER_SEATS)
             # Their conditions now name withdrawn too; 0.5.0's would no longer match the queries that use them.
             db.execute("DROP INDEX IF EXISTS bridge_open")
             db.execute("DROP INDEX IF EXISTS bridge_retire")
@@ -109,10 +140,10 @@ def upgrade(db: sqlite3.Connection) -> None:
         raise ProtocolError(str(error)) from None
     db.execute("""CREATE INDEX IF NOT EXISTS bridge_watch ON messages
         (project,recipient,created_at,message_id,expires_at) WHERE state='queued'""")
-    db.execute("""CREATE INDEX IF NOT EXISTS bridge_open ON messages
-        (project,recipient,created_at,message_id) WHERE state NOT IN ('completed','failed','withdrawn')""")
-    db.execute("""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
-        (updated_at,project,message_id) WHERE state IN ('completed','failed','withdrawn') AND body != ''""")
+    db.execute(f"""CREATE INDEX IF NOT EXISTS bridge_open ON messages
+        (project,recipient,created_at,message_id) WHERE state NOT IN {FINISHED_SQL}""")
+    db.execute(f"""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
+        (updated_at,project,message_id) WHERE state IN {FINISHED_SQL} AND body != ''""")
     db.execute("""CREATE INDEX IF NOT EXISTS bridge_ack_message ON acknowledgments(project,message_id)""")
 
 
@@ -154,6 +185,7 @@ class Mailbox(ChannelStore):
             project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, joined_at REAL NOT NULL,
             PRIMARY KEY (project, identity), UNIQUE (project, session)
         )""")
+        self.db.execute(ADAPTER_SEATS)
         upgrade(self.db)
 
     def close(self) -> None:
@@ -187,7 +219,7 @@ class Mailbox(ChannelStore):
             cutoff = time.time() - RETENTION_SECONDS
             targets = self.db.execute(
                 f"""SELECT project, message_id FROM messages
-                   WHERE state IN ('completed', 'failed', 'withdrawn') AND body != ''
+                   WHERE state IN {FINISHED_SQL} AND body != ''
                    AND updated_at <= ? {scope}""",
                 (cutoff, *scoped),
             ).fetchall() + self.db.execute(
@@ -282,7 +314,7 @@ class Mailbox(ChannelStore):
         # An empty body marks a retired tombstone, which is no longer actionable work.
         return [Message(*row) for row in self.db.execute(
             f"""SELECT {MESSAGE_COLUMNS} FROM messages WHERE project = ? AND recipient = ?
-               AND state NOT IN ('completed', 'failed', 'withdrawn') AND body != '' ORDER BY created_at, message_id""",
+               AND state NOT IN {FINISHED_SQL} AND body != '' ORDER BY created_at, message_id""",
             (project, agent),
         )]
 
@@ -368,8 +400,7 @@ class Mailbox(ChannelStore):
         if not message.body:
             raise ProtocolError("message retired after retention; cannot acknowledge")
         if state == "completed" and message.kind == "request" and not answered:
-            raise ProtocolError(f"message {message.message_id} is a request: answer it with send --reply-to "
-                                f"{message.message_id} --complete, or ack failed")
+            raise UnansweredRequest(message.message_id)
         allowed = TRANSITIONS[message.state]
         if message.kind == "note" and message.state in ("queued", "received"):
             allowed = allowed | {"completed"}  # A note asks nothing, so one acknowledgement may close it.
@@ -723,7 +754,11 @@ def main() -> int:
               "seat_ownership": "cooperative",
               "network_service": False,
               "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
-                                              "transports": ["stdio", "streamable-http-loopback"]}}, "executes_messages": False, "background_wake_verified": False})
+                                              "transports": ["stdio", "streamable-http-loopback"]},
+                                      # The adapter a host starts for its chats: the standard library serves it.
+                                      "mcp_adapter": {"extra": None, "command": "agent-huddle mcp",
+                                                      "transports": ["stdio"]}},
+              "executes_messages": False, "background_wake_verified": False})
         return 0
     if args.command == "doctor":
         from .diagnostics import doctor

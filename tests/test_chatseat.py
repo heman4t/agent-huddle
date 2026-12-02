@@ -10,12 +10,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from agent_huddle.channels import SESSION
 
@@ -77,6 +79,30 @@ class ChatSeatTests(unittest.TestCase):
                 self.assertTrue(first)
                 self.assertEqual(key(meta), first)
                 self.assertNotEqual(identity_key(host, environ=env)(meta), first)
+
+    def test_two_threads_making_the_first_fallback_call_get_one_key(self):
+        # The adapter runs each tool call on its own thread, so two chats' first calls can arrive together.
+        from agent_huddle.chatseat import ChatSeat
+        seat = ChatSeat(host="cursor", machine_key=MACHINE, environ={})
+        together = threading.Barrier(2)
+        draw = secrets.token_bytes
+
+        def token_bytes(count=None):
+            try:
+                together.wait(1)  # holds both threads inside a creation made on first use
+            except threading.BrokenBarrierError:
+                pass
+            return draw(count)
+
+        keys = []
+        with mock.patch("secrets.token_bytes", token_bytes):
+            threads = [threading.Thread(target=lambda: keys.append(seat.resolve({}).key)) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(keys[0], keys[1])
 
     def test_identity_source_names_where_the_key_came_from(self):
         from agent_huddle.chatseat import ChatSeat
@@ -171,6 +197,55 @@ class MachineKeyTests(unittest.TestCase):
         path.symlink_to(target)
         with self.assertRaisesRegex(ValueError, "symlink"):
             load_machine_key(path)
+
+    @unittest.skipIf(os.name == "nt", "Windows publishes by rename, which leaves the key no second name")
+    def test_a_start_during_another_starts_publication_reads_its_key(self):
+        # The first start links its staged file into place and then removes it: the key has two names meanwhile.
+        from agent_huddle.chatseat import load_machine_key, machine_key_path
+        path = machine_key_path(self.environ, home=self.home)
+        linked, resume = threading.Event(), threading.Event()
+        link = os.link
+
+        def publish(source, target):
+            link(source, target)
+            linked.set()
+            resume.wait(10)
+
+        created = []
+        with mock.patch("os.link", publish):
+            creator = threading.Thread(target=lambda: created.append(load_machine_key(path)))
+            creator.start()
+            try:
+                self.assertTrue(linked.wait(10))
+                second = load_machine_key(path)
+            finally:
+                resume.set()
+                creator.join(10)
+        self.assertEqual(created, [second])
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["machine.key"])
+
+    @unittest.skipIf(os.name == "nt", "hard links of a POSIX first start")
+    def test_a_staged_name_left_by_a_start_that_died_is_removed(self):
+        from agent_huddle.chatseat import load_machine_key, machine_key_path
+        path = machine_key_path(self.environ, home=self.home)
+        path.parent.mkdir(parents=True, mode=0o700)
+        staged = path.parent / ".machine.key-k2v9x0aa.tmp"
+        staged.write_bytes(b"k" * 32)
+        staged.chmod(0o600)
+        os.link(staged, path)
+        self.assertEqual(load_machine_key(path), b"k" * 32)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["machine.key"])
+        self.assertEqual(path.stat().st_nlink, 1)
+        # Any other second name is still refused, and nothing is removed.
+        for other in (path.parent / "copy", self.home / ".machine.key-k2v9x0aa.tmp"):
+            with self.subTest(other=str(other.relative_to(self.home))):
+                os.link(path, other)
+                try:
+                    with self.assertRaisesRegex(ValueError, "inspect the machine key"):
+                        load_machine_key(path)
+                    self.assertTrue(other.exists())
+                finally:
+                    other.unlink()
 
 
 class PublicPrivacyTests(unittest.TestCase):

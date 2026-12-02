@@ -9,7 +9,9 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import unittest
+from unittest import mock
 
 from agent_huddle import __version__
 from agent_huddle.mcp_stdio import Tool, ToolError, serve
@@ -105,7 +107,7 @@ def modern(mid, method, params=None, meta=MODERN_META):
     return request(mid, method, {**(params or {}), "_meta": dict(meta)})
 
 
-def exchange(*messages, tools=TOOLS, instructions=None, out=None):
+def exchange(*messages, tools=TOOLS, instructions=None, out=None, roots=None):
     """Feed each message as one line (bytes go as they are), until EOF; return the response objects in output order.
     serve() runs on a thread, so a server that never returns fails the test instead of hanging the whole run."""
     lines = [m if isinstance(m, bytes) else json.dumps(m).encode() + b"\n" for m in messages]
@@ -113,7 +115,7 @@ def exchange(*messages, tools=TOOLS, instructions=None, out=None):
 
     def run():
         try:
-            serve(tools, stdin=io.BytesIO(b"".join(lines)), stdout=out, instructions=instructions)
+            serve(tools, stdin=io.BytesIO(b"".join(lines)), stdout=out, instructions=instructions, roots=roots)
         except BaseException as error:
             raised.append(error)
 
@@ -320,8 +322,14 @@ class ProtocolErrorTests(unittest.TestCase):
     def test_a_bad_envelope_is_an_invalid_request_answered_to_its_id(self):
         replies = self.answer({"id": 7, "method": "ping"}, {"jsonrpc": "1.0", "id": 8, "method": "ping"},
                               {"jsonrpc": "2.0", "id": 9}, {"jsonrpc": "2.0", "id": 10, "method": 5},
-                              {"jsonrpc": "2.0", "id": 11, "result": {}}, {"method": "notifications/initialized"})
-        self.assert_errors(replies, [(7, -32600), (8, -32600), (9, -32600), (10, -32600), (11, -32600), (None, -32600)])
+                              {"method": "notifications/initialized"})
+        self.assert_errors(replies, [(7, -32600), (8, -32600), (9, -32600), (10, -32600), (None, -32600)])
+
+    def test_a_response_to_no_request_of_the_server_is_never_answered(self):
+        # Answering a response could start an endless exchange with a client that answers errors in turn.
+        self.assertEqual(self.answer({"jsonrpc": "2.0", "id": 11, "result": {}}, {"id": 12, "result": {}},
+                                     {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "x"}},
+                                     {"jsonrpc": "2.0", "id": [1], "result": {}}), [])
 
     def test_an_id_that_is_not_a_string_or_an_integer_is_an_invalid_request_with_a_null_id(self):
         replies = self.answer(*({"jsonrpc": "2.0", "id": mid, "method": "ping"} for mid in (None, 1.5, True, [1], {})))
@@ -483,6 +491,177 @@ class CancellationTests(unittest.TestCase):
         self.assertFalse(server.is_alive())
 
 
+INITIALIZED = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+LIST_CHANGED = {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}
+
+
+def with_roots(mid=1):
+    """initialize from a client that declares the roots capability."""
+    message = initialize("2025-11-25", mid)
+    message["params"]["capabilities"] = {"roots": {"listChanged": True}}
+    return message
+
+
+def listed(*uris):
+    return {"roots": [{"uri": uri, "name": uri.rsplit("/", 1)[-1]} for uri in uris]}
+
+
+class _Session:
+    """serve() on a thread over real pipes, for a test that reads each line and answers the server's own requests."""
+
+    def __init__(self, test, roots):
+        from agent_huddle.mcp_stdio import Roots
+        self.test, self.roots = test, Roots() if roots is None else roots
+        tools = [Tool("roots", "Return the client's roots.", {"type": "object"},
+                      lambda arguments, meta: {"roots": list(self.roots.uris())})]
+        (r_in, w_in), (r_out, w_out) = os.pipe(), os.pipe()
+        self.feed, stdout, self.answers, stdin = open(w_in, "wb"), open(w_out, "wb"), open(r_out, "rb"), open(r_in, "rb")
+        # Write ends first: a thread still reading either pipe sees EOF and lets go of its stream before it is closed.
+        test.addCleanup(lambda: [stream.close() for stream in (self.feed, stdout, self.answers, stdin)])
+        self.server = threading.Thread(target=serve, args=(tools,),
+                                       kwargs={"stdin": stdin, "stdout": stdout, "roots": self.roots}, daemon=True)
+        self.server.start()
+        test.addCleanup(self.server.join, 5.0)
+
+    def send(self, *messages):
+        self.feed.write(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
+        self.feed.flush()
+
+    def next(self, timeout=5.0):
+        return json.loads(read_line(self.answers, timeout))
+
+    def call(self, mid):
+        """Call the roots tool; its answer, once it comes."""
+        self.send(request(mid, "tools/call", {"name": "roots"}))
+        return self.next()
+
+    def asked(self):
+        """The next line, which must be a roots/list request."""
+        message = self.next()
+        self.test.assertEqual((message.get("method"), message.get("params", {})), ("roots/list", {}), message)
+        return message["id"]
+
+    def answer(self, rid, result):
+        self.send({"jsonrpc": "2.0", "id": rid, "result": result})
+
+    def end(self):
+        self.feed.close()
+        self.server.join(5.0)
+
+
+class RootsTests(unittest.TestCase):
+    """roots/list: the server asks a client that declared the capability, once initialized and on each list change,
+    and a tool call that needs the roots waits for the answer, up to a timeout. Only the answer to the request it
+    sent counts; nothing in a tool call's arguments or _meta does."""
+
+    def session(self, roots=None):
+        return _Session(self, roots)
+
+    def uris(self, reply):
+        self.assertIs(reply["result"]["isError"], False, reply)
+        return reply["result"]["structuredContent"]["roots"]
+
+    def start(self):
+        """A handshake with a roots-capable client, answering the first request with file:///first."""
+        session = self.session()
+        session.send(with_roots())
+        self.assertEqual(session.next()["id"], 1)
+        session.send(request(2, "ping"))  # not asked before notifications/initialized
+        self.assertEqual(session.next(), {"jsonrpc": "2.0", "id": 2, "result": {}})
+        session.send(INITIALIZED)
+        rid = session.asked()
+        session.answer(rid, listed("file:///first"))
+        self.assertEqual(self.uris(session.call(3)), ["file:///first"])
+        return session, rid
+
+    def test_the_roots_are_asked_for_once_initialized_and_a_call_waits_for_the_answer(self):
+        session = self.session()
+        session.send(with_roots())
+        self.assertEqual(session.next()["id"], 1)
+        session.send(INITIALIZED, request(2, "tools/call", {"name": "roots"}))  # the call comes before the answer
+        rid = session.asked()
+        self.assertIsInstance(rid, str)
+        session.answer(rid, listed("file:///first", "file:///second"))
+        self.assertEqual(self.uris(session.next()), ["file:///first", "file:///second"])
+        session.end()
+
+    def test_a_list_change_asks_again_and_its_answer_replaces_the_roots(self):
+        session, first = self.start()
+        session.send(LIST_CHANGED, request(4, "tools/call", {"name": "roots"}))
+        again = session.asked()
+        self.assertNotEqual(again, first)
+        session.answer(first, listed("file:///stale"))  # an earlier request's answer counts for nothing
+        session.answer(again, listed("file:///second"))
+        self.assertEqual(self.uris(session.next()), ["file:///second"])
+        session.end()
+
+    def test_nothing_is_asked_of_a_client_without_the_capability_or_by_a_caller_without_roots(self):
+        from agent_huddle.mcp_stdio import Roots
+        call = request(2, "tools/call", {"name": "echo"})
+        cases = {"no capability": ([initialize("2025-11-25"), INITIALIZED, LIST_CHANGED, call], Roots()),
+                 "no roots to fill": ([with_roots(), INITIALIZED, LIST_CHANGED, call], None),
+                 "modern client": ([modern(2, "tools/call", {"name": "echo"},
+                                           {**MODERN_META, "io.modelcontextprotocol/clientCapabilities": {"roots": {}}}),
+                                    LIST_CHANGED], Roots())}
+        for case, (messages, roots) in cases.items():
+            with self.subTest(case=case):
+                replies = exchange(*messages, roots=roots)
+                self.assertTrue(all("method" not in reply for reply in replies), replies)
+                self.assertEqual(sorted(reply["id"] for reply in replies), [1, 2] if case != "modern client" else [2])
+                if roots is not None:
+                    self.assertEqual(roots.uris(), ())
+
+    def test_an_unanswered_request_is_cancelled_after_the_timeout_and_the_call_goes_on(self):
+        from agent_huddle import mcp_stdio
+        with mock.patch.object(mcp_stdio, "ROOTS_TIMEOUT", 0.3):
+            session = self.session()
+            session.send(with_roots())
+            session.next()
+            started = time.monotonic()
+            session.send(INITIALIZED, request(2, "tools/call", {"name": "roots"}))
+            rid = session.asked()
+            lines = [session.next(), session.next()]  # the cancellation and the call's answer, in either order
+            self.assertGreaterEqual(time.monotonic() - started, 0.3)
+            [cancelled] = [line for line in lines if "method" in line]
+            self.assertEqual(cancelled, {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                         "params": {"requestId": rid, "reason": "timed out"}})
+            [answer] = [line for line in lines if "id" in line]
+            self.assertEqual(self.uris(answer), [])
+            session.answer(rid, listed("file:///late"))  # too late: it counts for nothing and gets no reply
+            self.assertEqual(self.uris(session.call(3)), [])
+            session.end()
+
+    def test_a_malformed_answer_ends_the_wait_and_keeps_the_roots_it_had(self):
+        session, _ = self.start()
+        for mid, (case, result) in enumerate({
+                "an error": None, "a result that is not an object": ["file:///x"], "no roots": {},
+                "roots that are not a list": {"roots": "file:///x"}}.items(), start=4):
+            with self.subTest(case=case):
+                session.send(LIST_CHANGED)
+                rid = session.asked()
+                if result is None:
+                    session.send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "no roots"}})
+                else:
+                    session.answer(rid, result)
+                started = time.monotonic()
+                self.assertEqual(self.uris(session.call(mid)), ["file:///first"])  # the next line: no reply to it
+                self.assertLess(time.monotonic() - started, 2)
+        session.end()
+
+    def test_only_an_exact_answer_to_the_pending_request_counts_and_entries_without_a_uri_are_skipped(self):
+        session, first = self.start()
+        session.send(LIST_CHANGED, request(4, "tools/call", {"name": "roots"}))
+        rid = session.asked()
+        for ignored in ({"jsonrpc": "2.0", "id": first, "result": listed("file:///old")},
+                        {"id": rid, "result": listed("file:///no-version")},
+                        {"jsonrpc": "2.0", "id": [rid], "result": listed("file:///list-id")},
+                        {"jsonrpc": "2.0", "id": rid + "x", "result": listed("file:///other-id")}):
+            session.send(ignored)
+        session.answer(rid, {"roots": [{"uri": 5}, "file:///bare", {"name": "no uri"}, {"uri": "file:///kept"}]})
+        self.assertEqual(self.uris(session.next()), ["file:///kept"])  # the next line: none of them was answered
+        session.end()
+
+
 class BackpressureTests(unittest.TestCase):
     """A host that keeps sending requests but stops reading stdout: past a fixed number of waiting answers the server
     reads no further request, so the host's own pipe fills and the server's memory stays bounded. Reading resumes
@@ -594,6 +773,14 @@ class ShutdownTests(unittest.TestCase):
         proc.send_signal(signal.SIGTERM)
         self.assert_ends_within_a_second(proc)
 
+    @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host closes stdin, then ends the process")
+    def test_sigint_ends_the_server_as_sigterm_does_while_a_call_runs(self):
+        # Claude Code sends SIGINT, then SIGKILL 500 ms later. Unhandled, it would raise KeyboardInterrupt, and serve()
+        # would not return to the caller's cleanup.
+        proc = self.start()
+        proc.send_signal(signal.SIGINT)
+        self.assert_ends_within_a_second(proc)
+
     def test_stdin_eof_ends_the_server_within_a_second_while_stdout_is_not_read(self):
         for answer, message in self.UNREAD.items():
             with self.subTest(answer=answer):
@@ -609,7 +796,7 @@ class ShutdownTests(unittest.TestCase):
         self.assertEqual([json.loads(line)["id"] for line in out.getvalue().splitlines()], [1])
 
     @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host ends a process with TerminateProcess")
-    def test_serve_puts_back_the_sigterm_handler_it_found(self):
+    def test_serve_puts_back_the_sigterm_and_sigint_handlers_it_found(self):
         def previous(signum, frame):
             pass
 
@@ -617,11 +804,13 @@ class ShutdownTests(unittest.TestCase):
             raise AssertionError("serve() was still running 5 s after its stdin ended")
 
         self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, previous))
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, previous))
         self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, overdue))
         self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
         signal.setitimer(signal.ITIMER_REAL, 5.0)  # serve() runs on the main thread here, so no join can time it out
         serve(TOOLS, stdin=io.BytesIO(b""), stdout=io.BytesIO())  # the main thread is where it sets its own handler
         self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self.assertIs(signal.getsignal(signal.SIGINT), previous)
 
     @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host ends a process with TerminateProcess")
     def test_sigterm_ends_the_server_within_a_second_while_stdout_is_not_read(self):

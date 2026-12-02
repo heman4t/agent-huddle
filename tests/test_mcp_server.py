@@ -483,7 +483,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.call(reviewer, "huddle_read", {"message_id": "ask"})["kind"], "request")
         for state in ("received", "running"):
             self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": state})
-        with self.assertRaisesRegex(ToolError, "message ask is a request: answer it with send --reply-to ask --complete"):
+        with self.assertRaisesRegex(ToolError, "message ask is a request: answer it with huddle_send with reply_to=ask "
+                                               "and complete=true, or huddle_ack failed$"):
             self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": "completed"})
         self.call(reviewer, "huddle_send", {"recipient_role": "author", "message_id": "re-ask", "body": "because",
                                             "reply_to": "ask", "complete": True})

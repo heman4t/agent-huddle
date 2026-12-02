@@ -21,17 +21,25 @@ _FIELDS = {
         ("agent", "TEXT"), ("state", "TEXT"), ("at", "REAL"),
     ),
     "seats": (("project", "TEXT"), ("identity", "TEXT"), ("session", "TEXT"), ("joined_at", "REAL")),
+    # Which adapter chat holds a seat (cli.ADAPTER_SEATS); a seat without a row here was joined from the CLI.
+    "adapter_seats": (
+        ("project", "TEXT"), ("identity", "TEXT"), ("session", "TEXT"), ("role", "TEXT"), ("host", "TEXT"),
+        ("machine", "TEXT"), ("last_seen", "REAL"), ("locked", "INTEGER"),
+    ),
 }
 
 _PRIMARY_KEYS = {
     "messages": ("project", "message_id"),
     "acknowledgments": ("event_id",),
     "seats": ("project", "identity"),
+    "adapter_seats": ("project", "identity"),
 }
 
 # The messages table of 0.3.0 to 0.5.0, without kind. The first write by this release adds the column (cli.upgrade);
 # since a 0.5.0 check requires its exact column list, 0.5.0 then refuses the store instead of misreading it.
 _PREVIOUS_MESSAGES = _FIELDS["messages"][:-1]
+# The table the same upgrade adds: only a store whose messages still lack kind may be without it.
+_ADDED = "adapter_seats"
 
 
 def _schema(db: sqlite3.Connection, *, previous: bool = False) -> bool:
@@ -39,9 +47,12 @@ def _schema(db: sqlite3.Connection, *, previous: bool = False) -> bool:
 
     Returns whether the store still has the 0.5.0 layout.
     """
-    earlier = False
+    earlier = absent = False
     for table, fields in _FIELDS.items():
         if db.execute("SELECT type FROM sqlite_master WHERE name=?", (table,)).fetchone() != ("table",):
+            if table == _ADDED and earlier:
+                absent = True
+                continue
             raise ValueError(f"incompatible mailbox schema: missing table {table}")
         columns = db.execute(
             'SELECT name, type, pk, "notnull" FROM pragma_table_info(?) ORDER BY cid', (table,)
@@ -62,6 +73,15 @@ def _schema(db: sqlite3.Connection, *, previous: bool = False) -> bool:
             grouped.setdefault(group, []).append((target, child, parent))
         if [("messages", "project", "project"), ("messages", referenced, "message_id")] not in grouped.values():
             raise ValueError(f"incompatible mailbox schema: {table} has no composite message reference")
+    if not absent:  # the record goes when its seat row does, however the seat is left
+        grouped = {}
+        for group, target, child, parent, deleted in db.execute(
+                'SELECT id, "table", "from", "to", on_delete FROM pragma_foreign_key_list(?) ORDER BY id, seq',
+                (_ADDED,)):
+            grouped.setdefault(group, []).append((target, child, parent, deleted))
+        if [("seats", "project", "project", "CASCADE"), ("seats", "identity", "identity", "CASCADE")] not in \
+                grouped.values():
+            raise ValueError(f"incompatible mailbox schema: {_ADDED} has no seat reference")
     for (index,) in db.execute(
             'SELECT name FROM pragma_index_list(?) WHERE "unique"=1 AND partial=0', ("seats",)):
         keys = tuple(row[0] for row in db.execute("SELECT name FROM pragma_index_info(?) ORDER BY seqno", (index,)))

@@ -99,6 +99,23 @@ class DoctorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "schema"):
             self.inspect()
 
+    def test_adapter_seats_must_exist_and_go_with_their_seat(self):
+        # Only a 0.5.0 store (no kind column) may lack the table; once present it must follow its seat row.
+        self.initialize()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DROP TABLE adapter_seats")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "missing table adapter_seats"):
+            self.inspect()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""CREATE TABLE adapter_seats (
+                project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, role TEXT NOT NULL,
+                host TEXT NOT NULL, machine TEXT NOT NULL, last_seen REAL NOT NULL, locked INTEGER NOT NULL,
+                PRIMARY KEY (project, identity))""")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "adapter_seats has no seat reference"):
+            self.inspect()
+
     def test_reports_fk_fault_without_exposing_orphan_contents(self):
         self.initialize()
         with closing(sqlite3.connect(self.database)) as db, db:

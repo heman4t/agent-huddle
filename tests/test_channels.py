@@ -194,6 +194,10 @@ class ChannelTests(unittest.TestCase):
         caps = self.cli("capabilities")
         self.assertIn("join",caps["commands"])
         self.assertIn("doctor",caps["commands"])
+        # The adapter needs no extra: the core alone serves it, over stdio.
+        self.assertEqual(caps["optional_interfaces"]["mcp_adapter"],
+                         {"extra": None, "command": "agent-huddle mcp", "transports": ["stdio"]})
+        self.assertIn("mcp", caps["commands"])
         self.assertFalse((self.root / "mailbox.sqlite3").exists())
 
     def test_cross_channel_legacy_thread_cannot_be_extended(self):

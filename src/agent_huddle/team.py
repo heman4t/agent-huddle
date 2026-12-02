@@ -80,7 +80,7 @@ def team_join(workspace: Path, agent: str, session: str, channel: str | None, *,
 
 def team_join_registration(registration: dict, agent: str, session: str, channel: str | None, *,
                            allowed_channels: frozenset[str] | None = None, path: Path | None = None,
-                           lease_claim: Callable | None = None) -> dict:
+                           lease_claim: Callable | None = None, reclaimable: Callable | None = None) -> dict:
     """Use a trusted registration previously obtained from discover(), e.g. at host startup.
 
     allowed_channels, when given, is the operator's allowlist: no selection, including a
@@ -96,6 +96,11 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
     to on_rollback at once: the join drops it after the commit and runs it once on any exception, a
     failed commit included. An exception from the callback ends the join. Another session's seat stays
     refused unless the callback deletes that holder's row. Without a callback nothing changes.
+
+    reclaimable, when given, is called as reclaimable(db, project, role, identity) in the same transaction for
+    each held seat of this role that the channel choice looks at. True counts that seat as vacant for this join,
+    in the choice and in the candidates it reports; lease_claim must then take it over. Without it a held seat is
+    occupied, as for the CLI.
     """
     root = Path(os.path.realpath(registration["root"]))  # not Path.resolve(): a loop raised RuntimeError before 3.13
     project = registration["project"]
@@ -118,6 +123,15 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
         db.execute("BEGIN IMMEDIATE")
         upgrade(db)
         store = _JoiningStore(db, routes)
+
+        def listed() -> list[dict]:
+            """This role's live seats; a held one that reclaimable passes counts as vacant for this join."""
+            rows = store.channels(project, role, None)
+            if reclaimable is None:
+                return rows
+            return [{**row, "held": False} if row["held"] and reclaimable(db, project, role, row["identity"]) else row
+                    for row in rows]
+
         held = db.execute("SELECT identity FROM seats WHERE project=? AND session=?", (project, session)).fetchone()
         route_path = None
         if held is not None:
@@ -132,15 +146,14 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
             (name, route_path), selection = best[0], "route"
         elif best:  # routes matched, so neither the default nor a waiting seat may stand in for them
             tied = [name for name, _ in best]
-            seats = [r for r in store.channels(project, role, None) if r["channel"] in tied]
+            seats = [r for r in listed() if r["channel"] in tied]
             raise ChannelChoice("several equally specific brief routes cover this location: " + json.dumps(tied)
                                 + "; select --channel explicitly",
                                 [row for row in _candidates(found, tied, seats) if row["channel"] in tied])
         elif registration["default_channel"] is not None:
             name, selection = registration["default_channel"], "default"
         else:
-            seats = [r for r in store.channels(project, role, None)
-                     if allowed_channels is None or r["channel"] in allowed_channels]
+            seats = [r for r in listed() if allowed_channels is None or r["channel"] in allowed_channels]
             choices = [r["channel"] for r in seats if not r["held"]]
             if len(choices) != 1:
                 if not choices:
