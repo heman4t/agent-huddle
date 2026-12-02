@@ -26,8 +26,8 @@ the mailbox, not only Agent Huddle.
 [hosts.md](hosts.md#codex) and [PROVIDERS.md](../PROVIDERS.md) show. Codex starts an MCP server as its own
 process rather than as a sandboxed command ([permissions](https://learn.chatgpt.com/docs/permissions)), so
 `huddle_join`, `huddle_send`, `huddle_ack` and `huddle_withdraw` can write the mailbox. Remember that a fixed `HUDDLE_SESSION` in
-that registration makes every Codex chat the same seat. A guided `agent-huddle setup` that does this for you is
-planned for 0.6.0.
+that registration makes every Codex chat the same seat. In 0.6.0, run `agent-huddle setup --host codex` to preview the per-chat adapter
+registration. Apply it with `--yes` ([setup instructions](../INSTALL.md#optional-mcp-tools-in-every-chat)).
 
 **A Codex chat started from ChatGPT in the cloud.** A Codex task that runs in a cloud environment, for example
 through the ChatGPT app, may not get the MCP servers of your `config.toml` at all: "Local MCP servers and

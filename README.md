@@ -24,7 +24,7 @@ permission for the work. It coordinates programs that run under your own OS acco
 
 ## Quickstart
 
-You need Python 3.10 or newer as `python3`, `unzip` and `git`. Download `agent-huddle-0.5.0-release.zip` from the
+You need Python 3.10 or newer as `python3`, `unzip` and `git`. Download `agent-huddle-0.6.0-release.zip` from the
 [latest release](https://github.com/heman4t/agent-huddle/releases/latest) into `~/Downloads`. Then try it in a
 throwaway demo folder, `~/code/demo`, which the commands below create as a new Git repository. Use a new folder
 for it, not your project: that `git init` is for the demo only.
@@ -32,9 +32,9 @@ for it, not your project: that `git init` is for the demo only.
 <!-- test: quickstart start -->
 ```sh
 cd ~/Downloads
-unzip -q agent-huddle-0.5.0-release.zip -d agent-huddle-0.5.0
+unzip -q agent-huddle-0.6.0-release.zip -d agent-huddle-0.6.0
 git init -q ~/code/demo
-python3 -I agent-huddle-0.5.0/bootstrap.py --install-dir ~/.local/share/agent-huddle --root ~/.agent-huddle \
+python3 -I agent-huddle-0.6.0/bootstrap.py --install-dir ~/.local/share/agent-huddle --root ~/.agent-huddle \
   --project demo --agent claude --agents claude codex --bind-workspace ~/code/demo --default-channel general
 cd ~/code/demo
 python3 -I .agent-huddle/join.py --agent claude --session chat-a

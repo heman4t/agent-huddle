@@ -1,5 +1,5 @@
 {
   "name": "agent-huddle",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Join and use a local, offline Agent Huddle: a mailbox where AI coding chats on one machine coordinate through named channels."
 }

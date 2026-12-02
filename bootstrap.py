@@ -24,7 +24,7 @@ import tempfile
 import venv
 from zipfile import BadZipFile, ZipFile
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 OWNER = {"package": "agent-huddle", "schema": 1}  # Preserve ownership across bundle versions.
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 CHANNEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?\Z")
