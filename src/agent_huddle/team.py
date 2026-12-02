@@ -183,9 +183,11 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
 
 
 def team_leave_registration(registration: dict, agent: str, session: str, channel: str, *,
+                            before_leave: Callable[[sqlite3.Connection], object] | None = None,
                             after_commit: Callable[[], object] | None = None) -> dict:
     """Leave the channel seat that session holds, in one write transaction, as the CLI leave does.
 
+    before_leave may check adapter ownership within the write transaction.
     after_commit, when given, is called with no arguments once the leave has committed, for example a lease's
     close. A leave that fails, its commit included, calls nothing, so the seat and what after_commit would
     release stay held together.
@@ -199,6 +201,8 @@ def team_leave_registration(registration: dict, agent: str, session: str, channe
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
         upgrade(db)  # as the join: a 0.5.0 store is upgraded, an incompatible one refused
+        if before_leave is not None:
+            before_leave(db)
         result = _JoiningStore(db, routes).membership(project, role, channel, session, leave=True)
     if after_commit is not None:
         after_commit()

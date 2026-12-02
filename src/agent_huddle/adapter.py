@@ -212,28 +212,38 @@ class Adapter:
             raise ProtocolError("this chat no longer holds its seat; call huddle_join")
         return seat
 
+    @staticmethod
+    def _owns(seat, entry, owner) -> bool:
+        # A resumed chat has the same session. Its held lock distinguishes it from the former waiting process,
+        # and its waiting record distinguishes it from a former process that still holds the lock.
+        return (entry is not None and owner is not None and entry[0] == owner[0] == seat.session
+                and bool(owner[4]) == (entry[1] is not None))
+
     def _active(self, chat: _Chat) -> _Seat | None:
         """Check the current ownership without touching the mailbox or acquiring a lease."""
-        with self._lock:
-            seat = chat.seat
-            entry = None if seat is None else self._leases.get(seat.lease_file)
-        if seat is None:
-            return None
-        if entry is not None and entry[0] == seat.session:
-            uri = (seat.root / "mailbox.sqlite3").as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
-                owner = _owner(db, seat.project, seat.identity)
-            if owner is not None and owner[0] == seat.session and (entry[1] is None or owner[4]):
-                return seat
-        old_lease = None
-        with self._lock:
-            if chat.seat is seat and self._leases.get(seat.lease_file) is entry:
+        while True:
+            with self._lock:
+                seat = chat.seat
+                if seat is None:
+                    return None
+                path = seat.lease_file
+                entry = self._leases.get(path)
+            owner = None
+            if entry is not None and entry[0] == seat.session:
+                uri = (seat.root / "mailbox.sqlite3").as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+                    owner = _owner(db, seat.project, seat.identity)
+            with self._lock:
+                if chat.seat is not seat or self._leases.get(path) is not entry:
+                    continue  # a rejoin or a committed write changed the lease while we read the record
+                if self._owns(seat, entry, owner):
+                    return seat
                 chat.seat = None
                 if entry is not None and entry[0] == seat.session:
-                    _, old_lease = self._leases.pop(seat.lease_file)
-        if old_lease is not None:
-            old_lease.close()
-        return None
+                    del self._leases[path]
+                    if entry[1] is not None:
+                        entry[1].close()
+                return None
 
     @contextmanager
     def _write_mail(self, seat: _Seat):
@@ -243,19 +253,27 @@ class Adapter:
             owner = _owner(box.db, seat.project, seat.identity)
             with self._lock:
                 entry = self._leases.get(path)
-                if (entry is None or entry[0] != seat.session or owner is None or owner[0] != seat.session
-                        or entry[1] is not None and not owner[4]):
+                if self._chats[seat.session].seat is not seat or not self._owns(seat, entry, owner):
                     raise ProtocolError("this chat no longer holds its seat; call huddle_join")
             yield box
             with self._lock:
-                lease = entry[1]
-                if lease is None:
-                    lease = Lease.try_acquire(path)
-                    if lease is not None:
-                        self._leases[path] = (seat.session, lease)
-                box.db.execute("""UPDATE adapter_seats SET last_seen=?, locked=?
-                    WHERE project=? AND identity=? AND session=?""",
-                    (time.time(), int(lease is not None), seat.project, seat.identity, seat.session))
+                if self._leases.get(path) is not entry:
+                    raise ProtocolError("this chat no longer holds its seat; call huddle_join")
+                fresh = Lease.try_acquire(path) if entry[1] is None else None
+                try:
+                    box.db.execute("""UPDATE adapter_seats SET last_seen=?, locked=?
+                        WHERE project=? AND identity=? AND session=?""",
+                        (time.time(), int(entry[1] is not None or fresh is not None),
+                         seat.project, seat.identity, seat.session))
+                    if fresh is not None:
+                        # Publish the handle with its committed lock bit. A failed heartbeat or commit keeps
+                        # the original waiting entry intact; a concurrent reader sees one consistent generation.
+                        box.db.commit()
+                        self._leases[path] = (seat.session, fresh)
+                except BaseException:
+                    if fresh is not None:
+                        fresh.close()
+                    raise
 
     def _place(self, pin: WorkspacePin, workspace: str | None) -> dict:
         """The chat's place: the roots its client listed over the transport first, never any from a tool call's
@@ -465,15 +483,28 @@ class Adapter:
         seat = self._joined(meta)
         chat = self._chats[seat.session]
 
+        path = seat.lease_file
+        entry = None
+
+        def check(db) -> None:
+            nonlocal entry
+            owner = _owner(db, seat.project, seat.identity)
+            with self._lock:
+                entry = self._leases.get(path)
+                if chat.seat is not seat or not self._owns(seat, entry, owner):
+                    raise ProtocolError("this chat no longer holds its seat; call huddle_join")
+
         def left() -> None:  # only once the leave has committed
             with self._lock:
-                if chat.seat is seat:
+                if self._leases.get(path) is entry and chat.seat is seat:
                     chat.seat = None
-            self._release(seat.lease_file, seat.session)
+                    del self._leases[path]
+                    if entry[1] is not None:
+                        entry[1].close()
 
         try:
             return team_leave_registration(seat.registration, seat.role, seat.session, seat.channel,
-                                           after_commit=left)
+                                           before_leave=check, after_commit=left)
         except ProtocolError:  # the seat may have gone meanwhile (a CLI leave, say), its record with it
             self._active(chat)  # which then lets the lease go too; a seat still held keeps it
             raise
