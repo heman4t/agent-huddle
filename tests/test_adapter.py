@@ -547,6 +547,91 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("huddle_join", self.failure(adapter, "huddle_inbox", meta={"threadId": "thread-a"}))
         self.assertIn("huddle_join", self.failure(adapter, "huddle_leave", meta={"threadId": "thread-a"}))
 
+    def test_committed_leave_cleanup_preserves_a_same_chat_rejoin(self):
+        from agent_huddle import adapter as module
+        adapter, meta = self.adapter(), {"threadId": "thread-a"}
+        self.call(adapter, "huddle_join", meta=meta)
+        leave = module.team_leave_registration
+
+        def rejoin_before_cleanup(*args, after_commit, **kwargs):
+            def committed():
+                self.assertEqual(self.call(adapter, "huddle_join", meta=meta)["status"], "joined")
+                after_commit()
+            return leave(*args, after_commit=committed, **kwargs)
+
+        with mock.patch.object(module, "team_leave_registration", rejoin_before_cleanup):
+            self.call(adapter, "huddle_leave", meta=meta)
+        self.assertEqual(self.call(adapter, "huddle_info", meta=meta)["joined"],
+                         {"identity": "codex-build", "channel": "build", "lease": "held"})
+        self.assertEqual(self.call(adapter, "huddle_leave", meta=meta)["left"], True)
+
+    def test_waiting_process_cannot_leave_a_resumed_sessions_new_seat(self):
+        from agent_huddle import adapter as module
+        waiting, resumed, meta = self.adapter(), self.adapter(), {"threadId": "resuming"}
+        former = Lease.try_acquire(lease_path(self.root, "demo", "codex-build"))
+        self.addCleanup(former.close)
+        self.call(waiting, "huddle_join", meta=meta)
+        former.close()
+        leave = module.team_leave_registration
+
+        def resume_after_preflight(*args, **kwargs):
+            self.call(resumed, "huddle_join", meta=meta)
+            return leave(*args, **kwargs)
+
+        with mock.patch.object(module, "team_leave_registration", resume_after_preflight):
+            self.assertIn("no longer holds", self.failure(waiting, "huddle_leave", meta=meta))
+        self.assertEqual(self.call(resumed, "huddle_info", meta=meta)["joined"]["lease"], "held")
+
+    def test_failed_write_does_not_publish_a_waiting_seats_lease(self):
+        waiting, meta = self.adapter(), {"threadId": "next"}
+        path = lease_path(self.root, "demo", "codex-build")
+        former = Lease.try_acquire(path)  # a released registration whose process still holds the OS lock
+        self.addCleanup(former.close)
+        self.call(waiting, "huddle_join", meta=meta)
+        former.close()
+        send = {"recipient_role": "cursor", "message_id": "message", "body": "hello"}
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3", isolation_level=None)) as db:
+            db.execute("CREATE TABLE test_parents(id INTEGER PRIMARY KEY)")
+            db.execute("CREATE TABLE test_children(parent INTEGER REFERENCES test_parents(id) "
+                       "DEFERRABLE INITIALLY DEFERRED)")
+            for failure in ("SELECT RAISE(ABORT,'failed heartbeat')", "INSERT INTO test_children VALUES(1)"):
+                with self.subTest(failure=failure):
+                    db.execute("CREATE TRIGGER fail_update AFTER UPDATE OF last_seen ON adapter_seats "
+                               "BEGIN " + failure + "; END")
+                    self.failure(waiting, "huddle_send", send, meta)
+                    db.execute("DROP TRIGGER fail_update")
+                    self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone(), (0,))
+                    self.assertEqual(self.record()[1], 0)
+                    self.assertEqual(self.call(waiting, "huddle_info", meta=meta)["joined"],
+                                     {"identity": "codex-build", "channel": "build", "lease": "waiting"})
+                    available = Lease.try_acquire(path)
+                    self.assertIsNotNone(available)
+                    available.close()
+        self.assertEqual(self.call(waiting, "huddle_send", send, meta)["state"], "queued")
+        self.assertEqual(self.call(waiting, "huddle_info", meta=meta)["joined"]["lease"], "held")
+
+    def test_replaced_waiting_process_checks_a_same_sessions_lock_inside_the_write(self):
+        waiting, resumed, meta = self.adapter(), self.adapter(), {"threadId": "resuming"}
+        former = Lease.try_acquire(lease_path(self.root, "demo", "codex-build"))
+        self.addCleanup(former.close)
+        self.call(waiting, "huddle_join", meta=meta)
+        former.close()
+        joined = waiting._joined
+
+        def resume_after_preflight(call_meta):
+            seat = joined(call_meta)
+            self.call(resumed, "huddle_join", meta=meta)
+            return seat
+
+        with mock.patch.object(waiting, "_joined", resume_after_preflight):
+            problem = self.failure(waiting, "huddle_send",
+                                   {"recipient_role": "cursor", "message_id": "old", "body": "hello"}, meta)
+        self.assertIn("no longer holds", problem)
+        self.assertIsNone(self.call(waiting, "huddle_info", meta=meta)["joined"])
+        self.assertEqual(self.call(resumed, "huddle_info", meta=meta)["joined"]["lease"], "held")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone(), (0,))
+
     def test_leave_frees_the_lease_of_a_seat_removed_outside_the_adapter(self):
         # Found by Codex: a leave that found its seat row gone kept the lease, so no other chat could take the seat.
         from agent_huddle import adapter as module
