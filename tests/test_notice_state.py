@@ -142,7 +142,9 @@ class NoticeStateTests(unittest.TestCase):
         variant = self.top / "MAIL"
         if not variant.exists():
             self.skipTest("this filesystem is case-sensitive: MAIL is another directory")
-        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(variant / "state")}):
+        # Both platform locations: Windows reads LOCALAPPDATA, and its disks are where this case comes up.
+        state = str(variant / "state")
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": state, "LOCALAPPDATA": state}):
             with self.assertRaisesRegex(ProtocolError, "outside the mailbox root"):
                 self.path()
 
