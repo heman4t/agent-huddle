@@ -231,6 +231,21 @@ class SetupReceiptTests(unittest.TestCase):
         self.assertTrue(Path(applied["receipt"]).is_file())
         self.assertEqual(self.existing.read_bytes(), self.edits[0].after)
 
+    def test_a_hard_linked_config_is_never_replaced_or_restored(self):
+        other = self.home / "dotfiles-settings.json"
+        os.link(self.existing, other)
+        with self.assertRaisesRegex(ValueError, "hard-linked"):
+            self.apply()
+        self.assertEqual(hostconfig.read_receipt(self.state)["files"], {})
+        self.assertEqual(other.read_bytes(), self.original)
+        other.unlink()
+        self.apply()
+        os.link(self.existing, other)
+        with self.assertRaisesRegex(ValueError, "hard-linked"):
+            self.undo()
+        self.assertEqual(other.read_bytes(), self.edits[0].after)
+        self.assertEqual(self.existing.stat().st_nlink, 2)
+
     def test_only_supplied_host_policy_changes_on_repeat_apply(self):
         hostconfig.apply_edits(self.state, self.edits, policy={"first": "written"}, **self.args)
         hostconfig.apply_edits(self.state, [], policy={"second": "omitted: shared"}, **self.args)
@@ -872,6 +887,19 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertEqual(again["result"]["applied"], [])
         self.assertTrue(self.setup_command(None, codex_home=lower, undo=True, yes=True)["ok"])
         self.assertFalse((upper / "config.toml").exists())
+
+    def test_a_hard_linked_host_config_is_reported_in_the_plan_and_left_linked(self):
+        (self.home / ".cursor").mkdir()
+        path = self.home / ".cursor" / "mcp.json"
+        dotfile = self.home.parent / "dotfiles-mcp.json"
+        dotfile.write_bytes(b'{"theme": "dot"}\n')
+        os.link(dotfile, path)
+        plan = self.setup_command()
+        self.assertEqual(plan["unconfigured"], ["cursor"])
+        self.assertTrue(any(str(path) in note and "hard-linked" in note for note in plan["notes"]))
+        self.assertFalse(self.setup_command(yes=True)["ok"])
+        self.assertEqual(path.stat().st_nlink, 2)
+        self.assertEqual(dotfile.read_bytes(), b'{"theme": "dot"}\n')
 
     def test_one_refused_host_does_not_stop_the_others(self):
         gemini = self.home / ".gemini" / "settings.json"

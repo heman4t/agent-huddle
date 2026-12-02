@@ -103,6 +103,13 @@ def _private_state_entry(path):
             raise ValueError(f"setup state must be private to the current user: {path}")
 
 
+def _one_link(path, links):
+    """Replacing a hard-linked file would detach it from its other name, such as a dotfiles copy."""
+    if links > 1:
+        raise ValueError(f"setup refuses a hard-linked file: {path}. Replacing it would detach the other link; "
+                         "add the entry by hand or make it a plain file.")
+
+
 def _config_bytes(path, *, private=False):
     """Read one ordinary file and its mode, or return (None, None) at an unused name."""
     (_private_state_entry if private else _setup_path)(path)
@@ -115,6 +122,7 @@ def _config_bytes(path, *, private=False):
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"setup needs a regular file: {path}")
+        _one_link(path, info.st_nlink)
         return stream.read(), stat.S_IMODE(info.st_mode)
 
 
@@ -712,6 +720,8 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
             path = paths[host][0]
         root = codex_home if host == "codex" else home
         before = _formats_read(path, root)
+        if before is not None:
+            _one_link(path, path.lstat().st_nlink)
         recorded = owned.get(path)
         digest = hashlib.sha256(before).hexdigest() if before is not None else None
         pending = recorded is not None and "previous" in recorded
