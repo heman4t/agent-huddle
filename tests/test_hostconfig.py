@@ -209,8 +209,9 @@ class SetupReceiptTests(unittest.TestCase):
         backup.write_bytes(self.original)
         value["files"][str(foreign)] = value["files"].pop(str(self.new))
         receipt.write_text(json.dumps(value), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "allowed paths"):
-            self.undo()
+        result = self.undo()
+        self.assertEqual(result["kept"], [str(foreign)])
+        self.assertEqual(result["restored"], [str(self.existing)])
         self.assertEqual(foreign.read_bytes(), self.original)
 
     @unittest.skipIf(os.name == "nt", "creating symlinks may need a developer account")
@@ -229,6 +230,41 @@ class SetupReceiptTests(unittest.TestCase):
             self.undo()
         self.assertTrue(Path(applied["receipt"]).is_file())
         self.assertEqual(self.existing.read_bytes(), self.edits[0].after)
+
+    def test_a_hard_linked_config_is_never_replaced_or_restored(self):
+        other = self.home / "dotfiles-settings.json"
+        os.link(self.existing, other)
+        with self.assertRaisesRegex(ValueError, "hard-linked"):
+            self.apply()
+        self.assertEqual(hostconfig.read_receipt(self.state)["files"], {})
+        self.assertEqual(other.read_bytes(), self.original)
+        other.unlink()
+        self.apply()
+        os.link(self.existing, other)
+        with self.assertRaisesRegex(ValueError, "hard-linked"):
+            self.undo()
+        self.assertEqual(other.read_bytes(), self.edits[0].after)
+        self.assertEqual(self.existing.stat().st_nlink, 2)
+
+    def test_a_read_only_config_is_refused_before_anything_is_written(self):
+        # Windows cannot replace a read-only file, and its owner made it read-only on purpose.
+        self.existing.chmod(0o444)
+        self.addCleanup(self.existing.chmod, 0o644)
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            self.apply()
+        self.assertEqual(hostconfig.read_receipt(self.state)["files"], {})
+        self.assertEqual(self.existing.read_bytes(), self.original)
+        self.assertFalse(self.new.exists())
+        self.existing.chmod(0o644)
+        self.apply()
+        self.existing.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            self.undo()
+        self.assertEqual(self.existing.read_bytes(), self.edits[0].after)
+        self.assertTrue(self.new.exists())
+        self.existing.chmod(0o644)
+        self.undo()
+        self.assertEqual(self.existing.read_bytes(), self.original)
 
     def test_only_supplied_host_policy_changes_on_repeat_apply(self):
         hostconfig.apply_edits(self.state, self.edits, policy={"first": "written"}, **self.args)
@@ -295,14 +331,13 @@ class SetupReceiptTests(unittest.TestCase):
         alias = self.home / "alias"
         alias.symlink_to(codex.parent, target_is_directory=True)
         self.args["allowed_paths"] = {alias / codex.name}
-        with self.assertRaises(ValueError):
-            self.undo()
+        self.assertEqual(self.undo()["kept"], [str(codex)])
+        self.assertEqual(codex.read_bytes(), b"registered")
         alias.unlink()
         alias.mkdir()
         alias_config = alias / codex.name
         os.link(codex, alias_config)
-        with self.assertRaisesRegex(ValueError, "allowed paths"):
-            self.undo()
+        self.assertEqual(self.undo()["kept"], [str(codex)])
         self.assertEqual(codex.read_bytes(), b"registered")
         self.assertEqual(alias_config.read_bytes(), b"registered")
 
@@ -477,6 +512,21 @@ class HostFormatTests(unittest.TestCase):
             same = {path: {'after':hashlib.sha256(edit.after).hexdigest()}}
             self.assertEqual(self.plan(['gemini-cli'],same,allow=allow)[0],[])
 
+    def test_a_batch_file_registrar_never_gets_characters_cmd_would_reinterpret(self):
+        # On Windows, claude and gemini are often .cmd shims, which run through cmd.exe.
+        for suffix, folder, refused in (('.cmd', 'R&D', True), ('.CMD', '100%', True), ('.bat', 'caret^', True),
+                                        ('.cmd', 'Program Files (x86)', False), ('.exe', 'R&D', False)):
+            with self.subTest(suffix=suffix, folder=folder), \
+                    mock.patch('shutil.which', side_effect=lambda name: str(self.native / (name + suffix))):
+                self.python = self.home / folder / 'python'
+                for host in ('claude-code', 'gemini-cli'):
+                    if refused:
+                        with self.assertRaisesRegex(ValueError, 'cmd.exe'):
+                            self.plan([host])
+                    else:
+                        (edit,), _ = self.plan([host])
+                        self.assertIn(str(self.python), edit.command)
+
     def test_config_presence_and_native_path_are_both_considered(self):
         self.config('.claude.json', b'{}')
         self.config('other-codex-home/config.toml', b'')
@@ -576,6 +626,42 @@ class SetupCheckTests(unittest.TestCase):
         self.assertIn(str(shadow), result["unexamined"])
         self.assertEqual(result["shadows"], [])
         self.assertFalse(result["ok"])
+
+    def test_user_configs_are_not_project_shadows_when_the_walk_reaches_home(self):
+        (self.home / ".git").mkdir()  # A dotfiles repository makes the home directory the project root.
+        workspace = self.home / "notes"
+        workspace.mkdir()
+        cursor, codex = self.home / ".cursor/mcp.json", self.home / ".codex/config.toml"
+        for path in (cursor, codex):
+            path.parent.mkdir()
+        cursor.write_text(json.dumps({"mcpServers": {"agent-huddle": {"command": "registered"}}}))
+        codex.write_text('[mcp_servers."agent-huddle"]\ncommand="registered"\n')
+        names = ("cursor", "codex")
+        self.assertEqual(hostconfig.find_shadows(workspace, names, home=self.home, codex_home=codex.parent), [])
+        # Under another CODEX_HOME, ~/.codex/config.toml is a project file like any other.
+        self.assertEqual(hostconfig.find_shadows(workspace, names, home=self.home, codex_home=self.codex), [codex])
+
+    def test_claude_local_scope_in_the_user_file_is_checked_for_shadows(self):
+        # Claude Code keeps local-scope servers in ~/.claude.json under projects[<directory>]; they win.
+        config = self.home / ".claude.json"
+        entry = {"type": "stdio", "command": str(self.program), "args": self.args, "env": {}}
+        local = {"type": "stdio", "command": "another-program", "args": [], "env": {}}
+        for projects, outcome in (({str(self.repo): {"mcpServers": {"agent-huddle": local}}}, "shadow"),
+                                  ({str(self.task): {"mcpServers": {"other": local}}}, "clear"),
+                                  ({str(self.home): {"mcpServers": {"agent-huddle": local}}}, "clear"),
+                                  ({str(self.task): {"mcpServers": []}}, "unexamined"),
+                                  ([], "unexamined")):
+            with self.subTest(projects=projects):
+                config.write_text(json.dumps({"mcpServers": {"agent-huddle": entry}, "projects": projects}))
+                with mock.patch.object(hostconfig, "_check_stdio", new_callable=mock.AsyncMock, return_value="0.6"):
+                    result = self.check()
+                self.assertEqual(result["hosts"][0]["status"], "verified")
+                self.assertEqual(result["ok"], outcome == "clear")
+                self.assertEqual(len(result["shadows"]), outcome == "shadow")
+                self.assertEqual(len(result["unexamined"]), outcome == "unexamined")
+                if outcome == "shadow":
+                    self.assertIn(str(config), result["shadows"][0])
+                    self.assertIn(str(self.repo), result["shadows"][0])
 
     def test_foreign_and_old_registrations_are_never_started(self):
         for entry, state in (({}, "unconfigured"), ({"command": "some-other-program"}, "foreign_registration"),
@@ -837,6 +923,93 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertTrue(self.setup_command(None, codex_home=lower, undo=True, yes=True)["ok"])
         self.assertFalse((upper / "config.toml").exists())
 
+    def test_a_hard_linked_host_config_is_reported_in_the_plan_and_left_linked(self):
+        (self.home / ".cursor").mkdir()
+        path = self.home / ".cursor" / "mcp.json"
+        dotfile = self.home.parent / "dotfiles-mcp.json"
+        dotfile.write_bytes(b'{"theme": "dot"}\n')
+        os.link(dotfile, path)
+        plan = self.setup_command()
+        self.assertEqual(plan["unconfigured"], ["cursor"])
+        self.assertTrue(any(str(path) in note and "hard-linked" in note for note in plan["notes"]))
+        self.assertFalse(self.setup_command(yes=True)["ok"])
+        self.assertEqual(path.stat().st_nlink, 2)
+        self.assertEqual(dotfile.read_bytes(), b'{"theme": "dot"}\n')
+
+    def test_a_read_only_host_config_is_reported_in_the_plan(self):
+        (self.home / ".cursor").mkdir()
+        path = self.home / ".cursor" / "mcp.json"
+        path.write_bytes(b'{"theme": "managed"}\n')
+        path.chmod(0o444)
+        self.addCleanup(path.chmod, 0o644)
+        plan = self.setup_command()
+        self.assertEqual(plan["unconfigured"], ["cursor"])
+        self.assertTrue(any(str(path) in note and "read-only" in note for note in plan["notes"]))
+
+    def test_one_refused_host_does_not_stop_the_others(self):
+        gemini = self.home / ".gemini" / "settings.json"
+        gemini.parent.mkdir()
+        commented = b'{\n  // Gemini CLI accepts comments here.\n  "theme": "dark"\n}\n'
+        gemini.write_bytes(commented)
+        (self.home / ".cursor").mkdir()
+        which, verify = self.native_hosts()
+        with which, verify:
+            report = self.setup_command(("gemini-cli", "cursor"), yes=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["unconfigured"], ["gemini-cli"])
+        self.assertNotIn("gemini-cli", report["policy"])
+        self.assertTrue(any(str(gemini) in note and '"agent-huddle"' in note for note in report["notes"]))
+        self.assertEqual(gemini.read_bytes(), commented)
+        self.assertIn("agent-huddle", (self.home / ".cursor" / "mcp.json").read_text())
+        # A host that setup already manages is reported as well when its entry can no longer be planned.
+        gemini.write_bytes(b'{"theme": "dark"}\n')
+        which, verify = self.native_hosts()
+        with which, verify:
+            self.setup_command(("gemini-cli",), yes=True)
+            gemini.write_bytes(gemini.read_bytes().replace(b'"command"', b'"owner": 1, "command"'))
+            plan = self.setup_command(("gemini-cli", "cursor"))
+        self.assertEqual(plan["unconfigured"], ["gemini-cli"])
+        self.assertFalse(plan["ok"])
+
+    def test_undo_without_a_receipt_is_not_reported_as_success(self):
+        (self.home / ".cursor").mkdir()
+        self.setup_command(yes=True)
+        other = str(self.home / "other-state")
+        with mock.patch.dict(os.environ, XDG_STATE_HOME=other, LOCALAPPDATA=other):
+            result = self.setup_command(None, undo=True, yes=True)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("no setup receipt" in note for note in result["result"]["notes"]))
+        self.assertIn("agent-huddle", (self.home / ".cursor" / "mcp.json").read_text())
+        # A completed undo leaves an empty receipt, so a repeat is a clean no-op.
+        self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+        repeat = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(repeat["ok"])
+        self.assertEqual(repeat["result"]["notes"], [])
+
+    def test_rows_recorded_under_another_codex_home_are_kept_and_the_rest_is_undone(self):
+        custom = self.home.parent / "custom-codex"
+        custom.mkdir()
+        (self.home / ".cursor").mkdir()
+        cursor = self.home / ".cursor" / "mcp.json"
+        self.setup_command(("codex", "cursor"), codex_home=custom, yes=True)
+        recorded = custom / "config.toml"
+        installed = recorded.read_bytes()
+        # A later shell no longer exports CODEX_HOME.
+        plan = self.setup_command(("cursor",))
+        self.assertTrue(plan["ok"])
+        self.assertTrue(any(str(recorded) in note and "CODEX_HOME" in note for note in plan["notes"]))
+        for yes in (False, True):
+            with self.subTest(yes=yes):
+                result = self.setup_command(None, undo=True, yes=yes)
+                self.assertFalse(result["ok"])
+                self.assertIn(str(recorded), result["result"]["kept"])
+                self.assertTrue(any(str(recorded) in note and "CODEX_HOME" in note
+                                    for note in result["result"]["notes"]))
+        self.assertFalse(cursor.exists())
+        self.assertEqual(recorded.read_bytes(), installed)
+        self.assertTrue(self.setup_command(None, codex_home=custom, undo=True, yes=True)["ok"])
+        self.assertFalse(recorded.exists())
+
     def test_undo_removes_only_the_registered_json_member_after_unrelated_edits(self):
         path = self.home / ".cursor/mcp.json"
         path.parent.mkdir()
@@ -867,6 +1040,7 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         done = self.setup_command(yes=True)
         path = Path(done["edits"][0]["path"])
         receipt = Path(done["receipt"])
+        kept = [str(path), done["machine_key"]["path"]]  # The key stays while the registration does.
         original = path.read_bytes()
         for current in (original.replace(b'"command":', b'"owner": true, "command":'),
                         original.replace(b'"command":', b'"command": "duplicate", "command":'),
@@ -875,14 +1049,14 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
                 path.write_bytes(current)
                 result = self.setup_command(None, undo=True, yes=True)
                 self.assertFalse(result["ok"])
-                self.assertEqual(result["result"]["kept"], [str(path)])
+                self.assertEqual(result["result"]["kept"], kept)
                 self.assertEqual(path.read_bytes(), current)
         previous_receipt = json.loads(receipt.read_bytes())
         self.assertRegex(previous_receipt["files"][str(path)].pop("entry_sha256"), r"^[0-9a-f]{64}$")
         receipt.write_text(json.dumps(previous_receipt), encoding="utf-8")
         current = original + b"\n"
         path.write_bytes(current)
-        self.assertEqual(self.setup_command(None, undo=True, yes=True)["result"]["kept"], [str(path)])
+        self.assertEqual(self.setup_command(None, undo=True, yes=True)["result"]["kept"], kept)
         self.assertEqual(path.read_bytes(), current)
 
     def test_undo_removes_exact_codex_block_only_when_other_toml_meanings_are_preserved(self):
@@ -905,7 +1079,7 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
             with self.subTest(current=current):
                 path.write_bytes(current)
                 result = self.setup_command(None, undo=True, yes=True)
-                self.assertEqual(result["result"]["kept"], [str(path)])
+                self.assertEqual(result["result"]["kept"], [str(path), done["machine_key"]["path"]])
                 self.assertEqual(path.read_bytes(), current)
         path.write_bytes(prefix + block + tail)
         result = self.setup_command(None, undo=True, yes=True)
@@ -913,6 +1087,33 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertEqual(result["result"]["unregistered"], [str(path)])
         self.assertEqual(path.read_bytes(), prefix + tail)
         self.assertFalse(hostconfig.read_receipt(Path(done["receipt"]).parent)["files"])
+
+    def test_undo_keeps_the_machine_key_while_a_registration_is_kept(self):
+        done = self.setup_command(yes=True)
+        path = Path(done["edits"][0]["path"])
+        key = Path(done["machine_key"]["path"])
+        installed = path.read_bytes()
+        path.write_bytes(installed.replace(b'"command":', b'"owner": true, "command":'))
+        result = self.setup_command(None, undo=True, yes=True)
+        self.assertEqual(result["result"]["kept"], [str(path), str(key)])
+        self.assertTrue(key.is_file())
+        path.write_bytes(installed)
+        self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+        self.assertFalse(key.exists())
+
+    def test_undo_removes_the_codex_block_after_an_editor_changes_line_endings(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        for change, left in ((lambda data: data.replace(b"\n", b"\r\n"), b'model = "owner"\r\n'),
+                             (lambda data: data.rstrip(b"\n"), b'model = "owner"\n')):
+            with self.subTest(left=left):
+                path.write_bytes(b'model = "owner"\n')
+                self.setup_command(("codex",), yes=True)
+                path.write_bytes(change(path.read_bytes()))
+                result = self.setup_command(None, undo=True, yes=True)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["result"]["unregistered"], [str(path)])
+                self.assertEqual(path.read_bytes(), left)
 
     def test_removing_the_only_huddle_entry_preserves_new_settings_and_current_mode(self):
         done = self.setup_command(yes=True)
@@ -950,6 +1151,78 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertTrue(result["ok"])
         self.assertEqual(result["result"]["unregistered"], [str(path)])
         self.assertEqual(json.loads(path.read_bytes()), {"theme": "mine"})
+
+    def native_hosts(self):
+        return mock.patch("shutil.which", return_value=str(Path(sys.executable))), \
+            mock.patch.object(hostconfig, "_verify_native")
+
+    def test_a_host_rewriting_its_own_config_does_not_block_setup_or_undo(self):
+        path = self.home / ".claude.json"
+        path.write_text('{"numStartups": 1}')
+        which, verify = self.native_hosts()
+        with which, verify:
+            self.setup_command(("claude-code",), yes=True)
+            # Claude Code saves its own state into the same file on its next start.
+            config = json.loads(path.read_text())
+            config["numStartups"] = 2
+            path.write_text(json.dumps(config, indent=2))
+            rewritten = path.read_bytes()
+            plan = self.setup_command(("claude-code", "cursor"))
+            self.assertTrue(plan["ok"], plan)
+            self.assertEqual([edit["host"] for edit in plan["edits"]], ["cursor"])
+            again = self.setup_command(("claude-code",), yes=True)
+        self.assertTrue(again["ok"])
+        self.assertEqual(again["result"]["applied"], [])
+        self.assertEqual(path.read_bytes(), rewritten)
+        undone = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(undone["ok"])
+        self.assertEqual(undone["result"]["unregistered"], [str(path)])
+        self.assertEqual(json.loads(path.read_bytes()), {"numStartups": 2})
+
+    def test_a_trust_change_after_host_edits_is_undone_by_entry_not_by_the_old_backup(self):
+        path = self.home / ".gemini" / "settings.json"
+        path.parent.mkdir()
+        path.write_bytes(b'{"theme": "light"}\n')
+        which, verify = self.native_hosts()
+        with which, verify:
+            self.setup_command(("gemini-cli",), yes=True, allow=True)
+            path.write_bytes(path.read_bytes().replace(b'"light"', b'"dark"'))  # Gemini's settings dialog
+            changed = self.setup_command(("gemini-cli",), yes=True, allow=False)
+        self.assertTrue(changed["ok"])
+        self.assertEqual(changed["result"]["applied"], [str(path)])
+        config = json.loads(path.read_bytes())
+        self.assertEqual(config["theme"], "dark")
+        self.assertNotIn("trust", config["mcpServers"]["agent-huddle"])
+        undone = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(undone["ok"])
+        self.assertEqual(undone["result"]["unregistered"], [str(path)])
+        self.assertEqual(json.loads(path.read_bytes()), {"theme": "dark"})
+
+    def test_an_interrupted_setup_resumes_after_the_host_wrote_its_config(self):
+        path = self.home / ".gemini" / "settings.json"
+        path.parent.mkdir()
+        path.write_bytes(b'{"theme": "light"}\n')
+        replace = os.replace
+
+        def interrupt(src, dst):
+            if Path(dst) == path:
+                raise OSError("interrupted")
+            replace(src, dst)
+
+        which, verify = self.native_hosts()
+        with which, verify:
+            with mock.patch.object(os, "replace", side_effect=interrupt), self.assertRaisesRegex(OSError, "interrupted"):
+                self.setup_command(("gemini-cli",), yes=True)
+            path.write_bytes(b'{"theme": "dark"}\n')
+            resumed = self.setup_command(("gemini-cli",), yes=True)
+        self.assertTrue(resumed["ok"])
+        config = json.loads(path.read_bytes())
+        self.assertEqual(config["theme"], "dark")
+        self.assertIn("agent-huddle", config["mcpServers"])
+        self.assertNotIn("previous", hostconfig.read_receipt(Path(resumed["receipt"]).parent)["files"][str(path)])
+        undone = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(undone["ok"])
+        self.assertEqual(json.loads(path.read_bytes()), {"theme": "dark"})
 
     def test_applying_a_registration_preserves_unrelated_json_bytes(self):
         path = self.home / ".cursor/mcp.json"

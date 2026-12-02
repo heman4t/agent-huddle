@@ -103,6 +103,19 @@ def _private_state_entry(path):
             raise ValueError(f"setup state must be private to the current user: {path}")
 
 
+def _one_link(path, links):
+    """Replacing a hard-linked file would detach it from its other name, such as a dotfiles copy."""
+    if links > 1:
+        raise ValueError(f"setup refuses a hard-linked file: {path}. Replacing it would detach the other link; "
+                         "add the entry by hand or make it a plain file.")
+
+
+def _writable(path, mode):
+    """Its owner made a read-only config so on purpose, and Windows cannot replace one."""
+    if mode is not None and not mode & stat.S_IWUSR:
+        raise ValueError(f"setup refuses a read-only file: {path}. Make it writable first, or add the entry by hand.")
+
+
 def _config_bytes(path, *, private=False):
     """Read one ordinary file and its mode, or return (None, None) at an unused name."""
     (_private_state_entry if private else _setup_path)(path)
@@ -115,6 +128,7 @@ def _config_bytes(path, *, private=False):
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"setup needs a regular file: {path}")
+        _one_link(path, info.st_nlink)
         return stream.read(), stat.S_IMODE(info.st_mode)
 
 
@@ -167,19 +181,31 @@ def _setup_target(path, home, allowed_paths):
 
 
 def _receipt_names(files, home, allowed_paths):
-    """Map today's trusted paths to the original receipt names, which also identify their backups."""
-    names = {}
+    """Map today's trusted paths to the original receipt names, which also identify their backups.
+
+    Also return the names that match no allowed path today, such as a row recorded under another CODEX_HOME.
+    Those rows are left alone."""
+    names, elsewhere = {}, []
     for name in files:
-        target = _setup_target(Path(name), home, allowed_paths)
+        try:
+            target = _setup_target(Path(name), home, allowed_paths)
+        except ValueError:
+            elsewhere.append(name)
+            continue
         if target in names:
             raise ValueError(f"multiple setup receipt entries identify the same config: {target}")
         names[target] = name
-    return names
+    return names, elsewhere
+
+
+def _elsewhere_note(name):
+    return (f"{name}: left unchanged; it is outside today's host config paths. If setup ran with another "
+            "CODEX_HOME or config home, rerun with it set.")
 
 
 def owned_setup_files(files, *, home, allowed_paths):
     """Look up existing receipt rows by the paths the current host plan will use."""
-    return {target: files[name] for target, name in _receipt_names(files, home, allowed_paths).items()}
+    return {target: files[name] for target, name in _receipt_names(files, home, allowed_paths)[0].items()}
 
 
 def _backup_name(path):
@@ -209,6 +235,8 @@ def read_receipt(state: Path) -> dict:
         for digest in (row["before"], row.get("previous"), row.get("entry_sha256"), row.get("previous_entry_sha256")):
             if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
                 raise ValueError("invalid file digest in setup receipt")
+        if "entry_only" in row and row["entry_only"] is not True:
+            raise ValueError("invalid file entry in setup receipt")
         backup = row["backup"]
         if row["backup_sha256"] != row["before"] or (
             row["before"] is None and backup is not None or row["before"] is not None and (
@@ -265,7 +293,7 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
     with _setup_lock(state):
         receipt = read_receipt(state)
         rows = receipt["files"]
-        names = _receipt_names(rows, home, allowed_paths)
+        names = _receipt_names(rows, home, allowed_paths)[0]
         for row in rows.values():
             _original_bytes(state, row)
         todo = []
@@ -287,15 +315,16 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
             # generate fresh bytes only while both the original and pending key names are still unused.
             fresh_key = (row and edit.host == row["host"] == "machine" and path.name == "machine.key"
                          and current is None and row["before"] is None and "previous" in row and row["previous"] is None)
-            if current != edit.before or row and not (
-                old == row["after"] or fresh_key or "previous" in row and old == row["previous"] and new == row["after"]
-            ):
+            exact = not row or (old == row["after"] or fresh_key
+                                or "previous" in row and old == row["previous"] and new == row["after"])
+            if current != edit.before or not exact and not _entry_matches(row, edit.host, current):
                 raise ValueError(f"config changed since setup was planned or applied: {path}")
             if mode is not None and mode & ~0o777:
                 raise ValueError(f"setup refuses special permission bits on {path}")
-            todo.append((edit, key, old, mode))
+            _writable(path, mode)
+            todo.append((edit, key, old, mode, exact))
         backups = None
-        for edit, key, old, mode in todo:
+        for edit, key, old, mode, exact in todo:
             if key not in rows:
                 backup = None
                 if edit.before is not None:
@@ -306,18 +335,21 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
                 rows[key] = {"host": edit.host, "before": old, "mode": 0o600 if mode is None else mode,
                              "backup": backup.relative_to(state).as_posix() if backup else None, "backup_sha256": old}
             row = rows[key]
+            if not exact:
+                # The new bytes keep edits made by the host or the owner, so the backup no longer restores them.
+                row["entry_only"] = True
             if edit.host in _HOST_CLIENTS:
                 if "previous" not in row and "entry_sha256" in row:
                     row["previous_entry_sha256"] = row["entry_sha256"]
                 if edit.host == "codex":
-                    row["entry_sha256"] = _file_hash(_codex_block(edit.after.decode("utf-8"))[0].encode())
+                    row["entry_sha256"] = _codex_fingerprint(_codex_block(edit.after.decode("utf-8")))
                 else:
                     row["entry_sha256"] = _json_entry_hash(_formats_json(edit.after)["mcpServers"]["agent-huddle"])
             row.update(previous=old, after=_file_hash(edit.after))
         # Publish the journal only after all backups are synced, and before touching any host config.
         if todo:
             _save_setup_receipt(state, receipt)
-        for edit, _, old, mode in todo:
+        for edit, _, old, mode, _ in todo:
             _setup_write(edit.path, edit.after, 0o600 if mode is None else mode, missing=old is None, expected=old)
             report["applied"].append(str(edit.path))
         dirty = False
@@ -336,22 +368,37 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
 
 def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) -> dict:
     report = {"receipt": str(state / "receipt.json"), "dry_run": not yes,
-              "restored": [], "removed": [], "unregistered": [], "already_absent": [], "kept": []}
+              "restored": [], "removed": [], "unregistered": [], "already_absent": [], "kept": [], "notes": [],
+              "receipt_found": True}
     if not read_receipt(state)["files"]:
+        if not os.path.lexists(state / "receipt.json"):
+            # A completed undo leaves an empty receipt. No receipt at all usually means another state directory.
+            report["receipt_found"] = False
+            report["notes"].append(f"no setup receipt at {state / 'receipt.json'}. If setup ran with another "
+                                   "XDG_STATE_HOME (LOCALAPPDATA on Windows), rerun with it set.")
         return report
     with _setup_lock(state) if yes else nullcontext():
         receipt = read_receipt(state)
         todo = []
         rows = receipt["files"]
-        for name in _receipt_names(rows, home, allowed_paths).values():
+        names, elsewhere = _receipt_names(rows, home, allowed_paths)
+        for name in elsewhere:
+            report["kept"].append(name)
+            report["notes"].append(_elsewhere_note(name))
+        # The machine key comes last: a registration that stays still needs it.
+        for name in sorted(names.values(), key=lambda name: rows[name]["host"] == "machine"):
             row = rows[name]
             path = Path(name)
+            if row["host"] == "machine" and any(rows[kept]["host"] in _HOST_CLIENTS for kept in report["kept"]):
+                report["kept"].append(name)
+                report["notes"].append(f"{name}: kept while a registration remains.")
+                continue
             original = _original_bytes(state, row)
             current, mode = _config_bytes(path)
             digest = _file_hash(current)
             if digest == row["before"]:
                 operation = None  # Already undone, or interrupted before the apply.
-            elif digest != row["after"] and not ("previous" in row and digest == row["previous"]):
+            elif row.get("entry_only") or digest != row["after"] and not ("previous" in row and digest == row["previous"]):
                 operation, original = _undo_changed_entry(row, current, original)
                 report[operation].append(name)
                 if operation == "kept":
@@ -359,6 +406,8 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
             else:
                 operation = "removed" if original is None else "restored"
                 report[operation].append(name)
+            if operation in ("removed", "restored", "unregistered"):
+                _writable(path, mode)
             todo.append((path, operation, original, mode if operation == "unregistered" else row["mode"], digest))
         if yes:
             for path, operation, original, mode, digest in todo:
@@ -473,11 +522,35 @@ def _json_entry_hash(entry):
 
 
 def _codex_block(text):
+    # An editor may turn the file into CRLF or drop its final newline. Removal still checks the remaining TOML.
     if text.count(_CODEX_MARK) == 1 and text.count(_CODEX_END) == 1:
-        block = re.search(r"^" + _CODEX_MARK + r"\n.*?^" + _CODEX_END + r"\n", text, re.M | re.S)
+        block = re.search(r"^" + _CODEX_MARK + r"\r?\n.*?^" + _CODEX_END + r"(?:\r?\n|\Z)", text, re.M | re.S)
         if block is not None:
             return block
     raise ValueError("missing or conflicting Codex setup markers")
+
+
+def _codex_fingerprint(block):
+    """The block's digest as setup wrote it, with LF line ends and a final newline."""
+    text = block[0].replace("\r\n", "\n")
+    return _file_hash((text if text.endswith("\n") else text + "\n").encode())
+
+
+def _entry_matches(row, host, data):
+    """Other bytes changed, but our own entry is exactly as setup recorded it."""
+    if row is None or host not in _HOST_CLIENTS or "entry_sha256" not in row:
+        return False
+    accepted = {row["entry_sha256"]}
+    if "previous" in row:
+        # An interrupted apply leaves the earlier entry, or none when it was the first install.
+        if "previous_entry_sha256" in row:
+            accepted.add(row["previous_entry_sha256"])
+        elif row["previous"] == row["before"]:
+            accepted.add(None)
+    try:
+        return _entry_removal(host, data, None)[0] in accepted
+    except (ValueError, RecursionError):
+        return False
 
 
 def _undo_changed_entry(row, data, original):
@@ -521,7 +594,7 @@ def _entry_removal(host, data, original):
             config.pop("mcp_servers")
         if config != after:
             raise ValueError("removing the Codex block would change other settings")
-        return _file_hash(block[0].encode()), trimmed.encode()
+        return _codex_fingerprint(block), trimmed.encode()
 
     config = _formats_json(data)
     servers = config.get("mcpServers", {})
@@ -656,10 +729,17 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
             path = paths[host][0]
         root = codex_home if host == "codex" else home
         before = _formats_read(path, root)
+        if before is not None:
+            info = path.lstat()
+            _one_link(path, info.st_nlink)
+            _writable(path, stat.S_IMODE(info.st_mode))
         recorded = owned.get(path)
         digest = hashlib.sha256(before).hexdigest() if before is not None else None
         pending = recorded is not None and "previous" in recorded
-        if recorded is not None and digest != recorded["after"] and not (pending and digest == recorded["previous"]):
+        exact = recorded is None or digest == recorded["after"] or pending and digest == recorded["previous"]
+        # Hosts rewrite their own config (Claude Code saves its state in ~/.claude.json). That is fine while
+        # our entry is exactly as recorded.
+        if not exact and not _entry_matches(recorded, host, before):
             raise ValueError(f"receipt-owned configuration changed: {path}. Inspect it before setup.")
         args = ["-I", "-m", "agent_huddle", "mcp", "--host", host]
         if host == "cursor":
@@ -680,8 +760,14 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
                     head += ("--trust",)
                     entry["trust"] = True
                 command = (*head, "agent-huddle", str(python), "--", *args)
-        after = (_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
-        if pending and hashlib.sha256(after).hexdigest() != recorded["after"]:
+            # A .cmd or .bat client runs through cmd.exe, which does not follow the quoting subprocess uses.
+            if (Path(command[0]).suffix.lower() in (".bat", ".cmd")
+                    and any(re.search(r'["%!^&|<>\r\n]', part) for part in command)):
+                raise ValueError(f"{host}: {command[0]} is a batch file, and cmd.exe would misread a character in "
+                                 f"{python}. Install under a path without \" % ! ^ & | < >, or register by hand.")
+        after =(_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
+        if pending and (hashlib.sha256(after).hexdigest() != recorded["after"] if exact
+                        else _entry_removal(host, after, None)[0] != recorded["entry_sha256"]):
             raise ValueError(f"setup was interrupted for {path}. Repeat with the same settings to finish it.")
         if command and after != before and not binary:
             notes.append(f"{host}: {client} CLI unavailable. After installing it, review and run {shlex.join(command)}.")
@@ -722,7 +808,36 @@ def _check_entry(path, *, project=False):
     return servers.get("agent-huddle")
 
 
-def _shadow_files(workspace, names):
+def _claude_local_scope(home, directories):
+    """Claude Code keeps local-scope servers in ~/.claude.json under projects[<directory>]. They win over user
+    and project scope. An unreadable file cannot prove the name is absent."""
+    path = home / ".claude.json"
+    try:
+        _setup_path(path)
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError("configuration is not a regular file")
+        except FileNotFoundError:
+            return [], []
+        projects = _formats_json(path.read_bytes()).get("projects", {})
+        if not isinstance(projects, dict):
+            raise ValueError("invalid projects object")
+        found = []
+        for directory in directories:
+            # Claude Code on Windows may spell the key with forward slashes.
+            for key in dict.fromkeys((str(directory), directory.as_posix())):
+                scope = projects.get(key, {})
+                servers = scope.get("mcpServers", {}) if isinstance(scope, dict) else None
+                if not isinstance(servers, dict) or not isinstance(servers.get("agent-huddle", {}), dict):
+                    raise ValueError("invalid local-scope server table")
+                if "agent-huddle" in servers:
+                    found.append(f"{path} (Claude Code local scope for {key})")
+        return found, []
+    except (OSError, ValueError, RecursionError):
+        return [], [f"{path} (Claude Code local scope)"]
+
+
+def _shadow_files(workspace, names, home, codex_home):
     workspace, cwd = workspace.resolve(strict=True), Path.cwd().resolve()
     start = cwd if cwd.is_relative_to(workspace) else workspace
     directories = [start, *start.parents]
@@ -731,6 +846,9 @@ def _shadow_files(workspace, names):
     root = next((part for part in directories if (part / ".git").exists()), None)
     if root is None:
         root = next((part for part in directories if (part / ".agent-huddle" / "team.json").is_file()), workspace)
+    directories = directories[:directories.index(root) + 1]
+    user = {os.path.normcase(os.path.realpath(p)) for paths in _user_config_paths(home, codex_home).values()
+            for p in paths}
     shadowed, unexamined = [], []
     for directory in directories:
         for name in dict.fromkeys(names):
@@ -738,6 +856,8 @@ def _shadow_files(workspace, names):
             if not relative:
                 continue
             path = directory / relative
+            if os.path.normcase(os.path.realpath(path)) in user:
+                continue  # The walk reached the home directory, where this is the user's own config.
             try:
                 if path.parent != directory and path.parent.is_symlink():
                     raise ValueError("project config directory is a symlink")
@@ -745,14 +865,19 @@ def _shadow_files(workspace, names):
                     shadowed.append(path)
             except (OSError, ValueError, RecursionError):
                 unexamined.append(path)
-        if directory == root:
-            break
+    if "claude-code" in names:
+        local, uncertain = _claude_local_scope(home, directories)
+        shadowed.extend(local)
+        unexamined.extend(uncertain)
     return shadowed, unexamined
 
 
-def find_shadows(workspace: Path, names: tuple) -> list[Path]:
-    """Project files with an agent-huddle registration. Fail closed when a file could not be inspected."""
-    found, uncertain = _shadow_files(workspace, names)
+def find_shadows(workspace: Path, names: tuple, *, home: Path | None = None, codex_home: Path | None = None) -> list:
+    """Project files and Claude Code local-scope entries with an agent-huddle registration. Fail closed when a
+    file could not be inspected."""
+    home = Path.home() if home is None else Path(home)
+    codex_home = Path(codex_home or os.environ.get("CODEX_HOME") or home / ".codex")
+    found, uncertain = _shadow_files(workspace, names, home, codex_home)
     if uncertain:
         raise ValueError("cannot check project MCP configuration: " + ", ".join(map(str, uncertain)))
     return found
@@ -854,7 +979,7 @@ def _check_user_path(home, codex_home, name):
 
 def check_setup(home: Path, workspace: Path, python: Path, names: tuple, codex_home: Path) -> dict:
     """Read registrations and verify the actual huddle_info call through an exact owner-configured stdio command."""
-    found, uncertain = _shadow_files(workspace, names)
+    found, uncertain = _shadow_files(workspace, names, home, codex_home)
     rows = []
     for name in names:
         row = {"host": name, "verification_level": "none"}
@@ -951,7 +1076,7 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
     paths.add(key)
     if undo:
         result = undo_edits(state, yes=yes, home=home, allowed_paths=paths)
-        return {"operation": "undo", "applied": yes, "ok": not result["kept"], "result": result}
+        return {"operation": "undo", "applied": yes, "ok": result["receipt_found"] and not result["kept"], "result": result}
 
     names = tuple(dict.fromkeys(names)) if names is not None else detected_hosts(home, codex_home)
     for name in names:
@@ -969,14 +1094,28 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
                                       if row["status"] == "verified" else "Registration and approval unverified.")
         return {"operation": "check", "applied": False, **report}
 
-    owned = owned_setup_files(read_receipt(state)["files"], home=home, allowed_paths=paths)
-    shadows, uncertain = _shadow_files(workspace, names)
-    edits, notes = make_plan(home, python, names, codex_home, owned, allow=allow) if names else ([], [])
+    files = read_receipt(state)["files"]
+    found, elsewhere = _receipt_names(files, home, paths)
+    owned = {target: files[name] for target, name in found.items()}
+    shadows, uncertain = _shadow_files(workspace, names, home, codex_home)
+    edits, notes, refused = [], [], set()
+    for name in names:
+        # One host's refusal (a commented settings file, a foreign entry) leaves the other hosts to set up.
+        try:
+            host_edits, host_notes = make_plan(home, python, (name,), codex_home, owned, allow=allow)
+        except (ValueError, OSError) as error:
+            refused.add(name)
+            notes.append(f"{name}: not set up. {error}")
+            continue
+        edits.extend(host_edits)
+        notes.extend(host_notes)
+    notes.extend(map(_elsewhere_note, elsewhere))
     key_action, key_edit = _machine_key(key, owned.get(key), yes)
-    managed = {edit.host for edit in edits} | {row["host"] for row in owned.values()}
+    managed = ({edit.host for edit in edits} | {row["host"] for row in owned.values()}) - refused
     missing = [name for name in names if name not in managed]
+    # A refused host keeps the policy recorded for its earlier registration, if any.
     policy = {name: approval_policy(name, allow) if name in managed else "No managed registration; no approval written."
-              for name in names}
+              for name in names if name not in refused}
     report = {"operation": "apply" if yes else "plan", "applied": yes, "ok": not missing, "unconfigured": missing,
               "edits": [_registration_preview(edit) for edit in edits], "notes": notes, "policy": policy,
               "shadows": list(map(str, shadows)), "unexamined": list(map(str, uncertain)),
