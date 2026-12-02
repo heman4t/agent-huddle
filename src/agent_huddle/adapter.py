@@ -216,14 +216,14 @@ class Adapter:
             raise ProtocolError("this chat has not joined a seat; call huddle_join")
         seat = self._active(chat)
         if seat is None:
-            raise ProtocolError(f"this chat no longer holds its seat (a chat that makes no call for {STALE // 60} "
-                                "minutes may lose it to another); call huddle_join")
+            raise ProtocolError(f"this chat no longer holds its seat (it was left from outside this chat, or taken by "
+                                f"another chat after {STALE // 60} minutes without a call); call huddle_join")
         return seat
 
     def _active(self, chat: _Chat) -> _Seat | None:
         """A call by the chat. If it holds a seat, record that it is active and, while it waits for its lease, try to
-        take it. A seat that another chat has taken over meanwhile is dropped here, with its lease. Returns the seat
-        the chat still holds."""
+        take it. A seat that another chat has taken over meanwhile, or that was left from outside the adapter, is
+        dropped here with its lease. Returns the seat the chat still holds."""
         with self._lock:
             seat = chat.seat
             entry = None if seat is None else self._leases.get(seat.lease_file)

@@ -754,7 +754,11 @@ def main() -> int:
               "seat_ownership": "cooperative",
               "network_service": False,
               "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
-                                              "transports": ["stdio", "streamable-http-loopback"]}}, "executes_messages": False, "background_wake_verified": False})
+                                              "transports": ["stdio", "streamable-http-loopback"]},
+                                      # The adapter a host starts for its chats: the standard library serves it.
+                                      "mcp_adapter": {"extra": None, "command": "agent-huddle mcp",
+                                                      "transports": ["stdio"]}},
+              "executes_messages": False, "background_wake_verified": False})
         return 0
     if args.command == "doctor":
         from .diagnostics import doctor

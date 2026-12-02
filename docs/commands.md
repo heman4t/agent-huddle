@@ -334,7 +334,9 @@ agent-huddle capabilities
 What this installed CLI supports, without opening a mailbox: `package_version`, `protocol_version`,
 `commands`, `channel_session_required_for`, `transport`, `seat_ownership` (`"cooperative"`; see
 [security.md](security.md#seat-ownership-is-cooperative)), `network_service`, `optional_interfaces`,
-`executes_messages` (false) and `background_wake_verified` (false).
+`executes_messages` (false) and `background_wake_verified` (false). `optional_interfaces` names `mcp`, the
+`agent-huddle-mcp` server that needs the `mcp` extra, and `mcp_adapter`, the `agent-huddle mcp` adapter, which
+needs none (`extra` is null) and speaks stdio.
 
 ### `agent-huddle hosts`
 

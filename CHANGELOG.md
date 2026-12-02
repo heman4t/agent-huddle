@@ -10,33 +10,34 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
 - `agent-huddle mcp --host HOST [--workspace PATH]`: an MCP adapter that needs only the standard library, for an
   agent host to start for its chats. A chat joins with `huddle_join` and no session ID from the owner. The
   adapter finds the project from the folders the host's MCP client lists as its roots (asked for once the client
-  has started, and again when it says they changed; never taken from a tool call), else from the host's
-  workspace folder; the role from `--host` or the team's alias for it; and the chat's seat key from the host's
-  chat ID (Codex `_meta.threadId`, Claude Code `CLAUDE_CODE_SESSION_ID`) or else a random key. The key is an
-  HMAC under a machine secret that the first join creates (`machine.key` in `~/.config/agent-huddle/`,
-  `%LOCALAPPDATA%\agent-huddle\` on Windows); adapters that start together, or after one that died while
-  creating it, use one key, and no tool shows it. While the chat runs, a lock file in the mailbox's `leases/`
-  folder holds its seat; the adapter lets it go and exits when stdin closes, on SIGTERM, and on SIGINT, which
-  Claude Code sends before it kills the adapter 500 ms later. In the same transaction as the seat, the adapter
-  records which chat holds it: the chat's key, its role and host, a fingerprint of this machine (an HMAC under
-  the machine key, never the key) and when it last made a call; every tool call by the chat renews that time.
-  Another chat takes a held seat only when that record exists and names its own machine, role, project and seat,
-  and either the holder's process has ended (the seat moves at once) or
-  the holder has made no call for 10 minutes, as Codex keeps the process of a closed thread running. In the second
-  case the new holder takes the lock once the old process lets it go, and `huddle_info` shows `"lease":
-  "waiting"` until then. A `huddle_join` without a channel counts such a seat as vacant when it picks one. A seat
-  with no record, which is every seat joined from the CLI whatever its session looks like, is never taken over;
-  nor is the seat of a chat that made a call in the last 10 minutes. The record goes with the seat when it is
-  left; a seat left from the CLI frees its lock at the chat's next call. The same chat starting again waits up to
-  5 seconds for its old process to end. On Windows, which frees a dead process's lock only after a while, a
-  takeover waits up to 3 seconds for it. A chat stays with the first project and mailbox it finds, whether by
-  `huddle_info`, `huddle_channels` or `huddle_join`, for the life of the adapter process; a look before the join
-  creates no machine key. A mailbox folder reached under another spelling (letter case on a case-insensitive
-  disk) is the same mailbox. With `--host codex`, a call that writes (`huddle_join`, `huddle_leave`,
-  `huddle_send`, `huddle_ack`, `huddle_withdraw`) and carries no `_meta.threadId` is refused, as one Codex
-  process may serve several chats; `huddle_info` says so in `identity_problem`. Its tools are `huddle_info`,
-  `huddle_join`, `huddle_leave`, `huddle_send`, `huddle_withdraw`, `huddle_inbox`, `huddle_read`, `huddle_ack`,
-  `huddle_wait` (up to 45 seconds) and `huddle_channels`. `agent-huddle-mcp` is unchanged.
+  has started, and again when it says they changed; never taken from a tool call), else from the host's workspace
+  folder; the role from `--host` or the team's alias for it; and the chat's seat key from the host's chat ID
+  (Codex `_meta.threadId`, Claude Code `CLAUDE_CODE_SESSION_ID`) or else a random key. The key is an HMAC under a
+  machine secret that the first join creates (`machine.key` in `~/.config/agent-huddle/`,
+  `%LOCALAPPDATA%\agent-huddle\` on Windows); adapters that start together, or after one that died while creating
+  it, use one key, and no tool shows it. While the chat runs, a lock file in the mailbox's `leases/` folder holds
+  its seat; the adapter lets it go and exits when stdin closes, on SIGTERM, and on SIGINT, which Claude Code
+  sends before it kills the adapter 500 ms later. In the same transaction as the seat, the adapter records which
+  chat holds it: the chat's key, its role and host, a fingerprint of this machine (an HMAC under the machine key,
+  never the key) and when it last made a call; every tool call by the chat renews that time. Another chat takes a
+  held seat only when that record exists and names this machine and the taker's role, project and seat, and
+  either the holder's process has ended (the seat moves at once) or the holder has made no call for 10 minutes,
+  as Codex keeps the process of a closed thread running. In the second case the new holder takes the lock once
+  the old process lets it go, and `huddle_info` shows `"lease": "waiting"` until then. A `huddle_join` without a
+  channel counts such a seat as vacant when it picks one. A seat with no record, which is every seat joined from
+  the CLI whatever its session looks like, is never taken over; nor is the seat of a chat that made a call in the
+  last 10 minutes. The record goes with the seat when it is left; a seat left from the CLI frees its lock at the
+  chat's next call. The same chat starting again waits up to 5 seconds for its old process to end. On Windows,
+  which frees a dead process's lock only after a while, a takeover waits up to 3 seconds for it. A chat stays
+  with the first project and mailbox it finds, whether by `huddle_info`, `huddle_channels` or `huddle_join`, for
+  the life of the adapter process; a look before the join creates no machine key. A mailbox folder reached under
+  another spelling (letter case on a case-insensitive disk) is the same mailbox. With `--host codex`, a call that
+  writes (`huddle_join`, `huddle_leave`, `huddle_send`, `huddle_ack`, `huddle_withdraw`) and carries no
+  `_meta.threadId` is refused, as one Codex process may serve several chats; `huddle_info` says so in
+  `identity_problem`. Its tools are `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`,
+  `huddle_withdraw`, `huddle_inbox`, `huddle_read`, `huddle_ack`, `huddle_wait` (up to 45 seconds) and
+  `huddle_channels`. `capabilities` lists the adapter in `optional_interfaces` as `mcp_adapter`.
+  `agent-huddle-mcp` is unchanged.
 - `send` and the MCP `huddle_send` report `recipient_seat`: `held` when a chat holds the recipient's seat,
   `vacant` when none does, `not_a_seat` for a base agent. A sender can tell "nobody is there" from "not read
   yet". The other fields are unchanged.

@@ -34,8 +34,10 @@ it exists while someone uses it. In each channel every base agent has one **seat
 `claude-release`, `codex-release`.
 
 - A seat has at most one holder, a session. Joining a held seat is refused; there is no take-over. The one
-  exception is the MCP adapter ([`agent-huddle mcp`](commands.md#agent-huddle-mcp)), for seats it recorded as
-  its own.
+  exception is the MCP adapter ([`agent-huddle mcp`](commands.md#agent-huddle-mcp)): a seat that one of its chats
+  joined, as its record in the mailbox shows, passes to another chat of the same role on the same machine once
+  the holder's process has ended or the holder has made no call for 10 minutes. A seat joined from the CLI never
+  does.
 - A session holds at most one seat per project. To move, leave first.
 - Messages are sent seat to seat inside one channel; a reply stays in the channel of the message it answers.
 - A seat receives mail before anyone has joined it, and keeps it after its holder leaves.
