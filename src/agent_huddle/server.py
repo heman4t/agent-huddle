@@ -1,4 +1,4 @@
-"""The v1 pairing and authenticated hello endpoints for one fixed hub address."""
+"""The v1 pairing and machine-authenticated endpoints for one fixed hub address."""
 from __future__ import annotations
 
 import errno
@@ -12,6 +12,7 @@ import threading
 
 from . import __version__, pairing, tlspin
 from .netapi import MAX_FRAME, PairRateLimiter, WireError, _json_request, pair_v1
+from .netseats import join_v1
 
 
 _BIND_NETWORKS = tuple(map(ipaddress.ip_network, (
@@ -145,6 +146,9 @@ class _Request(BaseHTTPRequestHandler):
                                  limiter=self.server.limits.pairing)
             elif self.path == "/v1/hello":
                 result = self._hello()
+            elif self.path == "/v1/join":
+                result = join_v1(self._read_body(), credential=self._bearer(), peer_ip=self.client_address[0],
+                                 store=self.server.store)
             else:
                 raise WireError(404, "unknown operation")
         except WireError as error:
@@ -152,15 +156,17 @@ class _Request(BaseHTTPRequestHandler):
             return
         self._reply(200, result)
 
-    def _hello(self):
-        body = self._read_body()
+    def _bearer(self):
         headers = self.headers.get_all("Authorization", [])
-        credential = None
         if len(headers) == 1:
             scheme, _, token = headers[0].partition(" ")
             if scheme.lower() == "bearer":
-                credential = token.lstrip(" ")
-        principal = self.server.store.authenticate(credential, peer_ip=self.client_address[0])
+                return token.lstrip(" ")
+        return None
+
+    def _hello(self):
+        body = self._read_body()
+        principal = self.server.store.authenticate(self._bearer(), peer_ip=self.client_address[0])
         if _json_request(body) != {}:
             raise WireError(400, "hello requires an empty object")
         grant = {key: principal[key] for key in ("roles", "channels", "aliases", "default_channel", "send_allowed")}

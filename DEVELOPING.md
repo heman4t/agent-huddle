@@ -28,7 +28,8 @@ built distributions.
 | `src/agent_huddle/wake.py` | The opt-in Claude Code wake: one fixed, body-free notice to the chat's own inbox socket, auth line first, with a cooldown. |
 | `src/agent_huddle/pairing.py` | Network pairing: the invite code and how a typed code is read and shown, the version 1 pairing proofs, their encodings and the short key, and the join line (`ah1:` addresses, code and optional pin). |
 | `src/agent_huddle/tlspin.py` | The hub's TLS identity: its Ed25519 key and self-signed certificate (RFC 8032 and RFC 8410, the only crypto written here), and the TLS 1.3 server, pinned-client and pairing contexts. |
-| `src/agent_huddle/netcli.py`, `server.py` | The foreground hub, owner commands, and HTTP handlers for pairing and authenticated status. |
+| `src/agent_huddle/netcli.py`, `server.py` | The foreground hub, owner commands, and HTTP handlers for pairing, status and seat claims. |
+| `src/agent_huddle/netseats.py` | Grant-scoped seat selection and lease ownership for remote machines. |
 | `src/agent_huddle/netapi.py`, `grants.py` | Request validation, pairing rate limits, invite redemption, machine authentication and project-scoped revocation. |
 | `src/agent_huddle/remote.py`, `clientconf.py` | The pairing client, pinned reconnects, private per-hub credentials and public workspace bindings. |
 | `bootstrap.py` | Verified install, the workspace launcher (`LAUNCHER`) and the project skill (`BOUND_SKILL`). |
@@ -53,8 +54,26 @@ show the original expiry after a retry. If the response is lost, delivery is unk
 message with the same ID.
 To compare lifetimes on retry, the mailbox checks `created_at + ttl` against the expiry stored in SQLite.
 Very close fractional lifetimes can round to the same timestamp.
-The foreground hub currently serves `/v1/pair` and `/v1/hello`. Exposing `/v1/send` over that listener
-still requires binding an authenticated machine to a channel seat in the mailbox transaction.
+The foreground hub serves `/v1/pair`, `/v1/hello` and `/v1/join`. The HTTP handler for `/v1/send` still
+needs to verify the machine's send permission and current seat in the mailbox write transaction.
+
+## Remote seat claims
+
+A paired client sends a JSON object to `POST /v1/join` on a pinned TLS connection. It supplies its bearer,
+`X-Huddle-Protocol: 1` and the content type `application/json`. The body contains a granted base `role` and
+the adapter's private chat `key`. The key starts with `m1-` followed by 26 uppercase Base32 characters.
+Optional `channel` selects an explicit channel. Optional `routes` contains distinct channel names computed
+from the client's local brief. Each requested channel must fall within the grant.
+
+The public receipt contains `project`, `agent`, `channel`, `identity`, `status` and `selection`. Rejoining
+with the same machine and key renews the lease. A different key on the same machine can take over the same
+role's seat after 600 seconds of inactivity. Its receipt also includes `previous_holder_idle_seconds`.
+Malformed requests receive 400, refused credentials 401, grants that exclude the role or channel 403,
+and occupied or ambiguous seats 409.
+
+The hub reads the current grant and writes the seat and lease in one SQLite transaction. Revocation first
+invalidates the credential, then removes the matching machine's seats. If cleanup is interrupted, a retry,
+hub startup or an authorized join can finish it. Mail stays in the mailbox for the next seat holder.
 
 ## Pairing contract for `POST /v1/pair` (version 1)
 

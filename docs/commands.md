@@ -440,8 +440,8 @@ The first JSON line reports the advertised endpoint once all listeners are ready
 
 The hub keeps its certificate and private key in `hub/cert.pem` and `hub/key.pem` under the mailbox root.
 It saves a changed address or port in `hub/listen.json` after binding succeeds. The next start and the next
-invite reuse that endpoint. The listener handles pairing through `POST /v1/pair` and authenticated status
-through `POST /v1/hello`.
+invite reuse that endpoint. The listener handles pairing through `POST /v1/pair`, authenticated status
+through `POST /v1/hello`, and remote channel-seat claims through `POST /v1/join`.
 An interrupted first start can leave only one identity file. For an established hub, restore its matching
 certificate and key from backup. If you have confirmed this hub was never used, move the leftover aside
 before starting again. The command preserves the existing file.
@@ -490,7 +490,8 @@ To bind a checkout later using the saved credential, run `remote bind HUB_ID` in
 From a remotely bound checkout, run `remote status` to reconnect using the saved certificate and read the
 current project and permissions. Outside the checkout, supply the hub ID printed by `remote join`.
 On the hub, `remote revoke NAME` removes the paired machine's grant. Use its ID from `remote list` if the
-name appears more than once. Its next authenticated status request is refused.
+name appears more than once. Revocation releases that machine's channel seats and refuses its next
+authenticated request. Mail addressed to those seats remains available to their next holders.
 
 On the joining machine, `remote forget HUB_ID` removes that hub's private credential offline. It returns
 `forgotten: false` if the record is already absent. Existing workspace bindings keep their hub and project.

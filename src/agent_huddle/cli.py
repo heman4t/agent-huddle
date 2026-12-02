@@ -781,7 +781,7 @@ def main() -> int:
               "channel_session_required_for": ["send", "ack", "withdraw"], "transport": "local-sqlite",
               # Any process of the same OS account can read the store, so a session is a label, not a secret.
               "seat_ownership": "cooperative",
-              "network_service": True, "network_operations": ["pair", "hello"],
+              "network_service": True, "network_operations": ["pair", "hello", "join"],
               "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
                                               "transports": ["stdio", "streamable-http-loopback"]},
                                       # The adapter a host starts for its chats: the standard library serves it.

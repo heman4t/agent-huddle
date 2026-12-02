@@ -1,0 +1,96 @@
+"""Grant-scoped, machine-bound channel seat claims for the foreground hub."""
+from __future__ import annotations
+
+import re
+import time
+
+from .channels import CHANNEL, ProtocolError
+from .cli import ID_PATTERN, load_configuration
+from .netapi import WireError, _json_request
+from .team import claim_channel
+
+
+_CHAT_KEY = re.compile(r"m1-[A-Z2-7]{26}")
+_LEASE_SECONDS = 600
+
+
+def _join_fields(raw):
+    fields = _json_request(raw)
+    if (not isinstance(fields, dict) or not {"role", "key"} <= fields.keys()
+            or fields.keys() - {"role", "key", "channel", "routes"}):
+        raise WireError(400, "join requires a role and chat key with optional channel and routes")
+    role, key = fields["role"], fields["key"]
+    if not isinstance(role, str) or not ID_PATTERN.fullmatch(role):
+        raise WireError(400, "invalid join role")
+    if not isinstance(key, str) or not _CHAT_KEY.fullmatch(key):
+        raise WireError(400, "invalid chat key")
+    channel = fields.get("channel")
+    if "channel" in fields and (not isinstance(channel, str) or not CHANNEL.fullmatch(channel)):
+        raise WireError(400, "invalid join channel")
+    routes = fields.get("routes", [])
+    if (not isinstance(routes, list) or any(not isinstance(item, str) or not CHANNEL.fullmatch(item) for item in routes)
+            or len(routes) != len(set(routes))):
+        raise WireError(400, "routes must contain unique channel names")
+    return role, key, channel, routes
+
+
+def join_v1(raw: bytes, *, credential, peer_ip, store):
+    """Authenticate the real transport peer and commit its seat and lease together before replying."""
+    with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
+        role, key, channel, matched = _join_fields(raw)
+        project, machine = grant["project"], grant["machine_id"]
+        routes = load_configuration(store.path.parent)
+        if role not in grant["roles"] or role not in routes.get(project, ()):
+            raise WireError(403, "role outside current grant or project roster")
+        allowed = None if grant["channels"] is None else frozenset(grant["channels"])
+        if allowed is not None and (channel is not None and channel not in allowed or not allowed.issuperset(matched)):
+            raise WireError(403, "channel outside machine grant")
+        session = f"r.{machine}.{key}"
+        now = time.time()
+        idle_seconds = None
+
+        def last_renewal(identity):
+            row = db.execute(
+                "SELECT r.renewed_at FROM remote_seats r JOIN seats s "
+                "ON s.project=r.project AND s.identity=r.identity AND s.session=r.session "
+                "WHERE r.project=? AND r.identity=? AND r.machine_id=? AND r.role=?",
+                (project, identity, machine, role)).fetchone()
+            return row[0] if row else None
+
+        def reclaimable(_db, _project, _role, identity):
+            renewed = last_renewal(identity)
+            return renewed is not None and renewed <= now - _LEASE_SECONDS
+
+        def check_holder(_db, _project, _role, identity, holder, requested, _on_rollback):
+            nonlocal idle_seconds
+            if holder is None:
+                return
+            renewed = last_renewal(identity)
+            if renewed is None:
+                raise WireError(409, "channel seat belongs to another holder")
+            if holder == requested:
+                return
+            if renewed > now - _LEASE_SECONDS:
+                raise WireError(409, "channel seat has an active lease")
+            db.execute("DELETE FROM seats WHERE project=? AND identity=? AND session=?", (project, identity, holder))
+            idle_seconds = max(0, int(now - renewed))
+
+        try:
+            result = claim_channel(db, routes=routes, project=project, role=role, session=session, channel=channel,
+                                   allowed_channels=allowed, default_channel=grant["default_channel"],
+                                   best=[(name, None) for name in matched], found={"status": "absent"},
+                                   lease_claim=check_holder, reclaimable=reclaimable)
+        except ProtocolError:
+            # Local selection diagnostics can include a held identity or candidate; only public wire errors travel.
+            raise WireError(409, "channel seat unavailable or ambiguous; select an authorized channel") from None
+
+        receipt = {field: result[field] for field in ("project", "agent", "channel", "identity", "status", "selection")}
+        if any(key in value or credential in value for value in receipt.values()):
+            raise WireError(400, "a public seat identifier conflicts with a private value")
+        if idle_seconds is not None:
+            receipt.update(selection="takeover", previous_holder_idle_seconds=idle_seconds)
+        db.execute("INSERT INTO remote_seats(project, identity, machine_id, role, session, renewed_at) VALUES(?,?,?,?,?,?) "
+                   "ON CONFLICT(project, identity) DO UPDATE SET machine_id=excluded.machine_id, "
+                   "role=excluded.role, session=excluded.session, renewed_at=excluded.renewed_at",
+                   (project, result["identity"], machine, role, session, now))
+    return receipt

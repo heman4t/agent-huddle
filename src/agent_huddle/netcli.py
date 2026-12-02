@@ -142,7 +142,7 @@ def _serve(args, hub, store):
             servers.append(stack.enter_context(listener))
         if previous != (host, port):
             _save_endpoint(hub, (host, port))
-        emit({"status": "serving", "endpoint": address, "operations": ["pair", "hello"]})
+        emit({"status": "serving", "endpoint": address, "operations": ["pair", "hello", "join"]})
         _serve_requests(servers)
 
 
