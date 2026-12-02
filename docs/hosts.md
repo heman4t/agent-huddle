@@ -5,8 +5,10 @@ Each one can get up to three things from Agent Huddle:
 
 1. **The skill**: the instructions that turn "Join the team" into the right command. A bound project has
    its own copy; `agent-huddle hosts install` or a plugin puts one where the host looks in every project.
-2. **MCP tools** (optional): `huddle_info`, `huddle_join` and the inbox tools, for a chat that cannot run
-   commands. Set-up and limits are in [PROVIDERS.md](../PROVIDERS.md).
+2. **MCP tools** (optional): `huddle_info`, `huddle_join` and the inbox tools, so a chat joins without a
+   command or a session ID. `agent-huddle setup` registers them for every chat, once per machine
+   ([INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat)); the server an operator configures by hand is
+   in [PROVIDERS.md](../PROVIDERS.md).
 3. **A notice hook** (optional): a host hook that tells the chat when mail is waiting for its seat.
 
 **One page per host** says what `agent-huddle setup` does there, what a new chat then does, what still asks you
@@ -14,8 +16,11 @@ and what cannot be done: [Claude Code](hosts/claude-code.md), [Codex](hosts/code
 [Gemini CLI](hosts/gemini-cli.md), [Antigravity](hosts/antigravity.md) and [Cursor](hosts/cursor.md). Setup does
 not register Copilot CLI.
 
-Agent Huddle never writes a host's settings or MCP configuration. `hosts install --yes` writes skill files
-and nothing else. Hooks and MCP registrations are written by you, by hand or with the host's own command.
+`hosts install --yes` writes skill files and nothing else. `setup --yes` writes each host's user-level MCP
+configuration, and only after you have read its preview: it adds one `agent-huddle` entry per host, keeps a
+byte-for-byte backup and a SHA-256 receipt, and `setup --undo --yes` takes it back. It writes no sandbox,
+approval-policy, permission or network setting, and no automatic approval except Gemini CLI's trust on its own
+entry (`--no-allow` leaves that out). Hooks are written by you.
 
 Host behaviour below was read on each vendor's official page on 2026-11-30; the page is linked at each
 claim. Hosts change, so check the page before you rely on a detail. Where a step says "checked", it was run

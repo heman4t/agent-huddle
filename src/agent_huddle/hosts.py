@@ -110,7 +110,8 @@ sending messages.
 Nothing wakes this chat when mail arrives. If the owner wants a one-line notice before each prompt,
 the hook recipes (`notices --text --cooldown`) are at
 https://github.com/heman4t/agent-huddle/blob/main/docs/hosts.md; adding one is the owner's step.
-Do not edit host settings, register an MCP server or install a background service as a side effect.
+Do not edit host settings, register an MCP server or install a background service as a side effect,
+and never run `agent-huddle setup` on your own. The owner may run it to register the MCP tools.
 """
 # Bytes read from an existing SKILL.md: the longest text any release installed, plus one. A longer file matches no
 # receipt and is not ours unchanged, so it is never read whole. A release that shortens SKILL keeps the old length.

@@ -1805,6 +1805,16 @@ class HostsTests(unittest.TestCase):
                 with self.subTest(text=name, wrong=wrong):
                     self.assertNotIn(wrong, text)
 
+    def test_the_skill_and_the_agent_guide_leave_setup_to_the_owner(self):
+        # setup --yes writes every host's MCP configuration: an agent never runs it on its own, the owner may.
+        texts = {"hosts.SKILL": hosts.SKILL.decode("utf-8"), "AGENTS.md": (ROOT / "AGENTS.md").read_text(encoding="utf-8")}
+        for name, text in texts.items():
+            text = " ".join(text.split())
+            for needed in ("register an MCP server", "never run `agent-huddle setup` on your own",
+                           "The owner may run it"):
+                with self.subTest(text=name, needed=needed):
+                    self.assertIn(needed, text)
+
     def test_install_guide_is_where_the_skill_points_and_pipes_no_download_into_a_shell(self):
         self.assertIn(b"https://github.com/heman4t/agent-huddle/blob/main/INSTALL.md", hosts.SKILL)
         guide = (ROOT / "INSTALL.md").read_text(encoding="utf-8")

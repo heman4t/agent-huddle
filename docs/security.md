@@ -72,10 +72,14 @@ compaction. The decision is revisited when any of these happens:
 - sessions of parallel lanes or sub-agents start holding seats;
 - chats bind through MCP, where the adapter process could hold a seat key the chat never sees.
 
-## What is never written
+## What it writes
 
-Agent Huddle never writes host settings, MCP configuration, hooks, shell profiles, credentials or anything
-outside the paths below. It starts no background process and opens no network connection.
+Agent Huddle writes only the paths below. It never writes hooks, shell profiles or credentials, starts no
+background process and opens no network connection. A host's configuration changes only when you run
+`agent-huddle setup --yes` after reading its preview: it adds the user-level MCP entries that
+[INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat) lists, with byte-for-byte backups, a SHA-256
+receipt and `setup --undo`. It writes no sandbox, approval-policy, permission or network setting, and no
+automatic approval except Gemini CLI's trust on its own entry.
 
 | Command | Writes |
 | --- | --- |
@@ -84,9 +88,12 @@ outside the paths below. It starts no background process and opens no network co
 | `team-bind` | `.agent-huddle/team.json` in the workspace it binds, once; it never overwrites a binding. |
 | `prompt --out`, `backup --out` | The file or new snapshot folder you name. |
 | `hosts install` / `uninstall` | Only the `agent-huddle` skill folder in the user-level skill folders it lists, and only when you run it. `hosts plan` writes nothing. |
+| `setup --yes` | The `agent-huddle` entry in each host's user-level MCP file, the machine key if there is none, and the receipt and backups in its state folder (`~/.local/state/agent-huddle/setup/`, or under `$XDG_STATE_HOME`; `%LOCALAPPDATA%\agent-huddle\setup\` on Windows). `setup` without `--yes`, and `setup --check`, write nothing. `setup --undo --yes` restores or removes by the receipt. |
+| `agent-huddle mcp` | Nothing before a chat's first `huddle_join`, which creates the machine key if there is none. Then the mailbox root, with a lock file per held seat in its `leases/` folder. |
 
-Registering the MCP adapter in a host, adding a hook, or granting a sandbox permission is always a change you
-make yourself; the guides show the commands so you can review them first.
+Adding a hook or granting a sandbox permission is always a change you make yourself, and so is registering the
+MCP adapter: with `setup --yes` after its preview, or by hand. The guides show the commands so you can review
+them first.
 
 ## The optional MCP adapter
 

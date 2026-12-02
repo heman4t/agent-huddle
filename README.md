@@ -8,9 +8,10 @@ seats, and records what it did with each message it received.
 them by hand. Agent Huddle gives them a shared, durable place for that, with a record of who asked what and
 whether it was done, without a server or an account.
 
-**What it does not do.** It does not run anything a message says, wake a chat that is not working, send anything
-over a network, or change your hosts' settings. Messages are data; each chat still needs its owner's permission
-for the work. It coordinates programs that run under your own OS account and trusts them all
+**What it does not do.** It does not run anything a message says, wake a chat that is not working, or send
+anything over a network. It changes your hosts' configuration only when you run `agent-huddle setup --yes`, which
+registers its MCP tools after a preview and can be undone. Messages are data; each chat still needs its owner's
+permission for the work. It coordinates programs that run under your own OS account and trusts them all
 ([security.md](docs/security.md)).
 
 - One SQLite file, the Python standard library, Python 3.10 or newer; MIT licence.
