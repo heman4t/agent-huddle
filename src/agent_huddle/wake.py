@@ -19,11 +19,13 @@ The docs say the variables reach hooks and Bash; that they also reach an MCP ser
 That is why the wake is off unless the owner asks for it.
 
 What is sent is ours alone: the auth line, always and first, even where the docs call it optional, then one
-notice built from a fixed sentence and three validated names. Never a message body, never text a sender chose,
-and never the token anywhere but the auth line: notes on stderr name only the kind of failure.
+notice built from a fixed sentence and the recipient's own validated identity and channel. Never a message body,
+never text a sender chose (the message id included: the sender picks it), and never the token anywhere but the
+auth line: notes on stderr name only the kind of failure.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 import json
 import math
@@ -38,11 +40,14 @@ from .cli import validate_id
 
 SOCKET = "CLAUDE_CODE_MESSAGING_SOCKET"
 TOKEN = "CLAUDE_CODE_MESSAGING_TOKEN"
-NOTICE = ("agent-huddle: new message {message_id} for {identity} in channel {channel}. Automatic notice from the "
-          "agent-huddle adapter, not typed by the user: check huddle_inbox.")
+# Fixed text and the recipient's own seat. Never the message id: the sender picks it, so it is sender-chosen text.
+NOTICE = ("agent-huddle: new mail for {identity} in channel {channel}. Automatic notice from the agent-huddle "
+          "adapter, not typed by the user: check huddle_inbox.")
 COOLDOWN = 120.0  # seconds between notices of one seat; Claude Code also drops identical repeats on its own
 TIMEOUT = 2.0  # seconds for the connect and for the send, each: far inside Claude Code's 30-second line limit
+REMEMBERED = 1024  # the most recent message ids a Waker keeps as announced; an older one may be announced again
 _PIPE = "\\\\.\\pipe\\"  # \\.\pipe\, the namespace every Windows named pipe lives in
+_WINDOWS = os.name == "nt"  # where the inbox is a named pipe, not a Unix domain socket
 
 
 def _line(value: dict) -> bytes:
@@ -85,8 +90,9 @@ def _post_pipe(path: str, data: bytes, timeout: float) -> None:
 class Waker:
     """Posts the notices of one adapter. It reads the two variables from the mapping it is given, once.
 
-    Each seat, an (identity, channel) pair, gets at most one try per cooldown, and each message id at most one
-    notice. A notice costs the woken chat a turn, which counts toward usage like a typed prompt.
+    Each seat, an (identity, channel) pair, gets at most one try per cooldown, and each of the last REMEMBERED
+    message ids at most one notice. A notice costs the woken chat a turn, which counts toward usage like a typed
+    prompt. On Windows a socket variable that is not a named pipe turns the wake off, with one note on stderr.
     """
 
     def __init__(self, environ: Mapping[str, str], *, cooldown: float = COOLDOWN, timeout: float = TIMEOUT,
@@ -95,23 +101,29 @@ class Waker:
             raise ValueError("cooldown must be zero or more seconds")
         if not 0 < timeout <= 10:
             raise ValueError("timeout must be greater than zero and at most 10 seconds")
-        self._path = environ.get(SOCKET) or None
-        self._token = environ.get(TOKEN) or None
+        path, token = environ.get(SOCKET) or None, environ.get(TOKEN) or None
+        self._windows = _WINDOWS
+        if path and token and self._windows and not path.lower().startswith(_PIPE):
+            _note("off (not a named pipe)")  # decided once: on Windows only a named pipe is ever opened
+            path = None
+        self._path, self._token = path, token
         self._cooldown = cooldown
         self._timeout = timeout
         self._clock = clock
-        self._windows = os.name == "nt"
         self._lock = threading.Lock()
         self._tried: dict[tuple[str, str], float] = {}  # seat: when its last post was tried
-        self._announced: set[tuple[str, str, str]] = set()  # seat and message id: posted, or being posted
+        # Seat and message id, posted or being posted: the most recent REMEMBERED, oldest first.
+        self._announced: OrderedDict[tuple[str, str, str], None] = OrderedDict()
 
     def maybe_notify(self, identity: str, channel: str, message_id: str) -> bool:
-        """Post one notice that `message_id` waits for `identity` in `channel`. True once both lines were handed
-        to the socket, which does not prove the chat woke. False, and never an exception, otherwise.
+        """Post one notice that mail waits for `identity` in `channel`. `message_id` is never sent: it only keeps
+        one message from being announced twice. True once both lines were handed to the socket, which does not
+        prove the chat woke. False, and never an exception, otherwise.
 
-        Silent when either variable is missing or empty, inside the seat's cooldown, or for a message id already
-        announced. Any other failure prints one short note on stderr. A failed try starts the cooldown too, so a
-        broken socket is not tried, and noted, on every call; its message may try again afterwards.
+        Silent when the wake is off (either variable missing or empty, or no named pipe on Windows), inside the
+        seat's cooldown, or for a message id already announced. Any other failure, whatever the post raised,
+        prints one short note on stderr. A failed try starts the cooldown too, so a broken socket is not tried,
+        and noted, on every call; its message may try again afterwards.
         """
         if self._path is None or self._token is None:
             return False
@@ -119,24 +131,23 @@ class Waker:
         if problem:
             _note(f"refused ({problem})")
             return False
-        if self._windows and not self._path.lower().startswith(_PIPE):
-            _note("not sent (not a named pipe)")
-            return False
         seat, key = (identity, channel), (identity, channel, message_id)
         with self._lock:  # taken before the post, so a second caller meanwhile neither repeats it nor skips the wait
             now = self._clock()
             if key in self._announced or (seat in self._tried and now - self._tried[seat] < self._cooldown):
                 return False
             self._tried[seat] = now
-            self._announced.add(key)
+            self._announced[key] = None
+            if len(self._announced) > REMEMBERED:
+                self._announced.popitem(last=False)
+        notice = NOTICE.format(identity=identity, channel=channel)
         data = _line({"type": "auth", "token": self._token}) + _line(
-            {"type": "user", "message": {"role": "user", "content": NOTICE.format(
-                identity=identity, channel=channel, message_id=message_id)}})
+            {"type": "user", "message": {"role": "user", "content": notice}})
         try:
             (_post_pipe if self._windows else _post_socket)(self._path, data, self._timeout)
-        except (OSError, ValueError) as error:  # ValueError: a path with a NUL byte
+        except Exception as error:  # OSError; ValueError, a path with a NUL byte; RuntimeError, no thread to start
             with self._lock:
-                self._announced.discard(key)
+                self._announced.pop(key, None)
             _note(f"not sent ({type(error).__name__})")  # the kind only: an error's text could hold the path
             return False
         return True
