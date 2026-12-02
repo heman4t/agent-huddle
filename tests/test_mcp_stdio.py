@@ -246,6 +246,15 @@ class LegacyHandshakeTests(unittest.TestCase):
         result = by_id(exchange(initialize("2025-11-25"), request(2, "tools/call", {"name": "listing"})))[2]["result"]
         self.assertEqual(result, {"content": [{"type": "text", "text": "[1, 2]"}], "isError": False})
 
+    def test_a_text_result_is_that_text_itself_with_no_structured_copy(self):
+        # How a caller sends a line it escaped itself, such as a message body, without JSON-encoding it again.
+        from agent_huddle.mcp_stdio import Text
+        line = '{"body": "one\\u2028two \\"quoted\\""}'
+        tools = [Tool("line", "Return one line of text.", {"type": "object"}, lambda arguments, meta: Text(line))]
+        call = request(2, "tools/call", {"name": "line"})
+        result = by_id(exchange(initialize("2025-11-25"), call, tools=tools))[2]["result"]
+        self.assertEqual(result, {"content": [{"type": "text", "text": line}], "isError": False})
+
 
 class ToolFailureTests(unittest.TestCase):
     """A failing tool is a result the model can read, never a protocol error and never the end of the loop."""

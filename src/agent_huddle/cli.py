@@ -636,6 +636,11 @@ def parser() -> argparse.ArgumentParser:
     setup.add_argument("--undo", action="store_true", help="reverse what setup recorded in its receipt")
     setup.add_argument("--check", action="store_true", help="read only: call one read-only tool through each registration")
     setup.add_argument("--no-allow", action="store_true", help="register without Gemini CLI's automatic approval (trust)")
+    from .hosts import HOSTS
+    mcp = commands.add_parser("mcp", help="serve the huddle tools to one host's chats over stdio; the host starts it")
+    mcp.add_argument("--host", required=True, choices=tuple(HOSTS), help="the host that starts this adapter")
+    mcp.add_argument("--workspace", metavar="PATH",
+                     help="the host's workspace folder; used only when the host expanded it")
     cli.set_defaults(command_names=tuple(sorted(commands.choices)))
     return cli
 
@@ -687,6 +692,11 @@ def main() -> int:
             aliases[key] = value
         emit(bind(args.workspace, args.root, args.project, args.default_channel, aliases))
         return 0
+    if args.command == "mcp":  # Each chat's mailbox comes from its workspace binding, never from --root.
+        if args.root is not None:
+            raise ProtocolError("the adapter finds each chat's mailbox from its workspace binding; omit --root")
+        from .adapter import main as serve_adapter
+        return serve_adapter(args.host, args.workspace)
     if args.command == "hosts":  # Host skill directories only: no mailbox root is resolved, read or created.
         from .hosts import run
         result, unfinished = run(Path.home(), args.action, args.host, args.yes)

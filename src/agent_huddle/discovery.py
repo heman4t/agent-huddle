@@ -32,6 +32,10 @@ _NO_HARD_LINKS = frozenset(getattr(errno, name) for name in ("EPERM", "ENOTSUP",
 _STAGED = ".agent-huddle-"
 
 
+class Unbound(ProtocolError):
+    """discover() found no team descriptor at all, as opposed to one it refused."""
+
+
 def _mode(path: Path, follow: bool = False) -> int:
     """lstat's (stat's when follow) st_mode, 0 when path is missing; every other OSError is raised.
 
@@ -392,7 +396,7 @@ def discover(workspace: Path, *, store: bool = True, exact: bool = False) -> dic
                 team_file = _marker(candidate)
                 if _mode(team_file):
                     return {**_resolve(team_file, _read(team_file), store), "via_worktree": str(linked[0])}
-    raise ProtocolError("no workspace team binding; ask the owner to run bind with the existing mailbox root and project")
+    raise Unbound("no workspace team binding; ask the owner to run bind with the existing mailbox root and project")
 
 
 def workspace_root(workspace: Path) -> Path:
