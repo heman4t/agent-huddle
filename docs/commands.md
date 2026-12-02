@@ -442,7 +442,10 @@ agent-huddle --root MAILBOX serve [--bind ADDRESS] [--port PORT]
 Run the foreground HTTPS hub for a bound checkout or an explicitly named private mailbox.
 The first start listens on `127.0.0.1:8770`. To pair a machine on your LAN, give the hub's numeric private
 address with `--bind`. An additional address shares the same port and limits with the IPv4 loopback listener.
-The first JSON line reports the advertised endpoint once all listeners are ready. Press Ctrl+C to stop.
+The first JSON line reports the advertised endpoint once all listeners are ready. The hub accepts up to
+128 simultaneous connections overall and 16 per source IP. Across accepted connections on all listeners,
+a paired machine can have 16 authenticated requests in flight. A request over this limit receives HTTP 429.
+Press Ctrl+C to stop.
 
 The hub keeps its certificate and private key in `hub/cert.pem` and `hub/key.pem` under the mailbox root.
 It saves a changed address or port in `hub/listen.json` after binding succeeds. The next start and the next

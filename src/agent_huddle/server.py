@@ -1,7 +1,9 @@
 """The v1 pairing and machine-authenticated endpoints for one fixed hub address."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import errno
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -11,7 +13,8 @@ import ssl
 import threading
 
 from . import __version__, pairing, tlspin
-from .netapi import MAX_FRAME, PairRateLimiter, WireError, _json_request, pair_v1
+from .grants import CREDENTIAL
+from .netapi import MAX_FRAME, V1_OPERATIONS, PairRateLimiter, WireError, _json_request, pair_v1
 from .netmail import mail_v1
 from .netseats import join_v1
 
@@ -20,6 +23,7 @@ _BIND_NETWORKS = tuple(map(ipaddress.ip_network, (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
     "100.64.0.0/10", "169.254.0.0/16", "::1/128", "fc00::/7",
 )))
+_MACHINE_PATHS = {"/v1/" + name for name in V1_OPERATIONS if name != "pair"}
 
 
 def bind_address(host: str) -> str:
@@ -40,6 +44,7 @@ class HubLimits:
         self._lock = threading.Lock()
         self._connections = 0
         self._by_source = {}
+        self._by_credential = {}
 
     def acquire(self, source):
         with self._lock:
@@ -56,6 +61,26 @@ class HubLimits:
             self._by_source[source] -= 1
             if not self._by_source[source]:
                 del self._by_source[source]
+
+    @contextmanager
+    def machine_request(self, credential):
+        """Reserve a slot for this full bearer across listeners. The operation still authenticates it."""
+        if not isinstance(credential, str) or not CREDENTIAL.fullmatch(credential):
+            yield
+            return
+        digest = hashlib.sha256(credential.encode("ascii")).digest()
+        with self._lock:
+            count = self._by_credential.get(digest, 0)
+            if count >= 16:
+                raise WireError(429, "machine request limit reached")
+            self._by_credential[digest] = count + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._by_credential[digest] -= 1
+                if not self._by_credential[digest]:
+                    del self._by_credential[digest]
 
 
 class PairingServer(ThreadingHTTPServer):
@@ -140,26 +165,23 @@ class _Request(BaseHTTPRequestHandler):
             self._reply(code, {"error": "invalid HTTP request"})
 
     def do_POST(self):
-        try:
-            if self.path == "/v1/pair":
-                result = pair_v1(self._read_body, peer_ip=self.client_address[0],
-                                 fingerprint=self.server.fingerprint, store=self.server.store,
-                                 limiter=self.server.limits.pairing)
-            elif self.path == "/v1/hello":
-                result = self._hello()
-            elif self.path == "/v1/join":
-                result = join_v1(self._read_body(), credential=self._bearer(), peer_ip=self.client_address[0],
-                                 store=self.server.store)
-            elif self.path in ("/v1/send", "/v1/inbox", "/v1/show"):
-                keys = self.headers.get_all("X-Huddle-Seat-Key", [])
-                result = mail_v1(self.path[4:], self._read_body(), key=keys[0] if len(keys) == 1 else None,
-                                 credential=self._bearer(), peer_ip=self.client_address[0], store=self.server.store)
+        with ExitStack() as request:
+            try:
+                if self.path == "/v1/pair":
+                    result = pair_v1(self._read_body, peer_ip=self.client_address[0],
+                                     fingerprint=self.server.fingerprint, store=self.server.store,
+                                     limiter=self.server.limits.pairing)
+                elif self.path in _MACHINE_PATHS:
+                    credential = self._bearer()
+                    request.enter_context(self.server.limits.machine_request(credential))
+                    result = self._machine_operation(credential)
+                else:
+                    raise WireError(404, "unknown operation")
+            except WireError as error:
+                self._reply(error.status, {"error": str(error)})
             else:
-                raise WireError(404, "unknown operation")
-        except WireError as error:
-            self._reply(error.status, {"error": str(error)})
-            return
-        self._reply(200, result)
+                self._reply(200, result)
+            self.wfile.flush()  # Hold the slot until the buffered response is written.
 
     def _bearer(self):
         headers = self.headers.get_all("Authorization", [])
@@ -169,9 +191,16 @@ class _Request(BaseHTTPRequestHandler):
                 return token.lstrip(" ")
         return None
 
-    def _hello(self):
+    def _machine_operation(self, credential):
         body = self._read_body()
-        principal = self.server.store.authenticate(self._bearer(), peer_ip=self.client_address[0])
+        peer = self.client_address[0]
+        if self.path == "/v1/join":
+            return join_v1(body, credential=credential, peer_ip=peer, store=self.server.store)
+        if self.path != "/v1/hello":
+            keys = self.headers.get_all("X-Huddle-Seat-Key", [])
+            return mail_v1(self.path[4:], body, key=keys[0] if len(keys) == 1 else None,
+                           credential=credential, peer_ip=peer, store=self.server.store)
+        principal = self.server.store.authenticate(credential, peer_ip=peer)
         if _json_request(body) != {}:
             raise WireError(400, "hello requires an empty object")
         grant = {key: principal[key] for key in ("roles", "channels", "aliases", "default_channel", "send_allowed")}
