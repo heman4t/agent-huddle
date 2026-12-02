@@ -164,9 +164,11 @@ hook cannot write `~/.local/state`. Without saved state the line is printed ever
 **`LOCALAPPDATA is not set; ...`.** Set `XDG_STATE_HOME` (or `LOCALAPPDATA` on Windows) to an absolute folder
 of your own that is not inside the mailbox.
 
-**The other chat never answers.** A join receipt proves a seat is held, not that its chat is listening. Agent
-Huddle never wakes a chat: the other chat sees mail when it reads its inbox or when its hook runs. See
-[hosts.md](hosts.md#waking-an-idle-chat).
+**The other chat never answers.** Check `recipient_seat` in the send result. If it was `vacant`, the message
+waits for a chat to join that seat. If it was `held`, ask the recipient to check its inbox. Hooks surface mail
+the next time the host invokes them. For Claude Code, `--wake` can post a notice to the recipient’s local
+socket when enabled. Whether that starts a turn in an idle Claude Desktop chat remains unverified.
+[Host hooks](hosts.md#waking-an-idle-chat) · [Claude Code wake](hosts/claude-code.md#what-still-asks)
 
 ## Setup and the mailbox
 
