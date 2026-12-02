@@ -5,7 +5,10 @@ page allows: a legacy client opens with `initialize` (2025-06-18 or 2025-11-25) 
 version; a modern client (2026-07-28) names the version in every request's `_meta`, may ask `server/discover` first,
 and is served request by request with no handshake. Bad input gets a JSON-RPC error and the next line is served.
 Each tool call runs on its own thread and one thread writes stdout, so the process ends within a second of stdin EOF or
-SIGTERM even mid-call, and even when the host has stopped reading stdout. Nothing is written to stderr.
+SIGTERM even mid-call, and even when the host has stopped reading stdout. While more than MAX_UNSENT answers wait for a
+host that is not reading them, no further request is read: an EOF behind those unread requests is then seen only once
+the host reads again, and SIGTERM, the next step of a host's shutdown, still ends it at once.
+Nothing is written to stderr.
 
 Spec: https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle (initialize, version negotiation),
 https://modelcontextprotocol.io/specification/2025-11-25/basic/transports (stdio framing),
@@ -37,6 +40,10 @@ MODERN_VERSIONS = ("2026-07-28",)
 SERVER_INFO = {"name": "agent-huddle", "version": __version__}
 CAPABILITIES = {"tools": {"listChanged": False}}
 MAX_LINE = 1 << 20  # bytes in one message, newline excluded; a longer line is refused unread
+# Answers waiting for the writer beyond which no further request is read, until they are sent. A host that keeps
+# sending requests but never reads stdout then fills its own pipe, not this process's memory. Small, because each
+# waiting answer is held whole and one may run to megabytes; a host that reads stdout never comes near it.
+MAX_UNSENT = 64
 
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS = -32700, -32600, -32601, -32602
 UNSUPPORTED_VERSION = -32022  # MCP's UnsupportedProtocolVersion (2026-07-28)
@@ -100,6 +107,7 @@ class _Server:
         self.instructions = instructions
         self.send = send  # puts one whole line on stdout; only the writer thread calls it
         self.outbox: queue.Queue = queue.Queue()  # lines for the writer thread, in order; _EOF ends it
+        self.taken = threading.Condition()  # notified each time the writer takes a line, for wait_for_room
         self.legacy: str | None = None  # the version `initialize` negotiated
         self.lock = threading.Lock()  # guards running and cancelled
         self.closed = False  # set when serve() returns: the writer sends nothing more
@@ -113,13 +121,26 @@ class _Server:
         self.outbox.put(json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n")
 
     def drain(self) -> None:
-        """The writer thread: each queued line in order, until _EOF, until stdout fails, or once serve() has returned.
-        A write already under way then is the only one that can still finish."""
+        """The writer thread: each queued line in order, until _EOF or once serve() has returned. A write already under
+        way then is the only one that can still finish. Once stdout has failed, later lines are dropped: nobody can
+        receive them, and the outbox must still empty, or wait_for_room would stop the reading for good."""
+        failed = False
         while (data := self.outbox.get()) is not _EOF and not self.closed:
+            with self.taken:
+                self.taken.notify()
+            if failed:
+                continue
             try:
                 self.send(data)
             except (OSError, ValueError):  # stdout is closed: nobody is listening any more
-                return
+                failed = True
+
+    def wait_for_room(self) -> None:
+        """Backpressure: while more than MAX_UNSENT answers wait for the writer, wait before reading another request.
+        The wait wakes every _POLL, so a SIGTERM still ends serve() at once."""
+        with self.taken:
+            while self.outbox.qsize() > MAX_UNSENT:
+                self.taken.wait(_POLL)
 
     def start(self, mid: str | int, job: Callable[[], dict]) -> None:
         """Run a tool call beside the reader, which stays free to see EOF; it answers when the handler returns, unless
@@ -345,7 +366,8 @@ def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: Bina
           stdout: BinaryIO | None = None) -> None:
     """Answer MCP requests from stdin on stdout, then return within a second of stdin EOF or SIGTERM. After EOF,
     running tool calls get a short grace to answer and the writer another to send what is queued; a call still
-    running, or a line still queued, after that is abandoned.
+    running, or a line still queued, after that is abandoned. While more than MAX_UNSENT answers wait unsent, no
+    further request is read (see the module docstring for what that means for EOF).
 
     The process's stdin and stdout are used through their file descriptors: a thread blocked in sys.stdin's or
     sys.stdout's own buffered stream holds that stream's lock, and interpreter shutdown waits for the lock, then
@@ -369,7 +391,10 @@ def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: Bina
     writer.start()
     try:
         with _sigterm_returns():
-            while (line := _next(lines)) is not _EOF:
+            while True:
+                server.wait_for_room()
+                if (line := _next(lines)) is _EOF:
+                    break
                 if line is None:
                     response = _error(None, INVALID_REQUEST, f"Invalid Request: a message is at most {MAX_LINE} bytes")
                 elif line.strip():

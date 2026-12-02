@@ -152,6 +152,38 @@ def read_line(stream, timeout=5.0):
     return box.get(timeout=timeout)
 
 
+class Closed(io.BytesIO):
+    """A stdout the host has closed: every write fails, as one to a pipe with no reader does."""
+
+    def write(self, data):
+        raise BrokenPipeError("the host closed stdout")
+
+
+def pings(count):
+    """`count` pings of about 2 kB each, ids 0 to count - 1: a few hundred are more than the pipe, the server's read
+    chunk, its line queue and its cap on waiting answers hold together."""
+    return b"".join(json.dumps(request(i, "ping", {"pad": "x" * 2000})).encode() + b"\n" for i in range(count))
+
+
+def feed(fd, data):
+    """Write `data` to the pipe `fd` on a thread, as a host that keeps sending. Returns the thread and an event set once
+    all of it is in the pipe; a pipe the server closed ends the thread without setting it."""
+    done = threading.Event()
+
+    def run():
+        view = memoryview(data)
+        try:
+            while view:
+                view = view[os.write(fd, view):]
+        except OSError:
+            return
+        done.set()
+
+    thread = threading.Thread(target=run, name="feed", daemon=True)
+    thread.start()
+    return thread, done
+
+
 class LegacyHandshakeTests(unittest.TestCase):
     def test_initialize_answers_each_supported_legacy_version_with_that_version(self):
         for version in ("2025-06-18", "2025-11-25"):
@@ -441,6 +473,33 @@ class CancellationTests(unittest.TestCase):
         self.assertFalse(server.is_alive())
 
 
+class BackpressureTests(unittest.TestCase):
+    """A host that keeps sending requests but stops reading stdout: past a fixed number of waiting answers the server
+    reads no further request, so the host's own pipe fills and the server's memory stays bounded. Reading resumes
+    once the answers are sent."""
+
+    def test_requests_stop_being_read_while_answers_wait_and_are_all_answered_once_stdout_is_read(self):
+        r_in, w_in = os.pipe()
+        stdin, out = open(r_in, "rb"), Stalled()
+        self.addCleanup(stdin.close)
+        self.addCleanup(out.resume.set)
+        server = threading.Thread(target=serve, args=(TOOLS,), kwargs={"stdin": stdin, "stdout": out}, daemon=True)
+        server.start()
+        feeder, fed = feed(w_in, pings(400))
+        self.assertFalse(fed.wait(0.5), "every request was read while no answer could be sent")
+        out.resume.set()  # the host reads stdout again
+        self.assertTrue(fed.wait(5.0))
+        feeder.join(5.0)
+        os.close(w_in)
+        server.join(5.0)
+        self.assertFalse(server.is_alive())
+        self.assertEqual([json.loads(line)["id"] for line in out.getvalue().splitlines()], list(range(400)))
+
+    def test_once_stdout_has_failed_waiting_answers_are_dropped_and_do_not_stop_the_reading(self):
+        # Nobody can receive them, so they must not hold up the requests behind them, nor the EOF that ends serve().
+        self.assertEqual(exchange(*(request(i, "ping") for i in range(200)), out=Closed()), [])
+
+
 class GivenStreamTests(unittest.TestCase):
     """The stdin and stdout a caller hands to serve(), buffered or not."""
 
@@ -561,6 +620,16 @@ class ShutdownTests(unittest.TestCase):
                 proc = self.start_stalled(message)
                 proc.send_signal(signal.SIGTERM)
                 self.assert_ends_within_a_second(proc)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host ends a process with TerminateProcess")
+    def test_sigterm_ends_the_server_within_a_second_while_it_has_stopped_reading_requests(self):
+        proc = self.start_stalled(self.UNREAD["a tool answer"])
+        feeder, fed = feed(proc.stdin.fileno(), pings(400))
+        self.assertFalse(fed.wait(0.5), "every request was read while no answer could be sent")
+        proc.send_signal(signal.SIGTERM)
+        self.assert_ends_within_a_second(proc)
+        feeder.join(5.0)  # its write fails once the server is gone: done before the cleanup closes the pipe
+        self.assertFalse(feeder.is_alive())
 
 
 @unittest.skipUnless(HAS_SDK, "install the optional [mcp] SDK extra for the conformance tests")
