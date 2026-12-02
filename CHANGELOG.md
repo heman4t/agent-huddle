@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
+The mailbox format changes: the first command that opens a 0.5.0 mailbox upgrades it in place, and 0.5.0 then
+refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.md#05-to-06)).
 
 **Added**
 
@@ -23,11 +24,29 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
   settings or MCP configuration, and `setup --yes` does, at user level and only when the owner runs it. It writes
   no sandbox, approval-policy, permission-list or hook settings. The files are listed in
   [INSTALL.md](INSTALL.md#optional-mcp-tools-in-every-chat).
-
 - CI also runs the tests on Windows with Python 3.12 and the MCP extra.
+- `send --kind` (MCP: `huddle_send` with `kind`) says what the recipient owes. A `note` asks nothing: one
+  `ack --state completed` may close it from queued or received. A `request` needs an answer: `ack --state
+  completed` is refused with a hint to answer with `send --reply-to ID --complete`, which completes it; `ack
+  --state failed` stays allowed. A `handoff` is acknowledged step by step. A send without `--kind` is a
+  `handoff`, so it behaves as before. `inbox`, `show`, `notices`, the MCP `huddle_inbox` and `huddle_read`, and
+  every JSON message show the kind. The kind is part of the payload: a retry must repeat it.
+- `withdraw --id ID` (MCP: `huddle_withdraw`, offered with `huddle_send`) lets a sender take back its message
+  before work starts: a queued or received message becomes `withdrawn`, a new final state. Only the sender can,
+  with its seat's session; a running, completed or failed message, or another seat's, is refused, and a repeat is
+  harmless. A withdrawn message leaves the recipient's inbox, `notices`, `watch` and the `open` count of
+  `channels`; `show` and `huddle_read` report it as withdrawn, and `ack` and `send --reply-to ID --complete`
+  refuse it. Its body is retired 24 hours after the withdrawal, and a retry of its send says it was withdrawn.
+  `capabilities` lists `withdraw` among the commands that need a seat's session.
 
 **Changed**
 
+- Every message has a `kind`, stored in a new column and shown in its JSON. The first command, `team-join` or
+  MCP write tool that opens a 0.5.0 mailbox adds the column in one transaction; every message, acknowledgement
+  and seat is kept, and each existing message becomes a `handoff`, acknowledged as before. `doctor`, `backup` and
+  `team-info` read a 0.5.0 mailbox without changing it; an MCP read tool says `mailbox has the 0.5.0 layout`
+  until something writes it. A 0.5.0 runtime refuses an upgraded mailbox with `incompatible mailbox schema:
+  columns or primary key of messages` (exit 2) and writes nothing to it.
 - Retention keeps a retired message's acknowledgements. It still clears the body 24 hours after the message
   finished (or after a never-claimed message expired), but the record of who set which state and when stays.
   The acknowledgements never held a body. The `retention` field of `init` keeps `removed_acknowledgments`, now

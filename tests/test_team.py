@@ -123,12 +123,32 @@ class TeamTests(TeamCase):
         with self.assertRaises((ValueError, OSError)):
             self.join()
 
+    def test_joining_upgrades_a_050_mailbox(self):
+        # The join writes the store, so it brings a 0.5.0 messages table up to date as every writer does.
+        path = self.root / "mailbox.sqlite3"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DROP TABLE messages")
+            db.execute("""CREATE TABLE messages (
+                project TEXT NOT NULL, message_id TEXT NOT NULL,
+                sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
+                body TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+                state TEXT NOT NULL, updated_at REAL NOT NULL,
+                PRIMARY KEY (project, message_id),
+                FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id))""")
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       ("demo", "waiting", "reviewer", "builder", None, "please", 0, 9999999999, "queued", 0))
+        self.bind()
+        self.assertEqual(self.join(channel="explicit")["status"], "joined")
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT message_id, kind FROM messages").fetchall(), [("waiting", "handoff")])
+
     def test_no_other_workspace_or_side_effects_on_failure(self):
         self.bind()
         path = self.root / "mailbox.sqlite3"
         with closing(sqlite3.connect(path)) as db, db:
-            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)",
-                       ("demo", "completed", "builder", "reviewer", None, "retained probe", 0, 1, "completed", 1))
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       ("demo", "completed", "builder", "reviewer", None, "retained probe", 0, 1, "completed", 1,
+                        "handoff"))
         with self.assertRaises(ValueError):
             self.join("unknown")
         with self.assertRaises(ValueError):

@@ -157,7 +157,7 @@ class ChannelStore:
                 held.add(identity)
                 note(identity, at)
             sql = """SELECT sender,recipient,state,expires_at,updated_at FROM messages
-                      WHERE project=? AND state NOT IN ('completed','failed')
+                      WHERE project=? AND state NOT IN ('completed','failed','withdrawn')
                       AND (expires_at>? OR state='running')"""
             for sender, recipient, _, expires, at in self.db.execute(sql, (project, now)):
                 note(sender, at)

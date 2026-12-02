@@ -39,8 +39,9 @@ class DoctorTests(unittest.TestCase):
     def test_readonly_cli_preserves_due_retention_and_private_identifiers(self):
         self.initialize()
         with closing(sqlite3.connect(self.database)) as db, db:
-            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)", (
-                "demo", "private-msg-id", "writer", "reader", None, "sensitive-message", 0, 1, "completed", 2))
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
+                "demo", "private-msg-id", "writer", "reader", None, "sensitive-message", 0, 1, "completed", 2,
+                "handoff"))
             db.execute("INSERT INTO seats VALUES (?,?,?,?)", ("demo", "reader-room", "private-session-id", 1))
         db.close()
         before = self.database.read_bytes()

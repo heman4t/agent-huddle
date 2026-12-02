@@ -199,8 +199,8 @@ class ChannelTests(unittest.TestCase):
     def test_cross_channel_legacy_thread_cannot_be_extended(self):
         self.cli("init")
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
-            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)",
-                       ("demo","old","builder-first","reviewer",None,"ancient", 0.0, 1.0,"completed", 0.0))
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       ("demo","old","builder-first","reviewer",None,"ancient", 0.0, 1.0,"completed", 0.0,"handoff"))
         self.send("new", "reviewer", "builder-first", "--reply-to", "old", code=2)
 
 if __name__ == "__main__":

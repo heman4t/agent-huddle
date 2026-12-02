@@ -59,9 +59,10 @@ class TransportTests(unittest.TestCase):
                 self.assertNotIn("private-chat-id",str(joined))
                 self.assertIn("reviewer-work",str(joined))
                 with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
-                    db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", [
-                      ("proj","own","author-work","reviewer-work",None,"own body",0,9999999999,"queued",0),
-                      ("proj","other","reviewer-work","author-work",None,"private peer body",0,9999999999,"queued",0)])
+                    db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)", [
+                      ("proj","own","author-work","reviewer-work",None,"own body",0,9999999999,"queued",0,"handoff"),
+                      ("proj","other","reviewer-work","author-work",None,"private peer body",0,9999999999,"queued",0,
+                       "handoff")])
                 inbox=await client.call_tool("huddle_inbox",{})
                 self.assertIn("own",str(inbox)); self.assertNotIn("own body",str(inbox))
                 self.assertNotIn("private peer body",str(inbox))
@@ -144,8 +145,9 @@ class TransportTests(unittest.TestCase):
         server = build(self.settings)
         self.call(server, "huddle_join")
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
-            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
-                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0,
+                        "handoff"))
         rows = "SELECT state, updated_at, body FROM messages UNION ALL SELECT state, at, agent FROM acknowledgments"
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
             before = db.execute(rows).fetchall()
@@ -240,8 +242,9 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r"`(huddle_\w+)`", passage)), read_only)
         self.call(server, "huddle_join")
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
-            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
-                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0,
+                        "handoff"))
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:  # an operator's switch; no command does it
             self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
         for name in sorted(read_only):
@@ -359,10 +362,11 @@ class TransportTests(unittest.TestCase):
         self.call(server, "huddle_join")
         database = self.root/"mailbox.sqlite3"
         with closing(sqlite3.connect(database)) as db, db:  # both finished more than 24 hours ago
-            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", [
-                ("proj", "a-old", "author-work", "reviewer-work", None, "a body", 0, 1, "completed", 0),
-                ("other", "b-old", "x", "y", None, "b body", 0, 1, "completed", 0),
-                ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0)])
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)", [
+                ("proj", "a-old", "author-work", "reviewer-work", None, "a body", 0, 1, "completed", 0, "handoff"),
+                ("other", "b-old", "x", "y", None, "b body", 0, 1, "completed", 0, "handoff"),
+                ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0,
+                 "handoff")])
         self.call(server, "huddle_ack", {"message_id": "own", "state": "received"})
         bodies = "SELECT message_id, body FROM messages WHERE message_id LIKE '%-old' ORDER BY message_id"
         with closing(sqlite3.connect(database)) as db, db:
@@ -398,7 +402,8 @@ class TransportTests(unittest.TestCase):
         self.call(reviewer, "huddle_join")
         message = {"recipient_role": "author", "message_id": "one", "body": "hello"}
         self.assertEqual(self.call(reviewer, "huddle_send", message),
-                         {"message_id": "one", "state": "queued", "recipient": "author-work", "recipient_seat": "vacant"})
+                         {"message_id": "one", "state": "queued", "kind": "handoff", "recipient": "author-work",
+                          "recipient_seat": "vacant"})
         self.call(author, "huddle_join")
         self.assertEqual(self.call(reviewer, "huddle_send", message)["recipient_seat"], "held")
         self.assertEqual(self.call(reviewer, "huddle_send", {**message, "message_id": "two"})["recipient_seat"], "held")
@@ -459,6 +464,61 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(sorted(db.execute("SELECT message_id, state FROM messages")),
                              [("ask", "completed"), ("done", "completed"), ("re-ask", "queued")])
 
+    def test_send_kinds_are_listed_and_a_request_closes_only_with_its_answer(self):
+        from agent_huddle.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        send = {**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"}
+        reviewer = build(send)
+        author = build({**send, "HUDDLE_AGENT": "author", "HUDDLE_SESSION": "author-chat"})
+        for server in (reviewer, author):
+            self.call(server, "huddle_join")
+        ask = {"recipient_role": "reviewer", "message_id": "ask", "body": "why?", "kind": "request"}
+        self.assertEqual(self.call(author, "huddle_send", ask)["kind"], "request")
+        self.assertEqual(self.call(author, "huddle_send", {**ask, "message_id": "plain", "kind": None})["kind"],
+                         "handoff")
+        with self.assertRaisesRegex(ToolError, "duplicate id has different payload"):
+            self.call(author, "huddle_send", {**ask, "kind": "note"})
+        self.assertEqual({m["message_id"]: m["kind"] for m in self.call(reviewer, "huddle_inbox")["messages"]},
+                         {"ask": "request", "plain": "handoff"})
+        self.assertEqual(self.call(reviewer, "huddle_read", {"message_id": "ask"})["kind"], "request")
+        for state in ("received", "running"):
+            self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": state})
+        with self.assertRaisesRegex(ToolError, "message ask is a request: answer it with send --reply-to ask --complete"):
+            self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": "completed"})
+        self.call(reviewer, "huddle_send", {"recipient_role": "author", "message_id": "re-ask", "body": "because",
+                                            "reply_to": "ask", "complete": True})
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT state FROM messages WHERE message_id='ask'").fetchone(), ("completed",))
+
+    def test_a_sender_withdraws_its_pending_message(self):
+        from agent_huddle.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        send = {**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"}
+        reviewer = build(send)
+        author = build({**send, "HUDDLE_AGENT": "author", "HUDDLE_SESSION": "author-chat"})
+        self.assertNotIn("huddle_withdraw", {tool.name for tool in asyncio.run(build(self.settings).list_tools())})
+        for server in (reviewer, author):
+            self.call(server, "huddle_join")
+        for ident in ("ask", "started"):
+            self.call(author, "huddle_send", {"recipient_role": "reviewer", "message_id": ident, "body": "please"})
+        for state in ("received", "running"):
+            self.call(reviewer, "huddle_ack", {"message_id": "started", "state": state})
+        withdrawn = {"message_id": "ask", "state": "withdrawn"}
+        self.assertEqual(self.call(author, "huddle_withdraw", {"message_id": "ask"}), withdrawn)
+        self.assertEqual(self.call(author, "huddle_withdraw", {"message_id": "ask"}), withdrawn)
+        self.assertEqual([m["message_id"] for m in self.call(reviewer, "huddle_inbox")["messages"]], ["started"])
+        self.assertEqual(self.call(reviewer, "huddle_read", {"message_id": "ask"})["state"], "withdrawn")
+        with self.assertRaisesRegex(ToolError, "message was withdrawn by its sender"):
+            self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": "received"})
+        with self.assertRaisesRegex(ToolError, "cannot withdraw: the message is already running"):
+            self.call(author, "huddle_withdraw", {"message_id": "started"})
+        with self.assertRaisesRegex(ToolError, "huddle_withdraw: message unavailable"):  # not the reviewer's own
+            self.call(reviewer, "huddle_withdraw", {"message_id": "started"})
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:  # 25 hours on, before a write retires it
+            db.execute("UPDATE messages SET updated_at = updated_at - 90000 WHERE message_id = 'ask'")
+        with self.assertRaisesRegex(ToolError, "huddle_read: message unavailable"):
+            self.call(reviewer, "huddle_read", {"message_id": "ask"})
+
     def test_a_send_retry_must_repeat_the_lifetime(self):
         from agent_huddle.mcp_server import build
         from mcp.server.mcpserver.exceptions import ToolError
@@ -487,8 +547,9 @@ class TransportTests(unittest.TestCase):
         server = build(self.settings)
         self.call(server, "huddle_join")
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
-            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
-                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0,
+                        "handoff"))
             db.execute("ALTER TABLE messages ADD COLUMN priority INTEGER DEFAULT 0")
         for name, args in (("huddle_inbox", {}), ("huddle_ack", {"message_id": "own", "state": "received"})):
             with self.assertRaisesRegex(ToolError, f"{name}: incompatible mailbox schema"):
@@ -496,14 +557,39 @@ class TransportTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
             self.assertEqual(db.execute("SELECT state FROM messages").fetchall(), [("queued",)])
 
+    def test_a_write_tool_upgrades_a_050_mailbox_that_read_tools_cannot_read(self):
+        from agent_huddle.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        server = build(self.settings)
+        self.call(server, "huddle_join")
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:  # a 0.5.0 store put back under the server
+            db.execute("DROP TABLE messages")
+            db.execute("""CREATE TABLE messages (
+                project TEXT NOT NULL, message_id TEXT NOT NULL,
+                sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
+                body TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+                state TEXT NOT NULL, updated_at REAL NOT NULL,
+                PRIMARY KEY (project, message_id),
+                FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id))""")
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+        with self.assertRaisesRegex(ToolError, "mailbox has the 0.5.0 layout; any command that writes it"):
+            self.call(server, "huddle_inbox")
+        self.assertEqual(self.call(server, "huddle_ack", {"message_id": "own", "state": "received"})["state"],
+                         "received")
+        self.assertEqual([m["message_id"] for m in self.call(server, "huddle_inbox")["messages"]], ["own"])
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT kind FROM messages").fetchall(), [("handoff",)])
+
     def test_inbox_skips_a_retired_unclaimed_tombstone_but_lists_fresh_mail(self):
         from agent_huddle.mcp_server import build
         server = build(self.settings)
         self.call(server, "huddle_join")
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:  # retention leaves an empty body behind
-            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", [
-                ("proj", "stale", "author-work", "reviewer-work", None, "", 0, 1, "queued", 0),
-                ("proj", "fresh", "author-work", "reviewer-work", None, "new body", 1, 9999999999, "queued", 1)])
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)", [
+                ("proj", "stale", "author-work", "reviewer-work", None, "", 0, 1, "queued", 0, "handoff"),
+                ("proj", "fresh", "author-work", "reviewer-work", None, "new body", 1, 9999999999, "queued", 1,
+                 "handoff")])
         inbox = self.call(server, "huddle_inbox")
         self.assertEqual(([m["message_id"] for m in inbox["messages"]], inbox["has_more"]), (["fresh"], False))
 
@@ -521,6 +607,7 @@ class TransportTests(unittest.TestCase):
         self.call(server, "huddle_join")
         for name, args in (("huddle_read", lambda mid: {"message_id": mid}),
                            ("huddle_ack", lambda mid: {"message_id": mid, "state": "received"}),
+                           ("huddle_withdraw", lambda mid: {"message_id": mid}),
                            ("huddle_send", lambda mid: {"recipient_role": "author", "message_id": "re-" + mid,
                                                         "body": "hi", "reply_to": mid})):
             answers = []

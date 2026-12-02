@@ -14,7 +14,7 @@ _FIELDS = {
         ("project", "TEXT"), ("message_id", "TEXT"), ("sender", "TEXT"),
         ("recipient", "TEXT"), ("reply_to", "TEXT"), ("body", "TEXT"),
         ("created_at", "REAL"), ("expires_at", "REAL"), ("state", "TEXT"),
-        ("updated_at", "REAL"),
+        ("updated_at", "REAL"), ("kind", "TEXT"),
     ),
     "acknowledgments": (
         ("event_id", "INTEGER"), ("project", "TEXT"), ("message_id", "TEXT"),
@@ -29,8 +29,17 @@ _PRIMARY_KEYS = {
     "seats": ("project", "identity"),
 }
 
+# The messages table of 0.3.0 to 0.5.0, without kind. The first write by this release adds the column (cli.upgrade);
+# since a 0.5.0 check requires its exact column list, 0.5.0 then refuses the store instead of misreading it.
+_PREVIOUS_MESSAGES = _FIELDS["messages"][:-1]
 
-def _schema(db: sqlite3.Connection) -> None:
+
+def _schema(db: sqlite3.Connection, *, previous: bool = False) -> bool:
+    """Raise unless the tables have this release's layout; with previous, a 0.5.0 store passes too.
+
+    Returns whether the store still has the 0.5.0 layout.
+    """
+    earlier = False
     for table, fields in _FIELDS.items():
         if db.execute("SELECT type FROM sqlite_master WHERE name=?", (table,)).fetchone() != ("table",):
             raise ValueError(f"incompatible mailbox schema: missing table {table}")
@@ -38,11 +47,14 @@ def _schema(db: sqlite3.Connection) -> None:
             'SELECT name, type, pk, "notnull" FROM pragma_table_info(?) ORDER BY cid', (table,)
         ).fetchall()
         keys = tuple(name for name, _, position, _ in sorted(columns, key=lambda col: col[2]) if position)
-        if (tuple((name, typ.upper()) for name, typ, _, _ in columns) != fields or
+        layout = tuple((name, typ.upper()) for name, typ, _, _ in columns)
+        older = table == "messages" and layout != fields and layout == _PREVIOUS_MESSAGES
+        if ((layout != fields and not older) or
                 keys != _PRIMARY_KEYS[table] or
                 any(not required for name, _, _, required in columns if name not in {"reply_to", "event_id"}) or
                 any(required for name, _, _, required in columns if name == "reply_to")):
             raise ValueError(f"incompatible mailbox schema: columns or primary key of {table}")
+        earlier = earlier or older
     for table, referenced in (("messages", "reply_to"), ("acknowledgments", "message_id")):
         grouped = {}
         for group, target, child, parent in db.execute(
@@ -57,6 +69,9 @@ def _schema(db: sqlite3.Connection) -> None:
             break
     else:
         raise ValueError("incompatible mailbox schema: seats lacks unique (project, session)")
+    if earlier and not previous:
+        raise ValueError("mailbox has the 0.5.0 layout; any command that writes it, such as init, upgrades it")
+    return earlier
 
 
 def _sidecars(root: Path) -> set[str]:
@@ -90,7 +105,7 @@ def doctor(root: Path) -> dict:
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        _schema(db)
+        _schema(db, previous=True)  # a 0.5.0 store is sound as it is; the next write upgrades it
         if db.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
             raise ValueError("mailbox failed SQLite quick_check")
         if db.execute("PRAGMA foreign_key_check").fetchone() is not None:

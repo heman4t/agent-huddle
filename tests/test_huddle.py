@@ -18,6 +18,34 @@ import unittest
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "huddle.py"
 NOTES = SCRIPT.parent / "docs" / "hosts.md"  # the published hook recipes
+# The mailbox 0.5.0 (and every release since 0.3.0) created, statement for statement.
+LAYOUT_050 = (
+    """CREATE TABLE messages (
+        project TEXT NOT NULL, message_id TEXT NOT NULL,
+        sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
+        body TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+        state TEXT NOT NULL, updated_at REAL NOT NULL,
+        PRIMARY KEY (project, message_id),
+        FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id))""",
+    """CREATE TABLE acknowledgments (
+        event_id INTEGER PRIMARY KEY, project TEXT NOT NULL,
+        message_id TEXT NOT NULL, agent TEXT NOT NULL, state TEXT NOT NULL,
+        at REAL NOT NULL,
+        FOREIGN KEY (project, message_id) REFERENCES messages(project, message_id))""",
+    """CREATE TABLE seats (
+        project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, joined_at REAL NOT NULL,
+        PRIMARY KEY (project, identity), UNIQUE (project, session))""",
+    "CREATE INDEX bridge_watch ON messages (project,recipient,created_at,message_id,expires_at) WHERE state='queued'",
+    """CREATE INDEX bridge_open ON messages (project,recipient,created_at,message_id)
+        WHERE state NOT IN ('completed','failed')""",
+    """CREATE INDEX bridge_retire ON messages (updated_at,project,message_id)
+        WHERE state IN ('completed','failed') AND body != ''""",
+    "CREATE INDEX bridge_ack_message ON acknowledgments(project,message_id)",
+)
+# The messages columns 0.5.0's schema check requires, in order.
+MESSAGES_050 = (("project", "TEXT"), ("message_id", "TEXT"), ("sender", "TEXT"), ("recipient", "TEXT"),
+                ("reply_to", "TEXT"), ("body", "TEXT"), ("created_at", "REAL"), ("expires_at", "REAL"),
+                ("state", "TEXT"), ("updated_at", "REAL"))
 
 
 def close_standard_input():
@@ -420,6 +448,97 @@ class HuddleTests(unittest.TestCase):
                                      [("messages",), ("sqlite_autoindex_messages_1",)])
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone(), (0,))
 
+    def make_050_store(self):
+        """A populated mailbox as 0.5.0 left it: open, running and retired messages, a reply, a seat, acks."""
+        now = time.time()
+        rows = [("demo", "waiting", "codex", "claude", None, "please", now, now + 86400, "queued", now),
+                ("demo", "started", "codex", "claude", None, "build it", now, now + 86400, "running", now),
+                ("demo", "old", "codex", "claude", None, "", now - 3 * 86400, now - 2 * 86400, "completed",
+                 now - 2 * 86400),
+                ("demo", "answer", "claude", "codex", "old", "done", now, now + 86400, "queued", now)]
+        acks = [("demo", ident, "claude", state, now) for ident, states in
+                (("started", ("received", "running")), ("old", ("received", "running", "completed")))
+                for state in states]
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            for statement in LAYOUT_050:
+                db.execute(statement)
+            db.executemany("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+            db.executemany("INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?,?,?,?,?)",
+                           acks)
+            db.execute("INSERT INTO seats VALUES (?,?,?,?)", ("demo", "claude-work", "claude-session", now))
+        return rows
+
+    def test_a_050_mailbox_is_upgraded_in_place_on_first_open(self):
+        rows = self.make_050_store()
+        database = self.root / "mailbox.sqlite3"
+        with closing(sqlite3.connect(database)) as db:
+            acks = db.execute("SELECT * FROM acknowledgments ORDER BY event_id").fetchall()
+            seats = db.execute("SELECT * FROM seats").fetchall()
+        listed = self.run_cli("inbox", "--project", "demo", "--agent", "claude")
+        self.assertEqual([(r["message_id"], r["state"], r["kind"]) for r in listed],
+                         [("started", "running", "handoff"), ("waiting", "queued", "handoff")])
+        fresh = pathlib.Path(self.tmp.name) / "fresh"
+        fresh.mkdir()
+        shutil.copy(self.root / "config.json", fresh)
+        subprocess.run([sys.executable, str(SCRIPT), "--root", str(fresh), "init"], check=True, capture_output=True,
+                       timeout=10, env=self.env)
+        def layout(path):
+            with closing(sqlite3.connect(path)) as db:
+                return [db.execute(f"PRAGMA table_info({table})").fetchall()
+                        for table in ("messages", "acknowledgments", "seats")]
+        self.assertEqual(layout(database), layout(fresh / "mailbox.sqlite3"))
+        def indexes(path):  # partial indexes name the open and finished states, withdrawn among them now
+            with closing(sqlite3.connect(path)) as db:
+                return [(name, " ".join(sql.split())) for name, sql in db.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")]
+        self.assertEqual(indexes(database), indexes(fresh / "mailbox.sqlite3"))
+        with closing(sqlite3.connect(database)) as db:
+            # Every 0.5.0 message was acknowledged as a handoff is now; nothing else changed.
+            self.assertEqual(sorted(db.execute("SELECT * FROM messages")), sorted(row + ("handoff",) for row in rows))
+            self.assertEqual(db.execute("SELECT * FROM acknowledgments ORDER BY event_id").fetchall(), acks)
+            self.assertEqual(db.execute("SELECT * FROM seats").fetchall(), seats)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        before = database.read_bytes()  # upgraded once: opening it again writes nothing
+        self.run_cli("inbox", "--project", "demo", "--agent", "claude")
+        self.assertEqual(database.read_bytes(), before)
+        self.assertTrue(self.run_cli("doctor")["ready"])
+        # The machine goes on as before: each step is needed, and the reply keeps its link to the retired message.
+        ack = ("ack", "--project", "demo", "--agent", "claude", "--state", "completed", "--id")
+        self.run_cli(*ack, "waiting", ok=False)
+        self.assertEqual(self.run_cli(*ack, "started")["state"], "completed")
+        self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "answer")["reply_to"],
+                         "old")
+
+    def test_a_050_runtime_refuses_the_upgraded_mailbox_and_writes_nothing(self):
+        # 0.5.0's schema check is this release's with the 0.5.0 messages columns: it requires that exact list, so a
+        # table with kind is refused before anything is written, as by every check that opens a store.
+        from unittest import mock
+        from agent_huddle import cli, diagnostics
+        self.make_050_store()
+        self.run_cli("init")
+        database = self.root / "mailbox.sqlite3"
+        before = database.read_bytes()
+        with mock.patch.dict(diagnostics._FIELDS, {"messages": MESSAGES_050}):
+            for opened in (lambda: cli.Mailbox(self.root, cli.load_configuration(self.root)).close(),
+                           lambda: diagnostics.doctor(self.root)):
+                with self.assertRaisesRegex(ValueError,
+                                            r"^incompatible mailbox schema: columns or primary key of messages$"):
+                    opened()
+        self.assertEqual(database.read_bytes(), before)
+
+    def test_doctor_and_backup_accept_a_050_mailbox_and_leave_it_as_it_is(self):
+        # bootstrap checks an existing mailbox with doctor before an upgrade install, so doctor must accept 0.5.0's.
+        self.make_050_store()
+        database = self.root / "mailbox.sqlite3"
+        before = database.read_bytes()
+        self.assertTrue(self.run_cli("doctor")["ready"])
+        snapshot = pathlib.Path(self.tmp.name) / "snapshot"
+        self.assertTrue(self.run_cli("backup", "--out", str(snapshot))["verified"])
+        self.assertEqual(database.read_bytes(), before)
+        with closing(sqlite3.connect(snapshot / "mailbox.sqlite3")) as db:
+            self.assertEqual([column[1] for column in db.execute("PRAGMA table_info(messages)")],
+                             [name for name, _ in MESSAGES_050])
+
     def test_a_refused_store_leaves_no_connection_open(self):
         # In one process (the MCP server, an in-process caller) a leaked connection lingers, and from Python 3.13 it
         # warns when collected, into whatever stderr is current then.
@@ -479,7 +598,7 @@ class HuddleTests(unittest.TestCase):
         self.assertLessEqual(ages["received"], int(after - created))
         self.assertEqual(ages["future"], 0)
         self.assertEqual({n["id"]: n["expired"] for n in result["notices"]}["queued"], True)
-        self.assertEqual(set(result["notices"][0]), {"id", "sender", "state", "age_seconds", "expired"})
+        self.assertEqual(set(result["notices"][0]), {"id", "sender", "state", "kind", "age_seconds", "expired"})
         self.run_cli("notices", "--project", "demo", "--agent", "unknown", ok=False)
         self.assertIn("notices", self.run_cli("capabilities")["commands"])
 
@@ -867,6 +986,148 @@ class HuddleTests(unittest.TestCase):
                 self.assertEqual(self.history(to), before)
                 self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "re-" + to)
                                  ["reply_to"], to)
+
+    def test_send_kind_defaults_to_handoff_and_is_shown_wherever_messages_are_listed(self):
+        self.assertEqual(self.send("plain")["kind"], "handoff")
+        for kind in ("note", "request", "handoff"):
+            self.assertEqual(self.send(kind, kind=kind)["kind"], kind)
+        kinds = {"plain": "handoff", "note": "note", "request": "request", "handoff": "handoff"}
+        seat = ("--project", "demo", "--agent", "claude")
+        self.assertEqual({row["message_id"]: row["kind"] for row in self.run_cli("inbox", *seat)}, kinds)
+        self.assertEqual({row["id"]: row["kind"] for row in self.run_cli("notices", *seat)["notices"]}, kinds)
+        self.assertEqual(self.run_cli("show", *seat, "--id", "request")["kind"], "request")
+        self.assertEqual(self.run_cli("ack", *seat, "--id", "note", "--state", "received")["kind"], "note")
+        # The kind is part of the payload: a retry repeats it, and leaving it out says handoff.
+        self.assertEqual(self.send("plain", kind="handoff")["message_id"], "plain")
+        for ident, kind in (("request", None), ("plain", "note"), ("note", "request")):
+            with self.subTest(ident=ident, kind=kind):
+                result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                                      "--id", ident, "--body", "hello", *(["--kind", kind] if kind else []), ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], "duplicate id has different payload")
+        from agent_huddle.cli import Mailbox, load_configuration
+        box = Mailbox(self.root, load_configuration(self.root))
+        try:
+            with self.assertRaisesRegex(ValueError, "^kind must be note, request or handoff$"):
+                box.send(argparse.Namespace(project="demo", sender="codex", recipient="claude", id="odd", body="hello",
+                                            reply_to=None, ttl=None, session=None, kind="urgent"))
+        finally:
+            box.close()
+
+    def test_a_request_is_completed_only_by_its_answer(self):
+        for ident in ("ask", "refuse", "quick"):
+            self.send(ident, kind="request")
+        ack = ("ack", "--project", "demo", "--agent", "claude", "--id")
+        for state in ("received", "running"):
+            self.run_cli(*ack, "ask", "--state", state)
+        for ident in ("ask", "refuse"):  # started or not, a plain completed says how to answer instead
+            with self.subTest(ident=ident):
+                result = self.run_cli(*ack, ident, "--state", "completed", ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"],
+                                 f"message {ident} is a request: answer it with send --reply-to {ident} --complete, "
+                                 "or ack failed")
+        self.assertEqual(self.history("ask"), [("claude", "received"), ("claude", "running")])
+        self.assertEqual(self.run_cli(*ack, "refuse", "--state", "failed")["state"], "failed")
+        # A plain answer leaves the request open; the same answer with --complete closes it.
+        self.reply("re-ask", "ask")
+        self.run_cli(*ack, "ask", "--state", "completed", ok=False)
+        self.reply("re-ask", "ask", "--complete")
+        self.assertEqual(self.history("ask"), [("claude", "received"), ("claude", "running"), ("claude", "completed")])
+        self.assertEqual(self.run_cli(*ack, "ask", "--state", "completed")["state"], "completed")  # a repeat is harmless
+        self.reply("re-quick", "quick", "--complete")
+        self.assertEqual(self.history("quick"), [("claude", "received"), ("claude", "running"), ("claude", "completed")])
+
+    def test_a_note_asks_nothing_so_one_acknowledgement_closes_it(self):
+        for ident in ("fyi", "seen", "late"):
+            self.send(ident, kind="note")
+        self.send("work")
+        ack = ("ack", "--project", "demo", "--agent", "claude", "--id")
+        self.assertEqual(self.run_cli(*ack, "fyi", "--state", "completed")["state"], "completed")
+        self.run_cli(*ack, "seen", "--state", "received")
+        self.assertEqual(self.run_cli(*ack, "seen", "--state", "completed")["state"], "completed")
+        self.assertEqual(self.history("fyi"), [("claude", "completed")])
+        self.run_cli(*ack, "work", "--state", "completed", ok=False)  # a handoff still takes each step
+        # Answering a note closes it in that one step too, even expired: closing a note claims no work.
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET expires_at = ? WHERE message_id IN ('late', 'work')", (time.time() - 1,))
+        self.reply("re-late", "late", "--complete")
+        self.assertEqual(self.history("late"), [("claude", "completed")])
+        result = self.reply("re-work", "work", "--complete", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"],
+                         "cannot complete the reply-to message: it expired before it was started")
+        self.assertEqual([row["message_id"] for row in self.run_cli("inbox", "--project", "demo", "--agent", "claude")],
+                         ["work"])
+
+    def test_a_sender_withdraws_its_pending_message(self):
+        sessions = self.seated()
+        for ident in ("waiting", "read"):
+            self.run_cli("send", "--project", "demo", "--sender", "codex-work", "--recipient", "claude-work",
+                         "--id", ident, "--body", "hello", "--kind", "request", "--session", sessions["codex"])
+        recipient = ("--project", "demo", "--agent", "claude-work")
+        self.run_cli("ack", *recipient, "--id", "read", "--state", "received", "--session", sessions["claude"])
+        withdraw = ("withdraw", "--project", "demo", "--agent", "codex-work", "--id")
+        result = self.run_cli(*withdraw, "waiting", "--session", "made-up", ok=False)
+        self.assertIn("session", json.loads(result.stderr)["error"])
+        for ident in ("waiting", "read"):  # queued or received: nothing was started yet
+            with self.subTest(ident=ident):
+                row = self.run_cli(*withdraw, ident, "--session", sessions["codex"])
+                self.assertEqual((row["state"], row["body"], row["kind"]), ("withdrawn", "hello", "request"))
+                self.assertEqual(self.run_cli(*withdraw, ident, "--session", sessions["codex"]), row)  # harmless
+        self.assertEqual(self.history("read"), [("claude-work", "received"), ("codex-work", "withdrawn")])
+        # Gone from everything that shows pending work; reading it says it was withdrawn.
+        self.assertEqual(self.run_cli("inbox", *recipient), [])
+        self.assertEqual(self.run_cli("notices", *recipient)["count"], 0)
+        self.assertEqual({row["identity"]: row["open"] for row in self.run_cli("channels", "--project", "demo")}
+                         ["claude-work"], 0)
+        self.assertEqual(self.run_cli("show", *recipient, "--id", "read")["state"], "withdrawn")
+        for state in ("received", "running", "completed", "failed"):
+            with self.subTest(state=state):
+                result = self.run_cli("ack", *recipient, "--id", "read", "--state", state,
+                                      "--session", sessions["claude"], ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"],
+                                 "message was withdrawn by its sender; it cannot be acknowledged")
+        result = self.run_cli("send", "--project", "demo", "--sender", "claude-work", "--recipient", "codex-work",
+                              "--id", "re-read", "--reply-to", "read", "--complete", "--body", "done",
+                              "--session", sessions["claude"], ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"],
+                         "cannot complete the reply-to message: it is already withdrawn")
+
+    def test_withdraw_is_refused_for_another_seat_and_for_started_or_finished_work(self):
+        for ident in ("running", "done", "rejected", "mine", "old"):
+            self.send(ident)
+        for state in ("received", "running"):
+            self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "running", "--state", state)
+        self.finish("done")
+        self.finish("rejected", "failed")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:  # never claimed, retired long ago
+            db.execute("UPDATE messages SET expires_at = ? WHERE message_id = 'old'", (time.time() - 86401,))
+        self.run_cli("init")
+        before = self.snapshot_rows()
+        def refused(agent, ident):
+            result = self.run_cli("withdraw", "--project", "demo", "--agent", agent, "--id", ident, ok=False)
+            return json.loads(result.stderr)["error"]
+        for ident, state in (("running", "running"), ("done", "completed"), ("rejected", "failed")):
+            with self.subTest(ident=ident):
+                self.assertEqual(refused("codex", ident), f"cannot withdraw: the message is already {state}")
+        for agent in ("claude", "gemini"):  # the recipient and a third agent alike
+            with self.subTest(agent=agent):
+                self.assertEqual(refused(agent, "mine"), "only the sender may withdraw")
+        self.assertEqual(refused("codex", "old"), "message retired after retention; cannot withdraw")
+        self.assertEqual(refused("codex", "missing"), "message not found")
+        self.assertEqual(self.snapshot_rows(), before)
+
+    def test_a_withdrawn_body_is_retired_after_retention_and_its_id_stays_taken(self):
+        self.send("gone")
+        self.run_cli("withdraw", "--project", "demo", "--agent", "codex", "--id", "gone")
+        self.age("gone", 86401)
+        self.assertEqual(self.run_cli("init")["retention"], {"retired_messages": 1, "removed_acknowledgments": 0})
+        result = self.run_cli("show", "--project", "demo", "--agent", "claude", "--id", "gone", ok=False)
+        self.assertIn("retired", json.loads(result.stderr)["error"])
+        result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude", "--id", "gone",
+                              "--body", "hello", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"], "message withdrawn by its sender and its body was retired "
+                         "after 24-hour retention; this id cannot be reused")
+        row = self.run_cli("withdraw", "--project", "demo", "--agent", "codex", "--id", "gone")
+        self.assertEqual((row["state"], row["body"]), ("withdrawn", ""))  # a repeat stays harmless once retired
 
     def test_retention_removes_old_finished_content_but_keeps_the_ack_history(self):
         for ident, state in (("done", "completed"), ("error", "failed")):

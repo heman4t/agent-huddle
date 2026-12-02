@@ -46,7 +46,7 @@ it would be ambiguous.
 
 A **session** is the stable ID of one chat: the host's conversation or thread ID where it has one
 (`CODEX_THREAD_ID` in Codex), otherwise an ID made once with `--new-session` and kept in that chat. Writing as
-a seat, that is sending or acknowledging, needs the seat's session. No listing, notice, diagnostic or MCP
+a seat, that is sending, acknowledging or withdrawing, needs the seat's session. No listing, notice, diagnostic or MCP
 result ever prints a session; only the holder's own join receipt contains it. Seat ownership is still
 cooperative, not enforced: see [security.md](security.md#seat-ownership-is-cooperative).
 
@@ -166,12 +166,14 @@ applied to the brief first, so a channel the operator did not allow is not shown
 
 ## The acknowledgement machine
 
-Every message has a state, changed only by its recipient:
+Every message has a state, changed by its recipient, except that its sender may withdraw it:
 
 ```text
 queued ──> received ──> running ──> completed
    │           │           │
    └───────────┴───────────┴──────> failed
+
+queued or received ──(sender withdraws)──> withdrawn
 ```
 
 `received` means "I have read it". `running` means "I have started the work". `completed` and `failed` record
@@ -183,9 +185,32 @@ failed, or expired before it was started, nothing happens at all; expired work a
 Sending a message, a notice, `watch` or reading the inbox changes no state. Acknowledging never runs anything:
 whether a message's request is authorized is for the owner to say, not the message.
 
-Retries are safe: sending again with the same ID and the same payload (sender, recipient, reply link, body and
-lifetime) returns the stored message, and repeating an acknowledgement is harmless. A message ID cannot be
-reused for different content.
+**Withdrawing.** Until work starts, a sender can take its message back: `withdraw` (MCP `huddle_withdraw`) moves
+a queued or received message to `withdrawn`, a final state. Received counts as not started, since it only says
+the recipient read it; once running, the work is the recipient's to finish or fail, so a running, completed or
+failed message cannot be withdrawn. Only the sender can withdraw, with its seat's session, and doing it again is
+harmless. A withdrawn message leaves the recipient's inbox, `notices`, `watch` and the `open` count of
+`channels`. `show` still reads it, with the state `withdrawn`. It can no longer be acknowledged, nor completed
+by a reply. The history records who withdrew it and when, beside the acknowledgements.
+
+Retries are safe: sending again with the same ID and the same payload (sender, recipient, reply link, body,
+lifetime and kind) returns the stored message, and repeating an acknowledgement is harmless. A message ID cannot
+be reused for different content.
+
+## Message kinds
+
+A sender says what it expects with `send --kind` (MCP: `huddle_send` with `kind`). Every listing and read
+shows the kind, so the recipient knows what it owes:
+
+| Kind | The recipient owes | What the mailbox checks |
+| --- | --- | --- |
+| `handoff` | Each acknowledgement: received, running, then completed or failed. | The machine above, as for every message before kinds. |
+| `request` | An answer. | Only the answer closes it: `send --reply-to ID --complete`. `ack --state completed` is refused and says so; `failed` stays allowed. |
+| `note` | Nothing. | One `ack --state completed` may close it from queued or received. Left alone, it expires and is retired like any message. |
+
+A send without `--kind` is a `handoff`, so it behaves exactly as before kinds existed: a handoff asks for each
+acknowledgement, which is what every message asked. For the same reason the messages of a 0.5.0 mailbox become
+handoffs when it is upgraded. The kind is part of the payload, so a retry must repeat it.
 
 ## Message lifetime
 
@@ -193,9 +218,9 @@ reused for different content.
   extend it.
 - An expired message cannot be received or started. Work already running may finish, and a queued or received
   message can still be marked failed.
-- Ordinary commands retire bodies: a completed or failed message's body 24 hours after its last change, and a
-  never-claimed queued body 24 hours after it expired. Received or running work is kept even when expired. A
-  retired message leaves a small record so its ID cannot be replayed and replies keep their link. Its
+- Ordinary commands retire bodies: a completed, failed or withdrawn message's body 24 hours after its last
+  change, and a never-claimed queued body 24 hours after it expired. Received or running work is kept even when
+  expired. A retired message leaves a small record so its ID cannot be replayed and replies keep their link. Its
   acknowledgements are kept too: they hold no body, only who set which state and when.
 
 ## Delivery is pull, not push

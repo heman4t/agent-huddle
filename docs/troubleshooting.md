@@ -25,7 +25,7 @@ the mailbox, not only Agent Huddle.
 **What does.** Register the MCP adapter in `~/.codex/config.toml`, once per machine, as
 [hosts.md](hosts.md#codex) and [PROVIDERS.md](../PROVIDERS.md) show. Codex starts an MCP server as its own
 process rather than as a sandboxed command ([permissions](https://learn.chatgpt.com/docs/permissions)), so
-`huddle_join`, `huddle_send` and `huddle_ack` can write the mailbox. Remember that a fixed `HUDDLE_SESSION` in
+`huddle_join`, `huddle_send`, `huddle_ack` and `huddle_withdraw` can write the mailbox. Remember that a fixed `HUDDLE_SESSION` in
 that registration makes every Codex chat the same seat. A guided `agent-huddle setup` that does this for you is
 planned for 0.6.0.
 
