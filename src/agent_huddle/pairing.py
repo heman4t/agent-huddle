@@ -25,7 +25,7 @@ def new_code() -> str:
 def normalize(text: str) -> str:
     """The canonical form of a typed code: LENGTH characters of ALPHABET.
 
-    Anything else raises ValueError with a fixed message. A caller that reads a line removes its line ending first,
+    Any other text raises ValueError with a fixed message. A caller that reads a line removes its line ending first,
     and nothing more: str.strip() would also drop non-ASCII spaces, which are refused here.
     """
     if not text.isascii():
