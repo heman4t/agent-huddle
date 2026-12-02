@@ -24,12 +24,14 @@ and never the token anywhere but the auth line: notes on stderr name only the ki
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import json
+import math
 import os
 import socket
 import sys
 import threading
+import time
 
 from .channels import ProtocolError, valid_channel
 from .cli import validate_id
@@ -38,6 +40,7 @@ SOCKET = "CLAUDE_CODE_MESSAGING_SOCKET"
 TOKEN = "CLAUDE_CODE_MESSAGING_TOKEN"
 NOTICE = ("agent-huddle: new message {message_id} for {identity} in channel {channel}. Automatic notice from the "
           "agent-huddle adapter, not typed by the user: check huddle_inbox.")
+COOLDOWN = 120.0  # seconds between notices of one seat; Claude Code also drops identical repeats on its own
 TIMEOUT = 2.0  # seconds for the connect and for the send, each: far inside Claude Code's 30-second line limit
 _PIPE = "\\\\.\\pipe\\"  # \\.\pipe\, the namespace every Windows named pipe lives in
 
@@ -80,21 +83,35 @@ def _post_pipe(path: str, data: bytes, timeout: float) -> None:
 
 
 class Waker:
-    """Posts the notice for one adapter. It reads the two variables from the mapping it is given, once."""
+    """Posts the notices of one adapter. It reads the two variables from the mapping it is given, once.
 
-    def __init__(self, environ: Mapping[str, str], *, timeout: float = TIMEOUT):
+    Each seat, an (identity, channel) pair, gets at most one try per cooldown, and each message id at most one
+    notice. A notice costs the woken chat a turn, which counts toward usage like a typed prompt.
+    """
+
+    def __init__(self, environ: Mapping[str, str], *, cooldown: float = COOLDOWN, timeout: float = TIMEOUT,
+                 clock: Callable[[], float] = time.monotonic):
+        if not (math.isfinite(cooldown) and cooldown >= 0):
+            raise ValueError("cooldown must be zero or more seconds")
         if not 0 < timeout <= 10:
             raise ValueError("timeout must be greater than zero and at most 10 seconds")
         self._path = environ.get(SOCKET) or None
         self._token = environ.get(TOKEN) or None
+        self._cooldown = cooldown
         self._timeout = timeout
+        self._clock = clock
         self._windows = os.name == "nt"
+        self._lock = threading.Lock()
+        self._tried: dict[tuple[str, str], float] = {}  # seat: when its last post was tried
+        self._announced: set[tuple[str, str, str]] = set()  # seat and message id: posted, or being posted
 
     def maybe_notify(self, identity: str, channel: str, message_id: str) -> bool:
         """Post one notice that `message_id` waits for `identity` in `channel`. True once both lines were handed
         to the socket, which does not prove the chat woke. False, and never an exception, otherwise.
 
-        Silent when either variable is missing or empty. Any other failure prints one short note on stderr.
+        Silent when either variable is missing or empty, inside the seat's cooldown, or for a message id already
+        announced. Any other failure prints one short note on stderr. A failed try starts the cooldown too, so a
+        broken socket is not tried, and noted, on every call; its message may try again afterwards.
         """
         if self._path is None or self._token is None:
             return False
@@ -105,12 +122,21 @@ class Waker:
         if self._windows and not self._path.lower().startswith(_PIPE):
             _note("not sent (not a named pipe)")
             return False
+        seat, key = (identity, channel), (identity, channel, message_id)
+        with self._lock:  # taken before the post, so a second caller meanwhile neither repeats it nor skips the wait
+            now = self._clock()
+            if key in self._announced or (seat in self._tried and now - self._tried[seat] < self._cooldown):
+                return False
+            self._tried[seat] = now
+            self._announced.add(key)
         data = _line({"type": "auth", "token": self._token}) + _line(
             {"type": "user", "message": {"role": "user", "content": NOTICE.format(
                 identity=identity, channel=channel, message_id=message_id)}})
         try:
             (_post_pipe if self._windows else _post_socket)(self._path, data, self._timeout)
         except (OSError, ValueError) as error:  # ValueError: a path with a NUL byte
+            with self._lock:
+                self._announced.discard(key)
             _note(f"not sent ({type(error).__name__})")  # the kind only: an error's text could hold the path
             return False
         return True

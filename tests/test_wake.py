@@ -40,8 +40,8 @@ def short_directory(test):
 class Inbox:
     """A listening AF_UNIX socket. received() accepts what is waiting and reads each connection to its end."""
 
-    def __init__(self, test, *, receive_buffer=None):
-        self.path = os.path.join(short_directory(test), "inbox.sock")
+    def __init__(self, test, *, receive_buffer=None, path=None):
+        self.path = path or os.path.join(short_directory(test), "inbox.sock")
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         if receive_buffer is not None:
             self.server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
@@ -141,6 +141,52 @@ class PostTests(unittest.TestCase):
         self.assertFalse(sent)
         self.assertRegex(err, r"\Aagent-huddle: wake notice not sent \(\w+\)\n\Z")
         self.assertNotIn("MARKER", err)
+
+
+class Clock:
+    """A monotonic clock the test moves by hand."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+@unittest.skipUnless(HAS_UNIX, "AF_UNIX is missing (Windows); the wake uses a named pipe there")
+class CooldownTests(unittest.TestCase):
+    def test_one_notice_per_seat_per_cooldown_of_120_seconds_by_default(self):
+        inbox, clock = Inbox(self), Clock()
+        waker = wake.Waker(environ(inbox.path), clock=clock)
+        self.assertEqual(notify(waker, "builder-release", "release", "msg-001"), (True, ""))
+        clock.now += 119
+        self.assertEqual(notify(waker, "builder-release", "release", "msg-002"), (False, ""))
+        self.assertEqual(notify(waker, "builder-review", "review", "msg-003"), (True, ""))  # a seat of its own
+        clock.now += 1
+        # The message held back by the cooldown was not marked announced, so its notice goes now.
+        self.assertEqual(notify(waker, "builder-release", "release", "msg-002"), (True, ""))
+        self.assertEqual(len(inbox.received()), 3)
+
+    def test_a_message_id_is_announced_once_even_after_the_cooldown(self):
+        inbox, clock = Inbox(self), Clock()
+        waker = wake.Waker(environ(inbox.path), clock=clock, cooldown=0)
+        self.assertEqual(notify(waker, *SEAT), (True, ""))
+        clock.now += 1000
+        self.assertEqual(notify(waker, *SEAT), (False, ""))
+        self.assertEqual(notify(waker, "builder-release", "release", "msg-002"), (True, ""))
+        self.assertEqual(len(inbox.received()), 2)
+
+    def test_a_failed_post_waits_out_the_cooldown_then_its_message_may_try_again(self):
+        path, clock = os.path.join(short_directory(self), "inbox.sock"), Clock()
+        waker = wake.Waker(environ(path), clock=clock)
+        sent, err = notify(waker, *SEAT)  # nothing listens yet
+        self.assertEqual((sent, err.startswith("agent-huddle: wake notice not sent")), (False, True))
+        clock.now += 60
+        self.assertEqual(notify(waker, *SEAT), (False, ""))  # no second try, so no second note
+        inbox = Inbox(self, path=path)
+        clock.now += 60
+        self.assertEqual(notify(waker, *SEAT), (True, ""))
+        self.assertEqual(len(inbox.received()), 1)
 
 
 class SilentTests(unittest.TestCase):
