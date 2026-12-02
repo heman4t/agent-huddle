@@ -9,6 +9,11 @@ Each one can get up to three things from Agent Huddle:
    commands. Set-up and limits are in [PROVIDERS.md](../PROVIDERS.md).
 3. **A notice hook** (optional): a host hook that tells the chat when mail is waiting for its seat.
 
+**One page per host** says what `agent-huddle setup` does there, what a new chat then does, what still asks you
+and what cannot be done: [Claude Code](hosts/claude-code.md), [Codex](hosts/codex.md),
+[Gemini CLI](hosts/gemini-cli.md), [Antigravity](hosts/antigravity.md) and [Cursor](hosts/cursor.md). Setup does
+not register Copilot CLI.
+
 Agent Huddle never writes a host's settings or MCP configuration. `hosts install --yes` writes skill files
 and nothing else. Hooks and MCP registrations are written by you, by hand or with the host's own command.
 

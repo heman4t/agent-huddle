@@ -12,6 +12,7 @@ VERSION = "0.5.0"
 ROOT = Path(__file__).resolve().parent
 SOURCE = """LICENSE AGENTS.md CLAUDE.md GEMINI.md START_HERE.md README.md INSTALL.md DEVELOPING.md NOTICE.md PROVIDERS.md CHANGELOG.md
 docs/tutorial.md docs/hosts.md docs/commands.md docs/concepts.md docs/security.md docs/troubleshooting.md docs/upgrading.md docs/ALTERNATIVES.md
+docs/hosts/claude-code.md docs/hosts/codex.md docs/hosts/gemini-cli.md docs/hosts/antigravity.md docs/hosts/cursor.md
 examples/provider-mcp.json pyproject.toml bootstrap.py huddle.py bundle.py examples/config.json examples/brief.json .agents/skills/agent-huddle/SKILL.md
 .claude-plugin/marketplace.json .cursor-plugin/marketplace.json plugins/agent-huddle/.claude-plugin/plugin.json plugins/agent-huddle/plugin.json plugins/agent-huddle/.antigravity-plugin/plugin.json plugins/agent-huddle/gemini-extension.json plugins/agent-huddle/skills/agent-huddle/SKILL.md
 src/agent_huddle/__init__.py src/agent_huddle/__main__.py src/agent_huddle/cli.py src/agent_huddle/mcp_server.py src/agent_huddle/channels.py src/agent_huddle/discovery.py src/agent_huddle/team.py src/agent_huddle/diagnostics.py src/agent_huddle/snapshot.py src/agent_huddle/foundation.py src/agent_huddle/hosts.py src/agent_huddle/notice_state.py

@@ -219,7 +219,9 @@ the same options and check it:
 `--check` writes nothing: where a host's user entry is this installation's command, it starts that adapter and
 calls its read-only `huddle_info` tool once. It does not show that the host loads the tools. Any of these
 commands exits 2 when its report says `"ok": false`, for example when Claude Code or Gemini CLI is found but
-its program is not; read `notes`.
+its program is not; read `notes`. What a new chat then does in each host, and what still asks the owner, is on
+that host's page: [Claude Code](docs/hosts/claude-code.md), [Codex](docs/hosts/codex.md),
+[Gemini CLI](docs/hosts/gemini-cli.md), [Antigravity](docs/hosts/antigravity.md), [Cursor](docs/hosts/cursor.md).
 
 The files it may write, all at user level (`~` is the home folder):
 

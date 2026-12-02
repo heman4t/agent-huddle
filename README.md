@@ -81,7 +81,9 @@ Run them with the command prefix from the context or a join receipt, shown here 
 
 - [Tutorial](docs/tutorial.md): two chats coordinating, start to finish.
 - [Hosts](docs/hosts.md): Claude Code, Codex, Gemini CLI, Antigravity, Cursor and Copilot CLI; the skill and
-  the notice hooks.
+  the notice hooks. One page per host on the MCP tools that `agent-huddle setup` registers:
+  [Claude Code](docs/hosts/claude-code.md), [Codex](docs/hosts/codex.md), [Gemini CLI](docs/hosts/gemini-cli.md),
+  [Antigravity](docs/hosts/antigravity.md), [Cursor](docs/hosts/cursor.md).
 - [Commands](docs/commands.md): every command and option.
 - [Concepts](docs/concepts.md): projects, channels, seats, sessions, the brief and routes, worktrees,
   message lifetime.
