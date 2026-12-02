@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import hmac
 from functools import wraps
@@ -16,9 +15,10 @@ from typing import Literal
 
 from . import __version__
 from .channels import ProtocolError, SESSION, channel_seats, roster
-from .cli import Mailbox, RETENTION_SECONDS, json_line, load_configuration, validate_id
-from .diagnostics import _schema, doctor
+from .cli import RETENTION_SECONDS, json_line, load_configuration, validate_id
+from .diagnostics import doctor
 from .discovery import discover
+from .mailbox_ops import _ExistingMailbox, _mail  # noqa: F401  both stay importable from here
 from .team import team_join_registration
 
 # Protocol errors that tell a missing ID apart from another seat's message. At this boundary
@@ -88,50 +88,6 @@ def binding(env):
     elif reg["default_channel"] is not None:
         names.add(reg["default_channel"])
     return Binding(reg, role, session, channel, send == "1", channel, frozenset(names))
-
-
-class _ExistingMailbox(Mailbox):
-    """Reuse protocol operations without bootstrapping the store."""
-    def __init__(self, db, routes):
-        self.db, self.routes = db, routes
-
-    def transaction(self):
-        # Retention and the protocol operation share the one write transaction opened by _mail.
-        if not self.db.in_transaction:
-            raise RuntimeError("adapter writes must hold the write transaction")
-        return nullcontext()
-
-
-@contextmanager
-def _mail(bound, *, read_only, leaving=False):
-    if bound.identity is None:
-        raise ProtocolError("this server has not joined its assigned seat; call huddle_join")
-    routes = load_configuration(bound.root)
-    agents = roster(routes, bound.project)
-    # Leave deletes only the exact held row (as the CLI leave), so a roster edit cannot trap it.
-    if not leaving and channel_seats(agents, bound.channel).get(bound.role) != bound.identity:
-        raise ProtocolError("the bound seat is no longer in the configured roster")
-    uri = (bound.root / "mailbox.sqlite3").as_uri() + ("?mode=ro" if read_only else "?mode=rw")
-    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
-        box = _ExistingMailbox(db, routes)
-        if read_only:
-            db.execute("PRAGMA query_only=ON")
-            db.execute("BEGIN")
-            # Same read snapshot for checking layout, current holder and retrieving its messages.
-            _schema(db)
-            box.require_session(bound.project, bound.identity, bound.session)
-            yield box
-        else:
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("PRAGMA synchronous=FULL")
-            db.execute("PRAGMA secure_delete=ON")  # as the CLI: retired bodies must not linger in free pages
-            # The CLI's 24-hour retention pass, limited to the bound project, then the protocol
-            # operation, which checks the current holder inside this write transaction.
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                _schema(db)  # as the CLI: an incompatible layout is refused before any write
-                box.retire_finished(project=bound.project)
-                yield box
 
 
 def build(env):
