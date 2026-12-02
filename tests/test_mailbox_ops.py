@@ -41,7 +41,7 @@ class MailboxOpsTests(unittest.TestCase):
 
     def insert(self, row):
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
-            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", row)
+            db.execute("INSERT INTO messages (project, message_id, sender, recipient, reply_to, body, created_at, expires_at, state, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", row)
 
     def test_the_env_bound_server_reexports_the_moved_operations(self):
         from agent_huddle import mailbox_ops, mcp_server

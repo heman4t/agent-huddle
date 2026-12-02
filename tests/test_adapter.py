@@ -129,7 +129,7 @@ class AdapterTests(unittest.TestCase):
     def message(self, message_id, sender, recipient, body="hello", state="queued"):
         now = time.time()
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
-            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO messages (project, message_id, sender, recipient, reply_to, body, created_at, expires_at, state, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                        ("demo", message_id, sender, recipient, None, body, now, now + 600, state, now))
 
     def test_info_says_where_identity_and_workspace_come_from_and_writes_nothing(self):

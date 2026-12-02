@@ -185,7 +185,7 @@ def team_leave_registration(registration: dict, agent: str, session: str, channe
     with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
-        _schema(db)
+        upgrade(db)  # as the join: a 0.5.0 store is upgraded, an incompatible one refused
         result = _JoiningStore(db, routes).membership(project, role, channel, session, leave=True)
     if after_commit is not None:
         after_commit()
