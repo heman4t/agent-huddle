@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-02)
 
 The mailbox format changes: the first command that opens a 0.5.0 mailbox upgrades it in place, and 0.5.0 then
 refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.md#05-to-06)).
