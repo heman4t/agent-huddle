@@ -44,6 +44,14 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
 - [docs/ALTERNATIVES.md](docs/ALTERNATIVES.md) adds a re-check of the rival tools on 2026-12-02 and status notes
   for 0.5.0. The README lists Python 3.14 among the CI platforms.
 
+**Fixed**
+
+- Windows: the workspace launcher `.agent-huddle/join.py` starts the join and waits for it, then exits with its
+  status. It used `os.execv`, which on Windows starts the program as a separate process, splits every argument
+  holding a space (the workspace path, when a folder in it has one) and ends the launcher at once with status 0:
+  the join failed, and the caller saw success and no receipt. Bind the workspace again to replace a 0.5.0
+  launcher, as a rebind replaces the 0.3.0 and 0.4.0 ones; on other systems the launcher works as before.
+
 **Tests**
 
 - Regression tests for failure modes other agent mailboxes have hit ([ALTERNATIVES.md](docs/ALTERNATIVES.md)): no
