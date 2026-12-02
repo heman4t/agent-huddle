@@ -247,6 +247,25 @@ class MachineKeyTests(unittest.TestCase):
                 finally:
                     other.unlink()
 
+    @unittest.skipIf(os.name == "nt", "hard links of a POSIX first start")
+    def test_a_reader_leaves_another_starts_staged_file_alone(self):
+        # Three starts at once: the first linked its key and is about to remove its staged name; the second has
+        # staged its own file and not yet linked it. A reader removes only the name of the key it read: the second
+        # start's file is not the key, and removing it would make that start's link fail.
+        from agent_huddle.chatseat import load_machine_key, machine_key_path
+        path = machine_key_path(self.environ, home=self.home)
+        path.parent.mkdir(parents=True, mode=0o700)
+        first = path.parent / ".machine.key-first000.tmp"
+        first.write_bytes(b"k" * 32)
+        first.chmod(0o600)
+        os.link(first, path)
+        second = path.parent / ".machine.key-second00.tmp"
+        second.write_bytes(b"s" * 32)
+        second.chmod(0o600)
+        self.assertEqual(load_machine_key(path), b"k" * 32)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [second.name, "machine.key"])
+        self.assertEqual(second.read_bytes(), b"s" * 32)
+
 
 class PublicPrivacyTests(unittest.TestCase):
     def test_info_join_error_and_stderr_hide_chat_and_machine_secrets(self):

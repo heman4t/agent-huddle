@@ -17,7 +17,8 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
-from .channels import MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting, parse_seat, prompt, roster
+from .channels import (FINISHED, FINISHED_SQL, MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting,
+                       parse_seat, prompt, roster)
 from .diagnostics import _schema
 
 TRANSITIONS = {
@@ -34,10 +35,6 @@ RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (fa
                     "withdrawn": "withdrawn by its sender"}
 # Before work starts, a sender may withdraw its message: a terminal state, reached outside the ack machine.
 WITHDRAWABLE = ("queued", "received")
-# The final states: nothing more is owed, and the body is retired 24h after the last change. As SQL, for the
-# queries that must match the partial indexes, which name the same states.
-FINISHED = ("completed", "failed", "withdrawn")
-FINISHED_SQL = "(" + ",".join(f"'{state}'" for state in FINISHED) + ")"
 # What a message asks of its recipient: a note nothing, a request an answer, a handoff each acknowledgement.
 KINDS = ("note", "request", "handoff")
 # What every message was before kinds existed: it is acknowledged step by step.

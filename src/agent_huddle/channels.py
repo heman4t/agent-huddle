@@ -10,6 +10,10 @@ from pathlib import Path
 
 CHANNEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?\Z")
 SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+# The final states: nothing more is owed, and the body is retired 24h after the last change. As SQL, for the
+# queries that must match the partial indexes, which name the same states. Here, not in cli, which imports this module.
+FINISHED = ("completed", "failed", "withdrawn")
+FINISHED_SQL = "(" + ",".join(f"'{state}'" for state in FINISHED) + ")"
 
 
 class ProtocolError(ValueError):
@@ -156,8 +160,8 @@ class ChannelStore:
             ):
                 held.add(identity)
                 note(identity, at)
-            sql = """SELECT sender,recipient,state,expires_at,updated_at FROM messages
-                      WHERE project=? AND state NOT IN ('completed','failed','withdrawn')
+            sql = f"""SELECT sender,recipient,state,expires_at,updated_at FROM messages
+                      WHERE project=? AND state NOT IN {FINISHED_SQL}
                       AND (expires_at>? OR state='running')"""
             for sender, recipient, _, expires, at in self.db.execute(sql, (project, now)):
                 note(sender, at)
