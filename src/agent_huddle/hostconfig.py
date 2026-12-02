@@ -353,8 +353,14 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
 
 def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) -> dict:
     report = {"receipt": str(state / "receipt.json"), "dry_run": not yes,
-              "restored": [], "removed": [], "unregistered": [], "already_absent": [], "kept": [], "notes": []}
+              "restored": [], "removed": [], "unregistered": [], "already_absent": [], "kept": [], "notes": [],
+              "receipt_found": True}
     if not read_receipt(state)["files"]:
+        if not os.path.lexists(state / "receipt.json"):
+            # A completed undo leaves an empty receipt. No receipt at all usually means another state directory.
+            report["receipt_found"] = False
+            report["notes"].append(f"no setup receipt at {state / 'receipt.json'}. If setup ran with another "
+                                   "XDG_STATE_HOME (LOCALAPPDATA on Windows), rerun with it set.")
         return report
     with _setup_lock(state) if yes else nullcontext():
         receipt = read_receipt(state)
@@ -1026,7 +1032,7 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
     paths.add(key)
     if undo:
         result = undo_edits(state, yes=yes, home=home, allowed_paths=paths)
-        return {"operation": "undo", "applied": yes, "ok": not result["kept"], "result": result}
+        return {"operation": "undo", "applied": yes, "ok": result["receipt_found"] and not result["kept"], "result": result}
 
     names = tuple(dict.fromkeys(names)) if names is not None else detected_hosts(home, codex_home)
     for name in names:

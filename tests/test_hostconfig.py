@@ -859,6 +859,21 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertTrue(self.setup_command(None, codex_home=lower, undo=True, yes=True)["ok"])
         self.assertFalse((upper / "config.toml").exists())
 
+    def test_undo_without_a_receipt_is_not_reported_as_success(self):
+        (self.home / ".cursor").mkdir()
+        self.setup_command(yes=True)
+        other = str(self.home / "other-state")
+        with mock.patch.dict(os.environ, XDG_STATE_HOME=other, LOCALAPPDATA=other):
+            result = self.setup_command(None, undo=True, yes=True)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("no setup receipt" in note for note in result["result"]["notes"]))
+        self.assertIn("agent-huddle", (self.home / ".cursor" / "mcp.json").read_text())
+        # A completed undo leaves an empty receipt, so a repeat is a clean no-op.
+        self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+        repeat = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(repeat["ok"])
+        self.assertEqual(repeat["result"]["notes"], [])
+
     def test_rows_recorded_under_another_codex_home_are_kept_and_the_rest_is_undone(self):
         custom = self.home.parent / "custom-codex"
         custom.mkdir()
