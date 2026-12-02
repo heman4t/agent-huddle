@@ -1347,6 +1347,43 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertTrue(undone["ok"])
         self.assertEqual(json.loads(path.read_bytes()), {"theme": "dark"})
 
+    def test_a_first_install_interrupted_twice_with_host_edits_between_finishes_on_an_identical_retry(self):
+        # Found by Codex: each retry moved the receipt's previous file hash, from which the entry's absence was inferred.
+        path = self.home / ".gemini" / "settings.json"
+        path.parent.mkdir()
+        replace = os.replace
+
+        def interrupt_replace(src, dst):
+            if Path(dst) == path:
+                raise OSError("interrupted")
+            replace(src, dst)
+
+        for initial in (b'{"theme": "light"}\n', None):
+            with self.subTest(existing=initial is not None):
+                if initial is not None:
+                    path.write_bytes(initial)
+                which, verify = self.native_hosts()
+                with which, verify:
+                    for theme in ("dark", "solarized"):
+                        with mock.patch.object(os, "replace", side_effect=interrupt_replace), \
+                                mock.patch.object(hostconfig, "_place", side_effect=OSError("interrupted")), \
+                                self.assertRaisesRegex(OSError, "interrupted"):
+                            self.setup_command(("gemini-cli",), yes=True)
+                        self.assertNotIn(b"agent-huddle", path.read_bytes() if path.exists() else b"")
+                        receipt = Path(self.setup_command(("gemini-cli",))["receipt"])
+                        # The receipt says so itself: there was no entry before this first install.
+                        self.assertIsNone(hostconfig.read_receipt(receipt.parent)["files"][str(path)]["previous_entry_sha256"])
+                        path.write_bytes(json.dumps({"theme": theme}).encode())  # The host changes its own setting.
+                    finished = self.setup_command(("gemini-cli",), yes=True)
+                self.assertTrue(finished["ok"], finished)
+                config = json.loads(path.read_bytes())
+                self.assertEqual((config["theme"], list(config["mcpServers"])), ("solarized", ["agent-huddle"]))
+                undone = self.setup_command(None, undo=True, yes=True)
+                self.assertTrue(undone["ok"], undone)
+                self.assertEqual(undone["result"]["unregistered"], [str(path)])
+                self.assertEqual(json.loads(path.read_bytes()), {"theme": "solarized"})
+                path.unlink()
+
     def test_applying_a_registration_preserves_unrelated_json_bytes(self):
         path = self.home / ".cursor/mcp.json"
         path.parent.mkdir()

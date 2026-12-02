@@ -366,8 +366,10 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
                 # The new bytes keep edits made by the host or the owner, so the backup no longer restores them.
                 row["entry_only"] = True
             if edit.host in _HOST_CLIENTS:
-                if "previous" not in row and "entry_sha256" in row:
-                    row["previous_entry_sha256"] = row["entry_sha256"]
+                if "previous" not in row:
+                    # The entry an unfinished write leaves in place, null before a first install. A retry keeps it:
+                    # the file hash in `previous` moves when the host edits the file, the entry does not.
+                    row["previous_entry_sha256"] = row.get("entry_sha256")
                 if edit.host == "codex":
                     row["entry_sha256"] = _codex_fingerprint(_codex_block(edit.after.decode("utf-8")))
                 else:
@@ -573,12 +575,9 @@ def _entry_matches(row, host, data):
     if row is None or host not in _HOST_CLIENTS or "entry_sha256" not in row:
         return False
     accepted = {row["entry_sha256"]}
-    if "previous" in row:
-        # An interrupted apply leaves the earlier entry, or none when it was the first install.
-        if "previous_entry_sha256" in row:
-            accepted.add(row["previous_entry_sha256"])
-        elif row["previous"] == row["before"]:
-            accepted.add(None)
+    if "previous" in row and "previous_entry_sha256" in row:
+        # An interrupted apply leaves the entry recorded before it: none (null) when it was the first install.
+        accepted.add(row["previous_entry_sha256"])
     try:
         return _entry_removal(host, data, None)[0] in accepted
     except (ValueError, RecursionError):
