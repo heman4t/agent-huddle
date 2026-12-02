@@ -237,7 +237,7 @@ class TransportTests(unittest.TestCase):
         server = build({**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"})  # every tool, huddle_send too
         read_only = {tool.name for tool in asyncio.run(server.list_tools()) if tool.annotations.read_only_hint}
         security = (SRC.parent / "docs" / "security.md").read_text(encoding="utf-8")
-        adapter = security.split("## The optional MCP adapter", 1)[1].split("\n## ", 1)[0]
+        adapter = security.split("## The operator's MCP server, `agent-huddle-mcp`", 1)[1].split("\n## ", 1)[0]
         (passage,) = [item for item in adapter.split("\n- ") if "`-wal`" in item]
         self.assertEqual(set(re.findall(r"`(huddle_\w+)`", passage)), read_only)
         self.call(server, "huddle_join")
