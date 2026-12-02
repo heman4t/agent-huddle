@@ -10,7 +10,7 @@ at most a channel and, when the host names no usable folder, a workspace. For ea
 The lease ends with huddle_leave, at stdin EOF, SIGTERM or SIGINT (serve() returns, then every lease is closed), or
 with the process, however it ends. With the seat row, the join records in the same transaction which adapter chat
 holds the seat (the adapter_seats table): its session, role, host, this machine's fingerprint (chatseat.py), when the
-chat last made a call (every tool call by a chat that holds a seat renews it) and whether it holds the seat's lease.
+chat last wrote, and whether it holds the seat's lease. Reading never renews that timestamp or acquires a lease.
 
 Another chat on the same machine and in the same role may take a recorded adapter seat once its holder's OS
 lock is free. Windows can release a dead process's lock after a delay, so a takeover retries for up to _TAKEOVER
