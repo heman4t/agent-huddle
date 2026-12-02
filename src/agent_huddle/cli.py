@@ -393,12 +393,17 @@ class Mailbox(ChannelStore):
         The ack machine's rules, checked here first so that a retry's error can say its reply is stored: an open
         message only, and an expired one only if no step left is receiving or starting it, which an expired message
         cannot take. A note closes in one step, as ack allows; other kinds take every step. A new reply never completes
-        a message twice; a retry of the reply that completed it is harmless. This is how a request is completed.
+        a message twice; a retry of the reply that completed it is harmless. A withdrawn reply, never seen by its
+        recipient, completes nothing that is still open. This is how a request is completed.
         """
         original = self.get(reply.project, reply.reply_to)
         problem = None
         if original.state in ("failed", "withdrawn") or (new and original.state == "completed"):
             problem = f"it is already {original.state}"
+        elif reply.state == "withdrawn" and original.state != "completed":
+            # A withdrawn reply never reaches its recipient, so it cannot be the answer that completes the message.
+            raise ProtocolError("cannot complete the reply-to message: the reply under this id was withdrawn; "
+                                "send the answer under a new id")
         else:
             steps = ("queued", "received", "running", "completed")
             path = ("completed",) if original.kind == "note" else steps[steps.index(original.state) + 1:]

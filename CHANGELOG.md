@@ -47,7 +47,9 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   with its seat's session; a running, completed or failed message, or another seat's, is refused, and a repeat is
   harmless. A withdrawn message leaves the recipient's inbox, `notices`, `watch` and the `open` count of
   `channels`; `show` and `huddle_read` report it as withdrawn, and `ack` and `send --reply-to ID --complete`
-  refuse it. Its body is retired 24 hours after the withdrawal, and a retry of its send says it was withdrawn.
+  refuse it. A withdrawn reply completes nothing: a retry of it with `--complete` is refused while the message it
+  answers is still open, since the requester never sees it. Its body is retired 24 hours after the withdrawal, and
+  a retry of its send says it was withdrawn.
   `capabilities` lists `withdraw` among the commands that need a seat's session.
 
 **Changed**

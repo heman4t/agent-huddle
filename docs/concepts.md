@@ -191,7 +191,9 @@ the recipient read it; once running, the work is the recipient's to finish or fa
 failed message cannot be withdrawn. Only the sender can withdraw, with its seat's session, and doing it again is
 harmless. A withdrawn message leaves the recipient's inbox, `notices`, `watch` and the `open` count of
 `channels`. `show` still reads it, with the state `withdrawn`. It can no longer be acknowledged, nor completed
-by a reply. The history records who withdrew it and when, beside the acknowledgements.
+by a reply. A withdrawn reply completes nothing either: retried with `--complete`, it is refused while the
+message it answers is still open, since its recipient never sees it; send the answer under a new ID. The
+history records who withdrew it and when, beside the acknowledgements.
 
 Retries are safe: sending again with the same ID and the same payload (sender, recipient, reply link, body,
 lifetime and kind) returns the stored message, and repeating an acknowledgement is harmless. A message ID cannot

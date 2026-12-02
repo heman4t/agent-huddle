@@ -1091,6 +1091,31 @@ class HuddleTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stderr)["error"],
                          "cannot complete the reply-to message: it is already withdrawn")
 
+    def test_a_withdrawn_reply_never_completes_an_open_message_but_its_retry_stays_harmless(self):
+        # Found by Codex: a plain answer, withdrawn, then retried with --complete completed the request, while its only
+        # answer stayed withdrawn and never reached the requester.
+        for ident in ("ask", "answered"):
+            self.send(ident, kind="request")
+        withdraw = ("withdraw", "--project", "demo", "--agent", "claude", "--id")
+        self.reply("re-ask", "ask")
+        self.run_cli(*withdraw, "re-ask")
+        result = self.reply("re-ask", "ask", "--complete", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"], "cannot complete the reply-to message: the reply under "
+                         "this id was withdrawn; send the answer under a new id")
+        self.assertEqual(self.history("ask"), [])
+        self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "ask")["state"], "queued")
+        self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "re-ask")["state"],
+                         "withdrawn")
+        # A new answer still completes it.
+        self.reply("re-ask-again", "ask", "--complete")
+        self.assertEqual(self.history("ask"), [("claude", "received"), ("claude", "running"), ("claude", "completed")])
+        # A reply that completed its message, withdrawn afterwards: a retry of it changes nothing and is not refused.
+        answer = self.reply("re-answered", "answered", "--complete")
+        withdrawn = self.run_cli(*withdraw, "re-answered")
+        self.assertEqual(self.reply("re-answered", "answered", "--complete"), {**answer, **withdrawn})
+        self.assertEqual(self.history("answered"), [("claude", "received"), ("claude", "running"),
+                                                    ("claude", "completed")])
+
     def test_withdraw_is_refused_for_another_seat_and_for_started_or_finished_work(self):
         for ident in ("running", "done", "rejected", "mine", "old"):
             self.send(ident)
