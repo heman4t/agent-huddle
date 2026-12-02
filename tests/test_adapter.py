@@ -193,6 +193,32 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.call(adapter, "huddle_info", meta={"threadId": "thread-a"})["joined"],
                          {"identity": "codex-build", "channel": "build", "lease": "held"})
 
+    def test_codex_writes_nothing_for_a_call_without_its_thread_id_and_info_says_so(self):
+        # One Codex process may serve several chats; a process-wide random key would merge them into one seat.
+        adapter = self.adapter()
+        info = self.call(adapter, "huddle_info")
+        self.assertEqual(info["identity_source"], "random")
+        self.assertIn("_meta.threadId", info["identity_problem"])
+        writes = (("huddle_join", {}), ("huddle_leave", {}), ("huddle_ack", {"message_id": "m-1", "state": "received"}),
+                  ("huddle_send", {"recipient_role": "cursor", "message_id": "m-2", "body": "hi"}))
+        for name, arguments in writes:
+            with self.subTest(name=name, joined=False):
+                self.assertIn("_meta.threadId", self.failure(adapter, name, arguments))
+        self.assertFalse(self.key_file.parent.exists(), "a refused call created the machine key")
+        self.assertEqual(self.seats(), {})
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        self.assertNotIn("identity_problem", self.call(adapter, "huddle_info", meta={"threadId": "thread-a"}))
+        self.message("m-1", "cursor-build", "codex-build")
+        for name, arguments in writes:  # nor once a thread of this process holds a seat
+            with self.subTest(name=name, joined=True):
+                self.assertIn("_meta.threadId", self.failure(adapter, name, arguments, {"threadId": ""}))
+        self.assertEqual(list(self.seats()), ["codex-build"])
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT message_id, state FROM messages").fetchall(), [("m-1", "queued")])
+        cursor = self.adapter(host="cursor")  # other hosts send no chat ID; their random key is the chat's own
+        self.assertNotIn("identity_problem", self.call(cursor, "huddle_info"))
+        self.assertEqual(self.call(cursor, "huddle_join")["identity"], "cursor-build")
+
     def test_two_threads_in_one_adapter_hold_two_seats(self):
         adapter = self.adapter()
         self.assertEqual(self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})["identity"], "codex-build")

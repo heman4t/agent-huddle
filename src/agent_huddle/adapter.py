@@ -61,6 +61,10 @@ STALE = 600  # seconds without a call after which a seat's holder counts as gone
 _REATTACH = 5.0  # seconds the same chat starting again waits for its old process to end
 _TAKEOVER = 3.0 if os.name == "nt" else 0.0  # seconds a takeover waits for Windows to free a dead holder's lock
 _BACKOFF = (0.05, 0.5)  # the first and the longest pause between those retries
+# One Codex process may serve several chats, told apart only by _meta.threadId (n0 host research, 8.1): a process-wide
+# random key in its place would merge them into one seat. So a Codex call without it may read but never write.
+UNTHREADED = ("Codex sent no thread ID (_meta.threadId) with this call. One Codex process may serve several chats, "
+              "so the adapter writes nothing for a call that does not say which chat it is")
 
 READ = {"readOnlyHint": True, "openWorldHint": False}
 WRITE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
@@ -186,6 +190,11 @@ class Adapter:
         key = keys.resolve(meta)
         return key.source, self._chats.get(key.key)
 
+    def _writing(self, meta: dict) -> None:
+        """Refuse a write call that Codex sent without the chat's thread ID."""
+        if self.host == "codex" and self._known(meta)[0] != "thread_meta":
+            raise ProtocolError(UNTHREADED)
+
     def _joined(self, meta: dict) -> _Seat:
         chat = self._known(meta)[1]
         if chat is None or chat.seat is None:
@@ -289,6 +298,8 @@ class Adapter:
                   "joined": None if seat is None else {"identity": seat.identity, "channel": seat.channel,
                                                        "lease": self._lease_state(seat)},
                   "peer_connection_verified": False}
+        if self.host == "codex" and source != "thread_meta":
+            result["identity_problem"] = UNTHREADED
         try:  # a chat that has not joined gets a pin of its own for this look only
             place = self._place(WorkspacePin() if chat is None else chat.pin, workspace)
             registration = place["registration"]
@@ -303,6 +314,7 @@ class Adapter:
 
     def join(self, arguments: dict, meta: dict) -> dict:
         given = _take(arguments, {"channel": (str, None), "workspace": (str, None)})
+        self._writing(meta)  # before the machine key is made: a refused call writes nothing
         keys = self._chat_keys(create=True)
         key = keys.resolve(meta)
         with self._lock:
@@ -413,6 +425,7 @@ class Adapter:
 
     def leave(self, arguments: dict, meta: dict) -> dict:
         _take(arguments, {})
+        self._writing(meta)
         seat = self._joined(meta)
         chat = self._chats[seat.session]
 
@@ -428,6 +441,7 @@ class Adapter:
         given = _take(arguments, {"recipient_role": (str, _REQUIRED), "message_id": (str, _REQUIRED),
                                   "body": (str, _REQUIRED), "reply_to": (str, None), "ttl": ((int, float), None),
                                   "complete": (bool, False)})
+        self._writing(meta)
         seat = self._joined(meta)
         with _mail(seat, read_only=False) as box:
             seats = channel_seats(roster(box.routes, seat.project), seat.channel)
@@ -470,6 +484,7 @@ class Adapter:
         given = _take(arguments, {"message_id": (str, _REQUIRED), "state": (str, _REQUIRED)})
         if given["state"] not in TRANSITIONS or given["state"] == "queued":
             raise ProtocolError("state must be received, running, completed or failed")
+        self._writing(meta)
         seat = self._joined(meta)
         with _mail(seat, read_only=False) as box:
             message = box.ack(seat.project, seat.identity, given["message_id"], given["state"], seat.session)

@@ -2,7 +2,7 @@
 
 Where the chat's identity comes from, by host, first match wins:
 - codex: `_meta.threadId` on each request, so one adapter process serving two threads holds two seats
-  (identity_source "thread_meta");
+  (identity_source "thread_meta"); the adapter writes nothing for a Codex call without it;
 - claude-code: the CLAUDE_CODE_SESSION_ID environment variable of the adapter process ("claude_session_env");
 - otherwise, and for every other host: a random key made with the process and kept for its life ("random").
 A signal is read only from the host that sends it, so a variable inherited from another tool's shell is ignored.

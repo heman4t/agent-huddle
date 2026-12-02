@@ -401,7 +401,9 @@ refuses `--root`: each chat's mailbox comes from the binding of the folder it wo
 `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`, `huddle_inbox`, `huddle_read`, `huddle_ack`,
 `huddle_wait` (at most 45 seconds) and `huddle_channels`. Nothing is written before the first `huddle_join`. A
 seat it takes stays locked to the chat until `huddle_leave`, stdin closes, SIGTERM or SIGINT (each also ends the
-adapter), or the process ends. The adapter records each seat it takes in the mailbox, with the
+adapter), or the process ends. With `--host codex`, a call that writes and carries no `_meta.threadId` is
+refused, since one Codex process may serve several chats; `huddle_info` says so in `identity_problem`. The
+adapter records each seat it takes in the mailbox, with the
 chat's role, a fingerprint of the machine and the time of the chat's last call. Once the holder's process has
 ended, or the holder has made no call for 10 minutes, another chat of the same role on the same machine may take
 that seat; a seat joined from the CLI has no such record and is never taken over.
