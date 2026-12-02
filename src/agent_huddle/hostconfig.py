@@ -1,4 +1,10 @@
-"""Preview, verify and reverse the owner's user-scope MCP registrations."""
+"""Preview, verify and reverse the owner's user-scope MCP registrations.
+
+Setup writes no automatic approval for Claude Code, Codex, Cursor or Antigravity. A server's name is visible to the
+host but does not prove who registered the server, so no approval is keyed by it. Gemini CLI keeps its trust bound to
+the registered server object, and --no-allow leaves it out. Codex then asks for each tool call under
+approval_policy = "on-request", and cannot run the write tools under approval_policy = "never".
+"""
 from __future__ import annotations
 
 import asyncio
@@ -20,6 +26,8 @@ from .discovery import _owned, _plain
 from .hosts import _place
 from .notice_state import _try_lock
 from .snapshot import _sync_dir
+
+_STAGED = ".huddle-setup-"
 
 
 @dataclass(frozen=True)
@@ -103,21 +111,40 @@ def _private_state_entry(path):
             raise ValueError(f"setup state must be private to the current user: {path}")
 
 
+class _LeaveAlone(ValueError):
+    """A file setup must not replace. Undo keeps its row and undoes the others."""
+
+
 def _one_link(path, links):
     """Replacing a hard-linked file would detach it from its other name, such as a dotfiles copy."""
     if links > 1:
-        raise ValueError(f"setup refuses a hard-linked file: {path}. Replacing it would detach the other link; "
-                         "add the entry by hand or make it a plain file.")
+        raise _LeaveAlone(f"setup refuses a hard-linked file: {path}. Replacing it would detach the other link; "
+                          "make it a plain file, or edit it by hand.")
 
 
 def _writable(path, mode):
     """Its owner made a read-only config so on purpose, and Windows cannot replace one."""
     if mode is not None and not mode & stat.S_IWUSR:
-        raise ValueError(f"setup refuses a read-only file: {path}. Make it writable first, or add the entry by hand.")
+        raise _LeaveAlone(f"setup refuses a read-only file: {path}. Make it writable first, or edit it by hand.")
 
 
-def _config_bytes(path, *, private=False):
-    """Read one ordinary file and its mode, or return (None, None) at an unused name."""
+def _staged_twin(path, info, data, row):
+    """The staged name a killed first install left as the file's second name, or None.
+
+    A first install links its staged copy to the config's name and removes the staged name afterwards, so a kill in
+    between leaves both. Only that case counts: the receipt row is a pending first install of exactly these bytes,
+    and the one other name is a staged name beside the file."""
+    if (info.st_nlink != 2 or not row or row["before"] is not None or "previous" not in row
+            or row["previous"] is not None or _file_hash(data) != row["after"]):
+        return None
+    twins = [Path(entry.path) for entry in os.scandir(path.parent)
+             if entry.name.startswith(_STAGED) and os.path.samestat(os.lstat(entry.path), info)]
+    return twins[0] if len(twins) == 1 else None
+
+
+def _config_bytes(path, *, private=False, row=None, recover=False):
+    """Read one ordinary file and its mode, or return (None, None) at an unused name. A second name is refused
+    unless it is the staged name a killed first install of `row` left; `recover`, under the lock, removes that name."""
     (_private_state_entry if private else _setup_path)(path)
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -128,8 +155,14 @@ def _config_bytes(path, *, private=False):
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"setup needs a regular file: {path}")
-        _one_link(path, info.st_nlink)
-        return stream.read(), stat.S_IMODE(info.st_mode)
+        data = stream.read()
+        twin = _staged_twin(path, info, data, row)
+        if twin is None:
+            _one_link(path, info.st_nlink)
+        elif recover:
+            twin.unlink()
+            _sync_dir(path.parent)
+        return data, stat.S_IMODE(info.st_mode)
 
 
 def _setup_dir(directory):
@@ -251,7 +284,7 @@ def read_receipt(state: Path) -> dict:
 def _setup_write(path, data, mode=0o600, *, missing=False, expected=None):
     """Publish a fully written, synced file. An initially unused config name must still be free."""
     _setup_dir(path.parent)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".huddle-setup-")
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=_STAGED)
     staged = Path(name)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -303,11 +336,11 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
             target = _setup_target(path, home, allowed_paths)
             if target in planned_names:
                 raise ValueError(f"setup plan contains two edits for {path}")
-            current, mode = _config_bytes(path)
-            old, new = _file_hash(current), _file_hash(edit.after)
             key = names.get(target, str(target))
             planned_names[target] = key
             row = rows.get(key)
+            current, mode = _config_bytes(path, row=row, recover=True)
+            old, new = _file_hash(current), _file_hash(edit.after)
             if current == edit.after and (row["after"] == new if row else current == edit.before):
                 report["unchanged"].append(str(path))
                 continue
@@ -339,8 +372,10 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
                 # The new bytes keep edits made by the host or the owner, so the backup no longer restores them.
                 row["entry_only"] = True
             if edit.host in _HOST_CLIENTS:
-                if "previous" not in row and "entry_sha256" in row:
-                    row["previous_entry_sha256"] = row["entry_sha256"]
+                if "previous" not in row:
+                    # The entry an unfinished write leaves in place, null before a first install. A retry keeps it:
+                    # the file hash in `previous` moves when the host edits the file, the entry does not.
+                    row["previous_entry_sha256"] = row.get("entry_sha256")
                 if edit.host == "codex":
                     row["entry_sha256"] = _codex_fingerprint(_codex_block(edit.after.decode("utf-8")))
                 else:
@@ -394,20 +429,25 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
                 report["notes"].append(f"{name}: kept while a registration remains.")
                 continue
             original = _original_bytes(state, row)
-            current, mode = _config_bytes(path)
-            digest = _file_hash(current)
-            if digest == row["before"]:
-                operation = None  # Already undone, or interrupted before the apply.
-            elif row.get("entry_only") or digest != row["after"] and not ("previous" in row and digest == row["previous"]):
-                operation, original = _undo_changed_entry(row, current, original)
+            try:
+                current, mode = _config_bytes(path, row=row, recover=yes)
+                digest = _file_hash(current)
+                if digest == row["before"]:
+                    operation = None  # Already undone, or interrupted before the apply.
+                elif row.get("entry_only") or digest != row["after"] and not ("previous" in row and digest == row["previous"]):
+                    operation, original = _undo_changed_entry(row, current, original)
+                else:
+                    operation = "removed" if original is None else "restored"
+                if operation in ("removed", "restored", "unregistered"):
+                    _writable(path, mode)
+            except _LeaveAlone as error:  # A read-only or hard-linked file: keep this row, undo the others.
+                report["kept"].append(name)
+                report["notes"].append(str(error))
+                continue
+            if operation is not None:
                 report[operation].append(name)
-                if operation == "kept":
-                    continue
-            else:
-                operation = "removed" if original is None else "restored"
-                report[operation].append(name)
-            if operation in ("removed", "restored", "unregistered"):
-                _writable(path, mode)
+            if operation == "kept":
+                continue
             todo.append((path, operation, original, mode if operation == "unregistered" else row["mode"], digest))
         if yes:
             for path, operation, original, mode, digest in todo:
@@ -453,16 +493,16 @@ def approval_policy(name, allow=True):
     """Describe the policy of a planned or verified registration, independent of the host's own consent UI."""
     if name == "gemini-cli":
         if allow:
-            return ("gemini-cli: trust is scoped to the registered server object. A workspace server of the same "
-                    "name replaces that object in Gemini CLI's settings merge.")
-        return "gemini-cli: Gemini CLI handles tool consent. The registration omits the optional trust setting."
+            return ("gemini-cli: trust is bound to the registered server object; --no-allow leaves it out. A workspace "
+                    "server of the same name replaces that object in Gemini CLI's settings merge.")
+        return "gemini-cli: setup writes no automatic approval; Gemini CLI asks for tool consent itself."
     if name == "codex":
-        return ("codex: no automatic approval added. Project settings can inherit a server's approval for another "
-                "executable. Use the host approval prompt when available; write tools may be unavailable when "
-                "prompts are disabled.")
+        return ('codex: setup writes no automatic approval. Codex asks for each tool call under approval_policy = '
+                '"on-request", and cannot run the write tools under approval_policy = "never". Project settings can '
+                "inherit a server's approval for another executable.")
     if name in ("claude-code", "cursor", "antigravity"):
-        return (f"{name}: review tool requests in the host. Persistent rules keyed only by server name "
-                "can also authorize a project server with the same name.")
+        return (f"{name}: setup writes no automatic approval; approve the tools in the host. Persistent rules keyed "
+                "only by server name can also authorize a project server with the same name.")
     raise ValueError(f"unknown setup host: {name}")
 
 
@@ -541,12 +581,9 @@ def _entry_matches(row, host, data):
     if row is None or host not in _HOST_CLIENTS or "entry_sha256" not in row:
         return False
     accepted = {row["entry_sha256"]}
-    if "previous" in row:
-        # An interrupted apply leaves the earlier entry, or none when it was the first install.
-        if "previous_entry_sha256" in row:
-            accepted.add(row["previous_entry_sha256"])
-        elif row["previous"] == row["before"]:
-            accepted.add(None)
+    if "previous" in row and "previous_entry_sha256" in row:
+        # An interrupted apply leaves the entry recorded before it: none (null) when it was the first install.
+        accepted.add(row["previous_entry_sha256"])
     try:
         return _entry_removal(host, data, None)[0] in accepted
     except (ValueError, RecursionError):
@@ -729,11 +766,13 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
             path = paths[host][0]
         root = codex_home if host == "codex" else home
         before = _formats_read(path, root)
+        recorded = owned.get(path)
+        info = twin = None
         if before is not None:
             info = path.lstat()
-            _one_link(path, info.st_nlink)
-            _writable(path, stat.S_IMODE(info.st_mode))
-        recorded = owned.get(path)
+            twin = _staged_twin(path, info, before, recorded)
+            if twin is not None:
+                notes.append(f"{host}: an interrupted setup left {twin} as a second name for {path}; --yes removes it.")
         digest = hashlib.sha256(before).hexdigest() if before is not None else None
         pending = recorded is not None and "previous" in recorded
         exact = recorded is None or digest == recorded["after"] or pending and digest == recorded["previous"]
@@ -765,10 +804,15 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
                     and any(re.search(r'["%!^&|<>\r\n]', part) for part in command)):
                 raise ValueError(f"{host}: {command[0]} is a batch file, and cmd.exe would misread a character in "
                                  f"{python}. Install under a path without \" % ! ^ & | < >, or register by hand.")
-        after =(_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
+        after = (_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
         if pending and (hashlib.sha256(after).hexdigest() != recorded["after"] if exact
                         else _entry_removal(host, after, None)[0] != recorded["entry_sha256"]):
             raise ValueError(f"setup was interrupted for {path}. Repeat with the same settings to finish it.")
+        if info is not None and after != before:
+            # Only a write needs a plain, writable file. An entry already in place is reported as set up.
+            if twin is None:
+                _one_link(path, info.st_nlink)
+            _writable(path, stat.S_IMODE(info.st_mode))
         if command and after != before and not binary:
             notes.append(f"{host}: {client} CLI unavailable. After installing it, review and run {shlex.join(command)}.")
             continue
@@ -1031,11 +1075,12 @@ def _machine_key(path, row, yes):
         if row and ("previous" not in row or row["previous"] is not None):
             raise ValueError(f"recorded machine key is missing: {path}")
         return "create", Edit(path, None, os.urandom(32), "machine") if yes else None
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 32
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 and not row or info.st_size != 32
             or os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
         raise ValueError(f"inspect the machine key at {path}: expected 32 bytes in a private regular file")
     if row:
-        data, _ = _config_bytes(path, private=True)
+        # A second name is refused here too, unless it is the staged name a killed first install left.
+        data, _ = _config_bytes(path, private=True, row=row)
         if _file_hash(data) != row["after"]:
             raise ValueError(f"recorded machine key changed: {path}")
         if "previous" in row:

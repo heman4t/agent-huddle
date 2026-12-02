@@ -50,10 +50,16 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
 - `agent-huddle setup` registers this installation's MCP adapter (`agent-huddle mcp --host HOST`) in each agent
   host's user-level MCP configuration, once per machine. Without `--yes` it only prints the preview. `--yes`
   applies it, with byte-for-byte backups and a SHA-256 receipt; `--undo --yes` reverses it by that receipt;
-  `--check` calls one read-only tool through each registration and writes nothing. `--host` limits the hosts and
+  `--check` calls one read-only tool through each registration and writes nothing. An interrupted `--yes`
+  finishes when repeated with the same options, even after a kill, or is reversed by `--undo --yes`. A read-only
+  or hard-linked file is never replaced: setup refuses it only when it needs a change, and undo keeps it and
+  undoes the other files. An undo that finds no receipt exits 2 and names where it looked. `--host` limits the hosts and
   `--no-allow` leaves out Gemini CLI's automatic approval. This changes a rule: Agent Huddle used to write no host
   settings or MCP configuration, and `setup --yes` does, at user level and only when the owner runs it. It writes
-  no sandbox, approval-policy, permission-list or hook settings. The files are listed in
+  no automatic approval for Claude Code, Codex, Cursor or Antigravity, and no sandbox, approval-policy,
+  permission-list or hook settings; Gemini CLI's `trust` stays bound to the registered server object. Codex then
+  asks for each tool call under `approval_policy = "on-request"`, and cannot run the write tools under
+  `approval_policy = "never"`. The files are listed in
   [INSTALL.md](INSTALL.md#optional-mcp-tools-in-every-chat).
 - CI also runs the tests on Windows with Python 3.12 and the MCP extra.
 - `send --kind` (MCP: `huddle_send` with `kind`) says what the recipient owes. A `note` asks nothing: one

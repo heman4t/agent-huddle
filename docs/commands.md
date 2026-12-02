@@ -376,17 +376,22 @@ mailbox. The current directory is only read, for project registrations that woul
 - `--undo` previews the reverse of the receipt; `--undo --yes` carries it out. A file still as setup left it
   is restored from its backup, or removed if setup created it. From a file edited since, only the
   `agent-huddle` entry is removed, and only while it is exactly the one setup wrote; otherwise the file is
-  kept and listed under `kept`. `--undo` takes no `--host`.
+  kept and listed under `kept`. A read-only or hard-linked file is kept too, with the reason in `notes`, and the
+  other files are still undone. `--undo` takes no `--host`.
 - `--check` writes nothing. For each host it reads the user registration and, when it is this installation's
   command, starts it and calls the read-only `huddle_info` tool once. It does not show that the host loads the
   tools or how the host approves them.
 - `--host` limits the run to `claude-code`, `codex`, `gemini-cli`, `cursor` or `antigravity`. The default is
   every host whose configuration, data folder or program is found.
-- `--no-allow` leaves out the one automatic approval setup can write: Gemini CLI's `trust` on the server entry.
+- `--no-allow` leaves out the one automatic approval setup can write: Gemini CLI's `trust`, bound to the
+  registered server object. Setup writes no automatic approval for Claude Code, Codex, Cursor or Antigravity.
+  Codex then asks for each tool call under `approval_policy = "on-request"`, and cannot run the write tools
+  under `approval_policy = "never"`.
 
 It prints one JSON line: `operation` (`plan`, `apply`, `undo` or `check`), `applied`, `ok` and the details.
-When `ok` is false (a host that cannot be registered, an undo that kept a changed file, a check that did not
-verify every host or found a project registration), the report is followed by an error line and exit 2. A
+When `ok` is false (a host that cannot be registered, an undo that kept a file or found no receipt, a check that
+did not verify every host or found a project registration), the report is followed by an error line and exit 2.
+For an undo with no receipt, the error line names where it looked. A
 refused combination or configuration is an error line and exit 2, with nothing written. Which files it may
 write, and which it never writes: [INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat).
 

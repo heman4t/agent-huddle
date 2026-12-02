@@ -241,10 +241,50 @@ class SetupReceiptTests(unittest.TestCase):
         other.unlink()
         self.apply()
         os.link(self.existing, other)
-        with self.assertRaisesRegex(ValueError, "hard-linked"):
-            self.undo()
+        # Undo keeps that file, says why, and undoes the rest.
+        for yes in (False, True):
+            with self.subTest(yes=yes):
+                result = self.undo(yes)
+                self.assertEqual((result["kept"], result["removed"]), ([str(self.existing)], [str(self.new)]))
+                self.assertTrue(any(str(self.existing) in note and "hard-linked" in note for note in result["notes"]))
+        self.assertFalse(self.new.exists())
         self.assertEqual(other.read_bytes(), self.edits[0].after)
         self.assertEqual(self.existing.stat().st_nlink, 2)
+        other.unlink()
+        self.assertEqual(self.undo()["restored"], [str(self.existing)])
+        self.assertEqual(self.existing.read_bytes(), self.original)
+
+    @unittest.skipIf(os.name == "nt", "Windows publishes a new file by renaming it, which leaves no second name")
+    def test_only_the_staged_name_a_killed_first_install_left_counts_as_a_second_link(self):
+        data = b'{"second":true}\n'
+        self.new.parent.mkdir()
+        self.new.write_bytes(data)
+        staged = self.new.with_name(".huddle-setup-killed")
+        os.link(self.new, staged)
+        pending = {"before": None, "previous": None, "after": hashlib.sha256(data).hexdigest()}
+        self.assertEqual(hostconfig._config_bytes(self.new, row=pending)[0], data)
+        finished = {key: value for key, value in pending.items() if key != "previous"}
+        for row in (None, finished, dict(pending, before=pending["after"]), dict(pending, previous=pending["after"]),
+                    dict(pending, after=hashlib.sha256(b"other bytes").hexdigest())):
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "hard-linked"):
+                hostconfig._config_bytes(self.new, row=row, recover=True)
+        # The other name must be a staged name, beside the file, and the only other one.
+        for other in (self.new.with_name("dotfiles.json"), self.home / ".huddle-setup-elsewhere"):
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, "hard-linked"):
+                staged.rename(other)
+                try:
+                    hostconfig._config_bytes(self.new, row=pending, recover=True)
+                finally:
+                    other.rename(staged)
+        third = self.new.with_name(".huddle-setup-third")
+        os.link(self.new, third)
+        with self.assertRaisesRegex(ValueError, "hard-linked"):
+            hostconfig._config_bytes(self.new, row=pending, recover=True)
+        third.unlink()
+        self.assertEqual(self.new.stat().st_nlink, 2)
+        self.assertEqual(hostconfig._config_bytes(self.new, row=pending, recover=True)[0], data)
+        self.assertFalse(staged.exists())
+        self.assertEqual((self.new.stat().st_nlink, self.new.read_bytes()), (1, data))
 
     def test_a_read_only_config_is_refused_before_anything_is_written(self):
         # Windows cannot replace a read-only file, and its owner made it read-only on purpose.
@@ -258,10 +298,14 @@ class SetupReceiptTests(unittest.TestCase):
         self.existing.chmod(0o644)
         self.apply()
         self.existing.chmod(0o444)
-        with self.assertRaisesRegex(ValueError, "read-only"):
-            self.undo()
+        # Undo keeps that file, says why, and undoes the rest.
+        for yes in (False, True):
+            with self.subTest(yes=yes):
+                result = self.undo(yes)
+                self.assertEqual((result["kept"], result["removed"]), ([str(self.existing)], [str(self.new)]))
+                self.assertTrue(any(str(self.existing) in note and "read-only" in note for note in result["notes"]))
         self.assertEqual(self.existing.read_bytes(), self.edits[0].after)
-        self.assertTrue(self.new.exists())
+        self.assertFalse(self.new.exists())
         self.existing.chmod(0o644)
         self.undo()
         self.assertEqual(self.existing.read_bytes(), self.original)
@@ -441,6 +485,22 @@ class HostFormatTests(unittest.TestCase):
             else:
                 self.assertNotIn(b'default_tools_approval_mode',edit.after)
                 self.assertNotIn(b'permissions',edit.after)
+
+    def test_the_policy_texts_say_setup_writes_no_automatic_approval_but_gemini_trust(self):
+        # A server name is visible to the host and does not prove who registered it, so no approval is keyed by it.
+        for host in ('claude-code', 'codex', 'cursor', 'antigravity'):
+            for allow in (True, False):
+                self.assertIn('setup writes no automatic approval', hostconfig.approval_policy(host, allow))
+        codex = hostconfig.approval_policy('codex')
+        self.assertIn('approval_policy = "on-request"', codex)
+        self.assertIn('approval_policy = "never"', codex)
+        trusted = hostconfig.approval_policy('gemini-cli', True)
+        self.assertIn('registered server object', trusted)
+        self.assertIn('--no-allow', trusted)
+        self.assertIn('setup writes no automatic approval', hostconfig.approval_policy('gemini-cli', False))
+        for text in ('setup writes no automatic approval for claude code, codex, cursor or antigravity',
+                     'approval_policy = "on-request"', 'approval_policy = "never"', '--no-allow'):
+            self.assertIn(text, ' '.join(hostconfig.__doc__.lower().split()))
 
     def test_json_and_toml_collisions_and_invalid_json_return_manual_snippet(self):
         cursor = self.config('.cursor/mcp.json', b'{// a comment\n"mcpServers":{}}')
@@ -936,6 +996,56 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertEqual(path.stat().st_nlink, 2)
         self.assertEqual(dotfile.read_bytes(), b'{"theme": "dot"}\n')
 
+    @unittest.skipIf(os.name == "nt", "Windows publishes a new file by renaming it, which leaves no second name")
+    def test_setup_and_undo_recover_the_second_name_a_killed_first_install_left(self):
+        cursor = self.home / ".cursor" / "mcp.json"
+        key = self.home / "config" / "agent-huddle" / "machine.key"
+        unlink = Path.unlink
+
+        class Killed(BaseException):
+            """A hard kill: the staged name is never removed."""
+
+        def kill_after_link(path, *args, **kwargs):
+            if path.name.startswith(".huddle-setup-") and path.is_file() and path.stat().st_nlink == 2:
+                raise Killed
+            return unlink(path, *args, **kwargs)
+
+        def killed_setup():
+            with mock.patch.object(Path, "unlink", autospec=True, side_effect=kill_after_link), \
+                    self.assertRaises(Killed):
+                self.setup_command(yes=True)
+
+        def staged(path):
+            return sorted(path.parent.glob(".huddle-setup-*"))
+
+        (self.home / ".cursor").mkdir()
+        # A new cursor config is published first. With an existing one, only the new machine key is linked.
+        for original in (None, b'{"theme": "dark"}\n'):
+            with self.subTest(existing=original is not None):
+                if original is not None:
+                    cursor.write_bytes(original)
+                killed_setup()
+                linked = cursor if original is None else key
+                self.assertEqual((linked.stat().st_nlink, len(staged(linked))), (2, 1))
+                plan = self.setup_command()
+                self.assertTrue(plan["ok"], plan)
+                self.assertEqual(linked.stat().st_nlink, 2)  # The preview writes nothing.
+                done = self.setup_command(yes=True)
+                self.assertTrue(done["ok"], done)
+                self.assertEqual((linked.stat().st_nlink, staged(linked)), (1, []))
+                rows = hostconfig.read_receipt(Path(done["receipt"]).parent)["files"].values()
+                self.assertFalse([row for row in rows if "previous" in row])
+                self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+                # Undo finishes a killed first install too, and removes the file under both of its names.
+                killed_setup()
+                preview = self.setup_command(None, undo=True)
+                self.assertTrue(preview["ok"], preview)
+                self.assertIn(str(linked), preview["result"]["removed"])
+                self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+                self.assertEqual((staged(cursor), staged(key)), ([], []))
+                self.assertFalse(key.exists())
+                self.assertEqual(cursor.read_bytes() if cursor.exists() else None, original)
+
     def test_a_read_only_host_config_is_reported_in_the_plan(self):
         (self.home / ".cursor").mkdir()
         path = self.home / ".cursor" / "mcp.json"
@@ -945,6 +1055,35 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         plan = self.setup_command()
         self.assertEqual(plan["unconfigured"], ["cursor"])
         self.assertTrue(any(str(path) in note and "read-only" in note for note in plan["notes"]))
+
+    def test_an_installed_entry_in_a_read_only_or_hard_linked_file_is_reported_as_set_up(self):
+        # Only a write needs a plain, writable file; an entry already in place needs none.
+        (self.home / ".cursor").mkdir()
+        path = self.home / ".cursor" / "mcp.json"
+        path.write_bytes(b'{"theme": "managed"}\n')
+        self.assertTrue(self.setup_command(yes=True)["ok"])
+        installed = path.read_bytes()
+        dotfile = self.home.parent / "dotfiles-mcp.json"
+
+        def read_only():
+            path.chmod(0o444)
+            return lambda: path.chmod(0o644)
+
+        def hard_linked():
+            os.link(path, dotfile)
+            return dotfile.unlink
+
+        for change in (read_only, hard_linked):
+            with self.subTest(change=change.__name__):
+                restore = change()
+                try:
+                    for yes in (False, True):
+                        report = self.setup_command(yes=yes)
+                        self.assertTrue(report["ok"], report)
+                        self.assertEqual((report["unconfigured"], report["edits"]), ([], []))
+                    self.assertEqual(path.read_bytes(), installed)
+                finally:
+                    restore()
 
     def test_one_refused_host_does_not_stop_the_others(self):
         gemini = self.home / ".gemini" / "settings.json"
@@ -1223,6 +1362,43 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         undone = self.setup_command(None, undo=True, yes=True)
         self.assertTrue(undone["ok"])
         self.assertEqual(json.loads(path.read_bytes()), {"theme": "dark"})
+
+    def test_a_first_install_interrupted_twice_with_host_edits_between_finishes_on_an_identical_retry(self):
+        # Found by Codex: each retry moved the receipt's previous file hash, from which the entry's absence was inferred.
+        path = self.home / ".gemini" / "settings.json"
+        path.parent.mkdir()
+        replace = os.replace
+
+        def interrupt_replace(src, dst):
+            if Path(dst) == path:
+                raise OSError("interrupted")
+            replace(src, dst)
+
+        for initial in (b'{"theme": "light"}\n', None):
+            with self.subTest(existing=initial is not None):
+                if initial is not None:
+                    path.write_bytes(initial)
+                which, verify = self.native_hosts()
+                with which, verify:
+                    for theme in ("dark", "solarized"):
+                        with mock.patch.object(os, "replace", side_effect=interrupt_replace), \
+                                mock.patch.object(hostconfig, "_place", side_effect=OSError("interrupted")), \
+                                self.assertRaisesRegex(OSError, "interrupted"):
+                            self.setup_command(("gemini-cli",), yes=True)
+                        self.assertNotIn(b"agent-huddle", path.read_bytes() if path.exists() else b"")
+                        receipt = Path(self.setup_command(("gemini-cli",))["receipt"])
+                        # The receipt says so itself: there was no entry before this first install.
+                        self.assertIsNone(hostconfig.read_receipt(receipt.parent)["files"][str(path)]["previous_entry_sha256"])
+                        path.write_bytes(json.dumps({"theme": theme}).encode())  # The host changes its own setting.
+                    finished = self.setup_command(("gemini-cli",), yes=True)
+                self.assertTrue(finished["ok"], finished)
+                config = json.loads(path.read_bytes())
+                self.assertEqual((config["theme"], list(config["mcpServers"])), ("solarized", ["agent-huddle"]))
+                undone = self.setup_command(None, undo=True, yes=True)
+                self.assertTrue(undone["ok"], undone)
+                self.assertEqual(undone["result"]["unregistered"], [str(path)])
+                self.assertEqual(json.loads(path.read_bytes()), {"theme": "solarized"})
+                path.unlink()
 
     def test_applying_a_registration_preserves_unrelated_json_bytes(self):
         path = self.home / ".cursor/mcp.json"

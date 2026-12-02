@@ -582,7 +582,9 @@ def create_configuration(root: Path, project: str, agents: list[str]) -> None:
 def setup_unfinished(report: dict) -> str:
     """Why a printed setup report is not ok, in one line built from its own fields."""
     if report["operation"] == "undo":
-        return "undo kept configuration that changed after setup: " + ", ".join(report["result"]["kept"])
+        if not report["result"]["receipt_found"]:
+            return " ".join(report["result"]["notes"])  # Where it looked, and which variable may point elsewhere.
+        return "undo kept configuration it could not safely change: " + ", ".join(report["result"]["kept"])
     if report["operation"] == "check":
         if not report["hosts"]:
             return "no host to check; name one with --host"
