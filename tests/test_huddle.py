@@ -40,9 +40,10 @@ class HuddleTests(unittest.TestCase):
         self.env = {**os.environ, "XDG_STATE_HOME": str(self.state_home), "LOCALAPPDATA": str(self.state_home)}
 
     def run_cli(self, *args, ok=True, stdin=None):
+        # Bytes on standard input arrive as they are; a text-mode pipe would write each "\n" as "\r\n" on Windows.
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--root", str(self.root), *args],
-            capture_output=True, text=True, timeout=10, input=stdin, env=self.env,
+            capture_output=True, text=not isinstance(stdin, bytes), timeout=10, input=stdin, env=self.env,
         )
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -145,8 +146,8 @@ class HuddleTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stderr)["error"], "duplicate id has different payload")
 
     def test_body_file_dash_reads_standard_input(self):
-        self.assertEqual(self.send_file("piped", "-", stdin="piped body\n")["body"], "piped body\n")
-        self.send_file("blank", "-", stdin=" \n\t", ok=False)
+        self.assertEqual(self.send_file("piped", "-", stdin=b"piped body\n")["body"], "piped body\n")
+        self.send_file("blank", "-", stdin=b" \n\t", ok=False)
         self.assertEqual([r["message_id"] for r in self.run_cli("inbox", "--project", "demo", "--agent", "claude")],
                          ["piped"])
 
@@ -385,8 +386,10 @@ class HuddleTests(unittest.TestCase):
                     output = run.stdout.decode(encoding)
                     if name in ("send", "send retry", "inbox", "show", "ack"):
                         # Exactly one line for every line splitter, with no control or separator character in it.
+                        # It ends as print() ends a line on this system: "\r\n" on Windows.
                         self.assertEqual(len(output.splitlines()), 1, output)
-                        self.assertEqual(re.findall("[\x00-\x1f\x7f-\x9f\u2028\u2029]", output.rstrip("\n")), [])
+                        self.assertTrue(output.endswith(os.linesep), output)
+                        self.assertEqual(re.findall("[\x00-\x1f\x7f-\x9f\u2028\u2029]", output[:-len(os.linesep)]), [])
                         rows = json.loads(output)
                         self.assertIn(self.FORGED, [row["body"] for row in (rows if isinstance(rows, list) else [rows])])
                     else:  # These say only our own words and validated names, never a body.

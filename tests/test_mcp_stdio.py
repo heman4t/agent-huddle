@@ -44,9 +44,10 @@ serve([Tool("echo", "Return the arguments.", {"type": "object"}, echo, {"readOnl
        Tool("hang", "Wait thirty seconds.", {"type": "object"}, hang),
        Tool("big", "Return two mebibytes.", {"type": "object"}, big)],
       instructions="Test server.")
-if sys.argv[1:] == ["report"]:
-    sys.stderr.write("served\\n")
+if sys.argv[1:] == ["report"]:  # as bytes: text-mode stderr would end the line with "\\r\\n" on Windows
     sys.stderr.flush()
+    sys.stderr.buffer.write(b"served\\n")
+    sys.stderr.buffer.flush()
 """
 
 
