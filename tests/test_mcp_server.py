@@ -402,7 +402,8 @@ class TransportTests(unittest.TestCase):
         self.call(reviewer, "huddle_join")
         message = {"recipient_role": "author", "message_id": "one", "body": "hello"}
         self.assertEqual(self.call(reviewer, "huddle_send", message),
-                         {"message_id": "one", "state": "queued", "recipient": "author-work", "recipient_seat": "vacant"})
+                         {"message_id": "one", "state": "queued", "kind": "handoff", "recipient": "author-work",
+                          "recipient_seat": "vacant"})
         self.call(author, "huddle_join")
         self.assertEqual(self.call(reviewer, "huddle_send", message)["recipient_seat"], "held")
         self.assertEqual(self.call(reviewer, "huddle_send", {**message, "message_id": "two"})["recipient_seat"], "held")
@@ -462,6 +463,32 @@ class TransportTests(unittest.TestCase):
                              .fetchall(), [("received",), ("running",), ("completed",)])
             self.assertEqual(sorted(db.execute("SELECT message_id, state FROM messages")),
                              [("ask", "completed"), ("done", "completed"), ("re-ask", "queued")])
+
+    def test_send_kinds_are_listed_and_a_request_closes_only_with_its_answer(self):
+        from agent_huddle.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        send = {**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"}
+        reviewer = build(send)
+        author = build({**send, "HUDDLE_AGENT": "author", "HUDDLE_SESSION": "author-chat"})
+        for server in (reviewer, author):
+            self.call(server, "huddle_join")
+        ask = {"recipient_role": "reviewer", "message_id": "ask", "body": "why?", "kind": "request"}
+        self.assertEqual(self.call(author, "huddle_send", ask)["kind"], "request")
+        self.assertEqual(self.call(author, "huddle_send", {**ask, "message_id": "plain", "kind": None})["kind"],
+                         "handoff")
+        with self.assertRaisesRegex(ToolError, "duplicate id has different payload"):
+            self.call(author, "huddle_send", {**ask, "kind": "note"})
+        self.assertEqual({m["message_id"]: m["kind"] for m in self.call(reviewer, "huddle_inbox")["messages"]},
+                         {"ask": "request", "plain": "handoff"})
+        self.assertEqual(self.call(reviewer, "huddle_read", {"message_id": "ask"})["kind"], "request")
+        for state in ("received", "running"):
+            self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": state})
+        with self.assertRaisesRegex(ToolError, "message ask is a request: answer it with send --reply-to ask --complete"):
+            self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": "completed"})
+        self.call(reviewer, "huddle_send", {"recipient_role": "author", "message_id": "re-ask", "body": "because",
+                                            "reply_to": "ask", "complete": True})
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT state FROM messages WHERE message_id='ask'").fetchone(), ("completed",))
 
     def test_a_send_retry_must_repeat_the_lifetime(self):
         from agent_huddle.mcp_server import build

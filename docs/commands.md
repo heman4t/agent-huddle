@@ -61,13 +61,14 @@ A second project, or a change of roster, is an edit of `config.json` in the shap
 ```text
 agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id ID]
     (--body TEXT | --body-file PATH) [--session SESSION] [--reply-to ID [--complete]] [--ttl SECONDS]
+    [--kind note|request|handoff]
 ```
 
 - `--id` names the message. Without it a random ID is made and printed. Reuse the same ID to retry: the
-  same sender, recipient, reply link, body and lifetime (`--ttl`, or the default when it is left out) return
-  the stored message; a different payload under that ID is refused. A retry never extends the lifetime. Once a
-  message's body is retired its ID is refused for good; when the sender, recipient, reply link and lifetime
-  match that message, the error also says how it ended.
+  same sender, recipient, reply link, body, lifetime (`--ttl`, or the default when it is left out) and kind
+  return the stored message; a different payload under that ID is refused. A retry never extends the lifetime.
+  Once a message's body is retired its ID is refused for good; when the sender, recipient, reply link, lifetime
+  and kind match that message, the error also says how it ended.
 - `--body-file PATH` reads the body verbatim as UTF-8, trailing newline included; `-` reads standard input.
   A file over 65,536 bytes or with invalid UTF-8 is refused before the mailbox is opened.
 - `--session` is required when the sender is a channel seat.
@@ -79,8 +80,12 @@ agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id I
   If the original is already completed or failed, or expired before it was started, the command is refused
   and nothing is sent. Expired work that was already running may still be completed, as with `ack`. A retry
   of the same reply with `--complete` returns the stored reply and completes the original if it is still
-  open; if it cannot, the error says the reply was already stored.
+  open; if it cannot, the error says the reply was already stored. A note goes straight to completed in one
+  step, as `ack` allows, so its expiry does not stop it.
 - `--ttl SECONDS` is the lifetime, more than 0 and at most 86,400, the default.
+- `--kind` says what the recipient owes ([concepts.md](concepts.md#message-kinds)): a `note` asks nothing, a
+  `request` needs an answer sent with `--reply-to ID --complete`, and a `handoff`, the default, is acknowledged
+  step by step, as every message was before kinds. Leaving it out means `handoff`, also on a retry.
 
 Sender and recipient must differ and be on the same channel. Prints the stored message and `recipient_seat`:
 `held` when a session holds the recipient's seat, `vacant` when none does (the message waits until a chat
@@ -93,9 +98,9 @@ moment of the send or retry, never the holder's session.
 agent-huddle --root ROOT inbox --project P --agent SEAT
 ```
 
-The seat's open messages (not completed, failed or retired), oldest first, with their bodies. Reading needs
-no session and changes nothing. A base name reads the base mailbox, which is empty for a channel workflow:
-use the seat (`codex-release`).
+The seat's open messages (not completed, failed or retired), oldest first, with their bodies and kinds.
+Reading needs no session and changes nothing. A base name reads the base mailbox, which is empty for a channel
+workflow: use the seat (`codex-release`).
 
 ### `agent-huddle show`
 
@@ -113,7 +118,9 @@ agent-huddle --root ROOT ack --project P --agent SEAT --id ID --state STATE [--s
 
 Records what actually happened to a message addressed to this seat. `--state` is `received`, `running`,
 `completed` or `failed` (`queued` is listed by the parser but is never a valid new state). Allowed steps:
-queued to received or failed; received to running or failed; running to completed or failed. Repeating the
+queued to received or failed; received to running or failed; running to completed or failed. A note may also go
+from queued or received straight to completed. A request is completed only by its answer, `send --reply-to ID
+--complete`: `--state completed` on it is refused and says so, while `failed` stays allowed. Repeating the
 current state is harmless. An expired message cannot be received or started; running work may still finish.
 `--session` is required for a channel seat.
 
@@ -134,7 +141,7 @@ agent-huddle --root ROOT notices --project P --agent SEAT [--text [--cooldown SE
 ```
 
 The same open messages as `inbox`, in the same order, without any body:
-`{"project", "agent", "count", "notices": [{"id", "sender", "state", "age_seconds", "expired"}]}`. The
+`{"project", "agent", "count", "notices": [{"id", "sender", "state", "kind", "age_seconds", "expired"}]}`. The
 key is `id` here; every other command says `message_id`.
 
 `--text` prints one line for a prompt hook, built only from the seat name, counts and state names, and

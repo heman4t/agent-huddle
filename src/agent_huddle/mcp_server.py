@@ -209,11 +209,11 @@ def build(env):
         if not 1 <= limit <= 50 or not 0 <= offset <= 1000000:
             raise ProtocolError("limit must be 1–50 and offset 0–1000000")
         with _mail(bound, read_only=True) as box:
-            rows = box.db.execute("""SELECT message_id,sender,state,created_at,expires_at FROM messages
+            rows = box.db.execute("""SELECT message_id,sender,state,kind,created_at,expires_at FROM messages
                 WHERE project=? AND recipient=? AND state NOT IN ('completed','failed') AND body!=''
                 ORDER BY created_at,message_id LIMIT ? OFFSET ?""",
                 (bound.project, bound.identity, limit + 1, offset)).fetchall()
-        return {"messages": [dict(zip(("message_id","sender","state","created_at","expires_at"), r))
+        return {"messages": [dict(zip(("message_id","sender","state","kind","created_at","expires_at"), r))
                              for r in rows[:limit]], "has_more": len(rows) > limit}
 
     @tool(read)
@@ -230,7 +230,8 @@ def build(env):
 
     @tool(write)
     def huddle_ack(message_id: str, state: Literal["received","running","completed","failed"]) -> dict:
-        """Record the actual lifecycle transition on one message addressed to your joined seat."""
+        """Record the actual lifecycle transition on one message addressed to your joined seat.
+        A note may be completed at once; a request is completed only by huddle_send with reply_to and complete=true."""
         with _mail(bound, read_only=False) as box:
             message = box.ack(bound.project, bound.identity, message_id, state, bound.session)
         return {"message_id": message.message_id, "state": message.state}
@@ -238,18 +239,20 @@ def build(env):
     if bound.allow_send:
         @tool(write)
         def huddle_send(recipient_role: str, message_id: str, body: str,
-                        reply_to: str | None = None, ttl: float | None = None, complete: bool = False) -> dict:
+                        reply_to: str | None = None, ttl: float | None = None, complete: bool = False,
+                        kind: Literal["note","request","handoff"] | None = None) -> dict:
             """Send authorized text to another configured role on this channel. Reuse the ID to retry.
-            With reply_to, complete=true also acknowledges that message completed, in the same write."""
+            With reply_to, complete=true also acknowledges that message completed, in the same write.
+            kind: note asks nothing, request needs an answer sent this way, handoff (default) each acknowledgement."""
             with _mail(bound, read_only=False) as box:
                 seats = channel_seats(roster(box.routes, bound.project), bound.channel)
                 if recipient_role not in seats:
                     raise ProtocolError("unknown recipient role for this channel")
                 message, holding = box.send(argparse.Namespace(project=bound.project, sender=bound.identity,
                     recipient=seats[recipient_role], id=message_id, body=body, reply_to=reply_to,
-                    ttl=ttl, session=bound.session, complete=complete))
-            return {"message_id": message.message_id, "state": message.state, "recipient": message.recipient,
-                    "recipient_seat": holding}
+                    ttl=ttl, session=bound.session, complete=complete, kind=kind))
+            return {"message_id": message.message_id, "state": message.state, "kind": message.kind,
+                    "recipient": message.recipient, "recipient_seat": holding}
     return server
 
 

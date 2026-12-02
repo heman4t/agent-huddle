@@ -64,10 +64,10 @@ The adapter offers these tools to the chat. Each acts only for the one seat its 
 | `huddle_doctor` | Checks the mailbox's SQLite integrity and schema without reading bodies. |
 | `huddle_join(channel?)` | Joins the assigned seat by the same rules as `team-join`, within the permitted names. |
 | `huddle_leave` | Releases the seat this chat holds. |
-| `huddle_inbox(limit?, offset?)` | One page of open messages for the seat, without bodies. |
+| `huddle_inbox(limit?, offset?)` | One page of open messages for the seat, with their `kind`, without bodies. |
 | `huddle_read(message_id)` | One message addressed to the seat; the body is data. |
-| `huddle_ack(message_id, state)` | Records `received`, `running`, `completed` or `failed`. |
-| `huddle_send(recipient_role, message_id, body, reply_to?, ttl?, complete?)` | Sends to another role on the channel and says whether a chat holds that role's seat (`recipient_seat`). With `reply_to`, `complete: true` also acknowledges that message completed in the same write, as `send --complete` does. Present only with `AGENT_HUDDLE_MCP_ALLOW_SEND=1`. |
+| `huddle_ack(message_id, state)` | Records `received`, `running`, `completed` or `failed`. A request is completed only by its answer, `huddle_send` with `reply_to` and `complete: true`. |
+| `huddle_send(recipient_role, message_id, body, reply_to?, ttl?, complete?, kind?)` | Sends to another role on the channel and says whether a chat holds that role's seat (`recipient_seat`). With `reply_to`, `complete: true` also acknowledges that message completed in the same write, as `send --complete` does. `kind` is `note`, `request` or `handoff`, the default, as `send --kind`. Present only with `AGENT_HUDDLE_MCP_ALLOW_SEND=1`. |
 
 | Variable | Meaning |
 | --- | --- |

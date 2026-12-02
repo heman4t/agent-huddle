@@ -31,6 +31,8 @@ ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 RETENTION_SECONDS = 86400
 # The states a retired message can have, as a retry is told how it ended.
 RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (failed)", "queued": "expired unclaimed"}
+# What a message asks of its recipient: a note nothing, a request an answer, a handoff each acknowledgement.
+KINDS = ("note", "request", "handoff")
 # What every message was before kinds existed: it is acknowledged step by step.
 DEFAULT_KIND = "handoff"
 
@@ -223,6 +225,11 @@ class Mailbox(ChannelStore):
         complete = getattr(args, "complete", False)  # Programmatic callers may leave it out.
         if complete and args.reply_to is None:
             raise ProtocolError("complete requires a reply-to message")
+        # As for the lifetime, the one place the default lives: a send without a kind behaves as every send did.
+        kind = getattr(args, "kind", None)
+        kind = DEFAULT_KIND if kind is None else kind
+        if kind not in KINDS:
+            raise ProtocolError("kind must be note, request or handoff")
         with self.transaction():
             self.require_session(args.project, args.sender, args.session)
             row = self.db.execute(
@@ -235,17 +242,18 @@ class Mailbox(ChannelStore):
                     # A retry of the sender's own message (the body is gone, so all but the body must match) learns
                     # it landed and how it ended; anything else, new content under a reused ID included, only that
                     # the ID is taken.
-                    retry = (existing.sender, existing.recipient, existing.reply_to, existing.expires_at) == (
-                        args.sender, args.recipient, args.reply_to, existing.created_at + ttl)
+                    retry = (existing.sender, existing.recipient, existing.reply_to, existing.expires_at,
+                             existing.kind) == (args.sender, args.recipient, args.reply_to, existing.created_at + ttl,
+                                                kind)
                     if retry and existing.state in RETIRED_OUTCOMES:
                         raise ProtocolError(f"message {RETIRED_OUTCOMES[existing.state]} and its body was retired "
                                             "after 24-hour retention; this id cannot be reused")
                     raise ProtocolError("message retired after retention; id cannot be reused")
                 # The lifetime is part of the payload. The stored expiry is created_at + ttl computed once,
                 # so the same ttl gives the same float again.
-                if (existing.sender, existing.recipient, existing.reply_to, existing.body, existing.expires_at) != (
-                    args.sender, args.recipient, args.reply_to, args.body, existing.created_at + ttl
-                ):
+                if (existing.sender, existing.recipient, existing.reply_to, existing.body, existing.expires_at,
+                        existing.kind) != (args.sender, args.recipient, args.reply_to, args.body,
+                                           existing.created_at + ttl, kind):
                     raise ProtocolError("duplicate id has different payload")
                 if complete:
                     self._complete(existing, time.time(), new=False)
@@ -256,7 +264,7 @@ class Mailbox(ChannelStore):
                     raise ProtocolError("reply must reverse original participants")
             now = time.time()
             message = Message(args.project, args.id, args.sender, args.recipient,
-                              args.reply_to, args.body, now, now + ttl, "queued", now, DEFAULT_KIND)
+                              args.reply_to, args.body, now, now + ttl, "queued", now, kind)
             self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES ({MESSAGE_VALUES})",
                             tuple(asdict(message).values()))
             if complete:  # A refusal rolls the reply back with it: both happen, or neither.
@@ -275,7 +283,7 @@ class Mailbox(ChannelStore):
     def inbox_notices(self, project: str, agent: str) -> list[dict]:
         """The inbox, minus every body: safe to announce from a prompt hook."""
         now = time.time()
-        return [{"id": m.message_id, "sender": m.sender, "state": m.state,
+        return [{"id": m.message_id, "sender": m.sender, "state": m.state, "kind": m.kind,
                  "age_seconds": max(0, math.floor(now - m.created_at)), "expired": now >= m.expires_at}
                 for m in self.inbox(project, agent)]
 
@@ -317,15 +325,21 @@ class Mailbox(ChannelStore):
             self.require_session(project, agent, session)
             return self._acknowledge(self.get(project, message_id), agent, state, time.time())
 
-    def _acknowledge(self, message: Message, agent: str, state: str, now: float) -> Message:
-        """One step of the acknowledgement machine, inside the caller's write transaction."""
+    def _acknowledge(self, message: Message, agent: str, state: str, now: float, *, answered: bool = False) -> Message:
+        """One step of the acknowledgement machine, inside the caller's write transaction; answered by a reply."""
         if message.recipient != agent:
             raise ProtocolError("only recipient may acknowledge")
         if state == message.state:  # Repeating a state stays harmless, even once retired.
             return message
         if not message.body:
             raise ProtocolError("message retired after retention; cannot acknowledge")
-        if state not in TRANSITIONS[message.state]:
+        if state == "completed" and message.kind == "request" and not answered:
+            raise ProtocolError(f"message {message.message_id} is a request: answer it with send --reply-to "
+                                f"{message.message_id} --complete, or ack failed")
+        allowed = TRANSITIONS[message.state]
+        if message.kind == "note" and message.state in ("queued", "received"):
+            allowed = allowed | {"completed"}  # A note asks nothing, so one acknowledgement may close it.
+        if state not in allowed:
             raise ProtocolError(f"invalid transition {message.state} -> {state}")
         if now >= message.expires_at and state in ("received", "running"):
             raise ProtocolError("expired message cannot be claimed or started")
@@ -343,22 +357,25 @@ class Mailbox(ChannelStore):
         """Step the message a reply answers to completed, as its recipient, inside the reply's transaction.
 
         The ack machine's rules, checked here first so that a retry's error can say its reply is stored: an open
-        message only, and an expired one only if it was already running, since an expired message cannot be received
-        or started. A new reply never completes a message twice; a retry of the reply that completed it is harmless.
+        message only, and an expired one only if no step left is receiving or starting it, which an expired message
+        cannot take. A note closes in one step, as ack allows; other kinds take every step. A new reply never completes
+        a message twice; a retry of the reply that completed it is harmless. This is how a request is completed.
         """
         original = self.get(reply.project, reply.reply_to)
         problem = None
         if original.state == "failed" or (new and original.state == "completed"):
             problem = f"it is already {original.state}"
-        elif original.state in ("queued", "received") and now >= original.expires_at:
-            problem = "it expired before it was started"
+        else:
+            steps = ("queued", "received", "running", "completed")
+            path = ("completed",) if original.kind == "note" else steps[steps.index(original.state) + 1:]
+            if now >= original.expires_at and {"received", "running"} & set(path):
+                problem = "it expired before it was started"
         if problem is not None:
             # A retry's reply was stored by an earlier send: say so, or its sender may send it again under a new ID.
             stored = "" if new else "; the reply under this id was already stored and is unchanged"
             raise ProtocolError(f"cannot complete the reply-to message: {problem}{stored}")
-        steps = ("queued", "received", "running", "completed")
-        for state in steps[steps.index(original.state) + 1:]:
-            original = self._acknowledge(original, reply.sender, state, now)
+        for state in path:
+            original = self._acknowledge(original, reply.sender, state, now, answered=True)
 
 
 # What readable JSON leaves raw that line readers and terminals act on: DEL, the C1 controls (NEL among them)
@@ -510,6 +527,8 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--reply-to")
     send.add_argument("--complete", action="store_true",
                       help="with --reply-to: also acknowledge that message completed, in the same transaction")
+    send.add_argument("--kind", choices=KINDS, help="what the recipient owes: note (nothing), request (an answer "
+                      "sent with --reply-to and --complete) or handoff (each acknowledgement; the default)")
     send.add_argument("--ttl", type=float, help="seconds until the message expires (default and maximum: 86400)")
     for name in ("inbox", "show", "ack", "watch", "notices"):
         sub = commands.add_parser(name)

@@ -586,7 +586,7 @@ class HuddleTests(unittest.TestCase):
         self.assertLessEqual(ages["received"], int(after - created))
         self.assertEqual(ages["future"], 0)
         self.assertEqual({n["id"]: n["expired"] for n in result["notices"]}["queued"], True)
-        self.assertEqual(set(result["notices"][0]), {"id", "sender", "state", "age_seconds", "expired"})
+        self.assertEqual(set(result["notices"][0]), {"id", "sender", "state", "kind", "age_seconds", "expired"})
         self.run_cli("notices", "--project", "demo", "--agent", "unknown", ok=False)
         self.assertIn("notices", self.run_cli("capabilities")["commands"])
 
@@ -974,6 +974,76 @@ class HuddleTests(unittest.TestCase):
                 self.assertEqual(self.history(to), before)
                 self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "re-" + to)
                                  ["reply_to"], to)
+
+    def test_send_kind_defaults_to_handoff_and_is_shown_wherever_messages_are_listed(self):
+        self.assertEqual(self.send("plain")["kind"], "handoff")
+        for kind in ("note", "request", "handoff"):
+            self.assertEqual(self.send(kind, kind=kind)["kind"], kind)
+        kinds = {"plain": "handoff", "note": "note", "request": "request", "handoff": "handoff"}
+        seat = ("--project", "demo", "--agent", "claude")
+        self.assertEqual({row["message_id"]: row["kind"] for row in self.run_cli("inbox", *seat)}, kinds)
+        self.assertEqual({row["id"]: row["kind"] for row in self.run_cli("notices", *seat)["notices"]}, kinds)
+        self.assertEqual(self.run_cli("show", *seat, "--id", "request")["kind"], "request")
+        self.assertEqual(self.run_cli("ack", *seat, "--id", "note", "--state", "received")["kind"], "note")
+        # The kind is part of the payload: a retry repeats it, and leaving it out says handoff.
+        self.assertEqual(self.send("plain", kind="handoff")["message_id"], "plain")
+        for ident, kind in (("request", None), ("plain", "note"), ("note", "request")):
+            with self.subTest(ident=ident, kind=kind):
+                result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude",
+                                      "--id", ident, "--body", "hello", *(["--kind", kind] if kind else []), ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], "duplicate id has different payload")
+        from agent_huddle.cli import Mailbox, load_configuration
+        box = Mailbox(self.root, load_configuration(self.root))
+        try:
+            with self.assertRaisesRegex(ValueError, "^kind must be note, request or handoff$"):
+                box.send(argparse.Namespace(project="demo", sender="codex", recipient="claude", id="odd", body="hello",
+                                            reply_to=None, ttl=None, session=None, kind="urgent"))
+        finally:
+            box.close()
+
+    def test_a_request_is_completed_only_by_its_answer(self):
+        for ident in ("ask", "refuse", "quick"):
+            self.send(ident, kind="request")
+        ack = ("ack", "--project", "demo", "--agent", "claude", "--id")
+        for state in ("received", "running"):
+            self.run_cli(*ack, "ask", "--state", state)
+        for ident in ("ask", "refuse"):  # started or not, a plain completed says how to answer instead
+            with self.subTest(ident=ident):
+                result = self.run_cli(*ack, ident, "--state", "completed", ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"],
+                                 f"message {ident} is a request: answer it with send --reply-to {ident} --complete, "
+                                 "or ack failed")
+        self.assertEqual(self.history("ask"), [("claude", "received"), ("claude", "running")])
+        self.assertEqual(self.run_cli(*ack, "refuse", "--state", "failed")["state"], "failed")
+        # A plain answer leaves the request open; the same answer with --complete closes it.
+        self.reply("re-ask", "ask")
+        self.run_cli(*ack, "ask", "--state", "completed", ok=False)
+        self.reply("re-ask", "ask", "--complete")
+        self.assertEqual(self.history("ask"), [("claude", "received"), ("claude", "running"), ("claude", "completed")])
+        self.assertEqual(self.run_cli(*ack, "ask", "--state", "completed")["state"], "completed")  # a repeat is harmless
+        self.reply("re-quick", "quick", "--complete")
+        self.assertEqual(self.history("quick"), [("claude", "received"), ("claude", "running"), ("claude", "completed")])
+
+    def test_a_note_asks_nothing_so_one_acknowledgement_closes_it(self):
+        for ident in ("fyi", "seen", "late"):
+            self.send(ident, kind="note")
+        self.send("work")
+        ack = ("ack", "--project", "demo", "--agent", "claude", "--id")
+        self.assertEqual(self.run_cli(*ack, "fyi", "--state", "completed")["state"], "completed")
+        self.run_cli(*ack, "seen", "--state", "received")
+        self.assertEqual(self.run_cli(*ack, "seen", "--state", "completed")["state"], "completed")
+        self.assertEqual(self.history("fyi"), [("claude", "completed")])
+        self.run_cli(*ack, "work", "--state", "completed", ok=False)  # a handoff still takes each step
+        # Answering a note closes it in that one step too, even expired: closing a note claims no work.
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET expires_at = ? WHERE message_id IN ('late', 'work')", (time.time() - 1,))
+        self.reply("re-late", "late", "--complete")
+        self.assertEqual(self.history("late"), [("claude", "completed")])
+        result = self.reply("re-work", "work", "--complete", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"],
+                         "cannot complete the reply-to message: it expired before it was started")
+        self.assertEqual([row["message_id"] for row in self.run_cli("inbox", "--project", "demo", "--agent", "claude")],
+                         ["work"])
 
     def test_retention_removes_old_finished_content_but_keeps_the_ack_history(self):
         for ident, state in (("done", "completed"), ("error", "failed")):

@@ -183,9 +183,24 @@ failed, or expired before it was started, nothing happens at all; expired work a
 Sending a message, a notice, `watch` or reading the inbox changes no state. Acknowledging never runs anything:
 whether a message's request is authorized is for the owner to say, not the message.
 
-Retries are safe: sending again with the same ID and the same payload (sender, recipient, reply link, body and
-lifetime) returns the stored message, and repeating an acknowledgement is harmless. A message ID cannot be
-reused for different content.
+Retries are safe: sending again with the same ID and the same payload (sender, recipient, reply link, body,
+lifetime and kind) returns the stored message, and repeating an acknowledgement is harmless. A message ID cannot
+be reused for different content.
+
+## Message kinds
+
+A sender says what it expects with `send --kind` (MCP: `huddle_send` with `kind`). Every listing and read
+shows the kind, so the recipient knows what it owes:
+
+| Kind | The recipient owes | What the mailbox checks |
+| --- | --- | --- |
+| `handoff` | Each acknowledgement: received, running, then completed or failed. | The machine above, as for every message before kinds. |
+| `request` | An answer. | Only the answer closes it: `send --reply-to ID --complete`. `ack --state completed` is refused and says so; `failed` stays allowed. |
+| `note` | Nothing. | One `ack --state completed` may close it from queued or received. Left alone, it expires and is retired like any message. |
+
+A send without `--kind` is a `handoff`, so it behaves exactly as before kinds existed: a handoff asks for each
+acknowledgement, which is what every message asked. For the same reason the messages of a 0.5.0 mailbox become
+handoffs when it is upgraded. The kind is part of the payload, so a retry must repeat it.
 
 ## Message lifetime
 

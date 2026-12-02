@@ -16,6 +16,12 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   or expired before it was started, is refused and nothing is sent; expired work that was already running may
   still be completed. When a retry of a reply that was already stored cannot complete the original, the error
   says the reply is stored.
+- `send --kind` (MCP: `huddle_send` with `kind`) says what the recipient owes. A `note` asks nothing: one
+  `ack --state completed` may close it from queued or received. A `request` needs an answer: `ack --state
+  completed` is refused with a hint to answer with `send --reply-to ID --complete`, which completes it; `ack
+  --state failed` stays allowed. A `handoff` is acknowledged step by step. A send without `--kind` is a
+  `handoff`, so it behaves as before. `inbox`, `show`, `notices`, the MCP `huddle_inbox` and `huddle_read`, and
+  every JSON message show the kind. The kind is part of the payload: a retry must repeat it.
 
 **Changed**
 
