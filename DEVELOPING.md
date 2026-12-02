@@ -21,7 +21,7 @@ built distributions.
 | `src/agent_huddle/mcp_stdio.py` | MCP over stdio with the standard library only: the JSON-RPC wire, version negotiation, the client's roots and shutdown. The caller passes the tool table. |
 | `src/agent_huddle/hostconfig.py` | `setup`: the preview, apply, undo and check of the user-level MCP registrations, with the receipt, backups and machine key. |
 | `src/agent_huddle/adapter.py` | `agent-huddle mcp`: the MCP adapter's tools, and the seat and lease each chat holds. |
-| `src/agent_huddle/mailbox_ops.py` | Reading and writing the mailbox as one joined seat, for both MCP servers. |
+| `src/agent_huddle/mailbox_ops.py` | Reading and writing the mailbox as one joined seat, and what a tool says when it refuses a call, for both MCP servers. |
 | `src/agent_huddle/chatseat.py` | Each chat's secret seat key, from the host's chat ID and the machine key. |
 | `src/agent_huddle/leases.py` | Seat leases: a lock per seat that a running adapter holds and its death frees. |
 | `src/agent_huddle/workspace.py` | Which folder and project an adapter's chat works in, kept to its first project. |

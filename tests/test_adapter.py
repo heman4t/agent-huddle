@@ -30,7 +30,7 @@ from agent_huddle.team import team_join_registration
 
 SOURCE = str(Path(agent_huddle.__file__).resolve().parents[1])
 READ_ONLY = ("huddle_info", "huddle_inbox", "huddle_read", "huddle_channels", "huddle_wait")
-WRITING = ("huddle_send", "huddle_join", "huddle_ack", "huddle_leave")
+WRITING = ("huddle_send", "huddle_join", "huddle_ack", "huddle_leave", "huddle_withdraw")
 RESERVED = {"take_over", "session", "machine_key", "root"}
 
 
@@ -200,7 +200,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(info["identity_source"], "random")
         self.assertIn("_meta.threadId", info["identity_problem"])
         writes = (("huddle_join", {}), ("huddle_leave", {}), ("huddle_ack", {"message_id": "m-1", "state": "received"}),
-                  ("huddle_send", {"recipient_role": "cursor", "message_id": "m-2", "body": "hi"}))
+                  ("huddle_send", {"recipient_role": "cursor", "message_id": "m-2", "body": "hi"}),
+                  ("huddle_withdraw", {"message_id": "m-1"}))
         for name, arguments in writes:
             with self.subTest(name=name, joined=False):
                 self.assertIn("_meta.threadId", self.failure(adapter, name, arguments))
@@ -325,8 +326,9 @@ class AdapterTests(unittest.TestCase):
             box.close()
         self.assertEqual((self.seats(), self.owners()), ({}, {}))
 
-    def test_the_first_join_upgrades_a_050_store_and_records_its_seat(self):
-        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:  # as 0.5.0 left it, with mail
+    def as_050(self):
+        """Make the store as 0.5.0 left it, with one message for codex-build."""
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
             db.execute("DROP TABLE adapter_seats")
             db.execute("DROP TABLE messages")
             db.execute("""CREATE TABLE messages (
@@ -338,11 +340,24 @@ class AdapterTests(unittest.TestCase):
                 FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id))""")
             db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)",
                        ("demo", "m-1", "cursor-build", "codex-build", None, "hello", 0, 9999999999, "queued", 0))
+
+    def test_the_first_join_upgrades_a_050_store_and_records_its_seat(self):
+        self.as_050()
         adapter = self.adapter()
         self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
         self.assertEqual(list(self.owners()), ["codex-build"])
         self.assertEqual([m["message_id"] for m in self.call(adapter, "huddle_inbox", meta={"threadId": "thread-a"})
                           ["messages"]], ["m-1"])
+
+    def test_channels_lists_a_050_store_as_it_is(self):
+        # Found by Codex: the listing refused a store that the next write would upgrade, as diagnostics accepts it.
+        self.as_050()
+        listing = self.call(self.adapter(), "huddle_channels", meta={"threadId": "thread-a"})
+        self.assertEqual(listing["channels"], [{"channel": "build", "purpose": None, "held": False,
+                                                "path_match": False}])
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:  # read, not upgraded
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='adapter_seats'").fetchone())
+        self.assertFalse(self.key_file.parent.exists())
 
     def test_a_join_without_arguments_takes_back_a_seat_whose_adapter_chat_has_ended(self):
         # Review finding: with no default channel and one channel, the only seat counted as occupied for good.
@@ -397,7 +412,8 @@ class AdapterTests(unittest.TestCase):
                                 ("huddle_read", {"message_id": "m-1"}),
                                 ("huddle_ack", {"message_id": "m-1", "state": "received"}),
                                 ("huddle_wait", {"seconds": 0.1}),
-                                ("huddle_send", {"recipient_role": "cursor", "message_id": "m-2", "body": "hi"})):
+                                ("huddle_send", {"recipient_role": "cursor", "message_id": "m-2", "body": "hi"}),
+                                ("huddle_withdraw", {"message_id": "m-2"})):
             with self.subTest(name=name):
                 self.age(300)
                 before = time.time()
@@ -593,6 +609,56 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(self.failure(codex, "huddle_ack", {"message_id": "m-1", "state": "failed"},
                                       {"threadId": "thread-a"}), "message unavailable")
         self.assertEqual(self.call(cursor, "huddle_inbox")["messages"], [])
+
+    def test_kinds_and_withdraw_work_as_in_the_cli(self):
+        # Found by Codex: the adapter had neither, and listed a withdrawn message as open work.
+        codex, cursor = self.adapter(), self.adapter(host="cursor")
+        thread = {"threadId": "thread-a"}
+        self.call(codex, "huddle_join", meta=thread)
+        self.call(cursor, "huddle_join")
+        for message_id, kind in (("ask", "request"), ("fyi", "note"), ("job", None), ("oops", None)):
+            sent = self.call(codex, "huddle_send", {"recipient_role": "cursor", "message_id": message_id,
+                                                    "body": "text", **({"kind": kind} if kind else {})}, thread)
+            self.assertEqual(sent["kind"], kind or "handoff")
+        self.assertIn("kind must be", self.failure(codex, "huddle_send", {
+            "recipient_role": "cursor", "message_id": "bad", "body": "text", "kind": "chore"}, thread))
+        self.assertEqual(self.failure(cursor, "huddle_withdraw", {"message_id": "oops"}), "message unavailable")
+        for _ in range(2):  # a repeat is harmless
+            self.assertEqual(self.call(codex, "huddle_withdraw", {"message_id": "oops"}, thread),
+                             {"message_id": "oops", "state": "withdrawn"})
+        listed = {"ask": "request", "fyi": "note", "job": "handoff"}
+        self.assertEqual({m["message_id"]: m["kind"] for m in self.call(cursor, "huddle_inbox")["messages"]}, listed)
+        self.assertEqual({m["message_id"]: m["kind"] for m in self.call(cursor, "huddle_wait", {"seconds": 1})
+                          ["messages"]}, listed)
+        self.assertEqual(json.loads(self.call(cursor, "huddle_read", {"message_id": "oops"}))["state"], "withdrawn")
+        self.assertIn("withdrawn", self.failure(cursor, "huddle_ack", {"message_id": "oops", "state": "received"}))
+        self.assertEqual(self.call(cursor, "huddle_ack", {"message_id": "fyi", "state": "completed"})["state"],
+                         "completed")
+        for state in ("received", "running"):
+            self.call(cursor, "huddle_ack", {"message_id": "ask", "state": state})
+        self.assertEqual(self.failure(cursor, "huddle_ack", {"message_id": "ask", "state": "completed"}),
+                         "message ask is a request: answer it with huddle_send with reply_to=ask and complete=true, "
+                         "or huddle_ack failed")
+        self.call(cursor, "huddle_send", {"recipient_role": "codex", "message_id": "re-ask", "body": "because",
+                                          "reply_to": "ask", "complete": True})
+        self.assertEqual(json.loads(self.call(cursor, "huddle_read", {"message_id": "ask"}))["state"], "completed")
+        for state in ("received", "running"):
+            self.call(cursor, "huddle_ack", {"message_id": "job", "state": state})
+        self.assertIn("cannot withdraw: the message is already running",
+                      self.failure(codex, "huddle_withdraw", {"message_id": "job"}, thread))
+
+    def test_read_hides_a_finished_or_withdrawn_message_a_day_after_its_last_change(self):
+        adapter = self.adapter()
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        for state in ("completed", "failed", "withdrawn"):
+            with self.subTest(state=state):
+                self.message(state, "cursor-build", "codex-build", state=state)
+                self.assertEqual(json.loads(self.call(adapter, "huddle_read", {"message_id": state},
+                                                      {"threadId": "thread-a"}))["state"], state)
+                with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:  # its body not yet retired
+                    db.execute("UPDATE messages SET updated_at=? WHERE message_id=?", (time.time() - 86400, state))
+                self.assertEqual(self.failure(adapter, "huddle_read", {"message_id": state}, {"threadId": "thread-a"}),
+                                 "message unavailable")
 
     def test_no_tool_takes_a_session_root_key_or_take_over_and_unknown_arguments_are_refused(self):
         adapter = self.adapter()

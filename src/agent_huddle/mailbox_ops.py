@@ -7,15 +7,45 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager, nullcontext
 import sqlite3
+import time
 
 from .channels import ProtocolError, channel_seats, roster
-from .cli import Mailbox, load_configuration, upgrade
+from .cli import (FINISHED, FINISHED_SQL, REQUEST_HINT, RETENTION_SECONDS, Mailbox, UnansweredRequest, json_line,
+                  load_configuration, upgrade)
 from .diagnostics import _schema
 
 # Protocol errors that tell a missing ID apart from another seat's message. At this boundary
 # both answer alike, so tool calls cannot probe which IDs exist on other channels.
 _UNAVAILABLE = frozenset(("message not found", "only recipient may acknowledge", "only the sender may withdraw",
                           "reply must reverse original participants"))
+# What a listing shows of each message: never its body, which huddle_read returns.
+LISTED = ("message_id", "sender", "state", "kind", "created_at", "expires_at")
+
+
+def tool_text(error: ValueError) -> str:
+    """What a tool says for a refused call: a missing ID and another seat's message alike, and a hint in tool terms."""
+    if isinstance(error, UnansweredRequest):
+        return REQUEST_HINT.format(id=error.message_id, reply=f"huddle_send with reply_to={error.message_id} and "
+                                   "complete=true", fail="huddle_ack failed")
+    return "message unavailable" if str(error) in _UNAVAILABLE else str(error)
+
+
+def inbox_page(box, project: str, identity: str, limit: int, offset: int) -> dict:
+    """One page of the seat's unfinished mail, as the CLI's inbox counts it."""
+    rows = box.db.execute(f"""SELECT {",".join(LISTED)} FROM messages
+        WHERE project=? AND recipient=? AND state NOT IN {FINISHED_SQL} AND body!=''
+        ORDER BY created_at,message_id LIMIT ? OFFSET ?""", (project, identity, limit + 1, offset)).fetchall()
+    return {"messages": [dict(zip(LISTED, row)) for row in rows[:limit]], "has_more": len(rows) > limit}
+
+
+def read_line(box, project: str, identity: str, message_id: str) -> str:
+    """One message addressed to the seat as the CLI prints it, so its body cannot pose as another line. A finished
+    message is unavailable 24 hours after its last change, as the CLI's retention pass retires it then."""
+    message = box.get(project, message_id)
+    if message.recipient != identity or not message.body or (
+            message.state in FINISHED and time.time() - message.updated_at >= RETENTION_SECONDS):
+        raise ProtocolError("message unavailable")
+    return json_line(message.payload(), readable=True)
 
 
 class _ExistingMailbox(Mailbox):

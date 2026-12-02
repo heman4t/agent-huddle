@@ -398,8 +398,9 @@ the host's MCP client lists (the adapter asks for them when the client says it h
 says they changed), `CLAUDE_PROJECT_DIR` for Claude Code, `--workspace`, and the adapter's working folder.
 `--workspace` is the host's workspace folder, used only when the host has filled it in (no `${` left). It
 refuses `--root`: each chat's mailbox comes from the binding of the folder it works in. The tools are
-`huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`, `huddle_inbox`, `huddle_read`, `huddle_ack`,
-`huddle_wait` (at most 45 seconds) and `huddle_channels`. Nothing is written before the first `huddle_join`. A
+`huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send` (with `kind`), `huddle_withdraw`, `huddle_inbox`,
+`huddle_read`, `huddle_ack`, `huddle_wait` (at most 45 seconds) and `huddle_channels`, which also lists a 0.5.0
+mailbox as it is. Nothing is written before the first `huddle_join`. A
 chat stays with the first project its `huddle_info`, `huddle_channels` or `huddle_join` finds, for the life of
 the process. A seat it takes stays locked to the chat until `huddle_leave`, stdin closes, SIGTERM or SIGINT
 (each also ends the adapter), or the process ends. With `--host codex`, a call that writes and carries no

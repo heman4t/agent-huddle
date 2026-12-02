@@ -34,10 +34,26 @@ RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (fa
                     "withdrawn": "withdrawn by its sender"}
 # Before work starts, a sender may withdraw its message: a terminal state, reached outside the ack machine.
 WITHDRAWABLE = ("queued", "received")
+# The final states: nothing more is owed, and the body is retired 24h after the last change. As SQL, for the
+# queries that must match the partial indexes, which name the same states.
+FINISHED = ("completed", "failed", "withdrawn")
+FINISHED_SQL = "(" + ",".join(f"'{state}'" for state in FINISHED) + ")"
 # What a message asks of its recipient: a note nothing, a request an answer, a handoff each acknowledgement.
 KINDS = ("note", "request", "handoff")
 # What every message was before kinds existed: it is acknowledged step by step.
 DEFAULT_KIND = "handoff"
+# Why a request is not completed by an acknowledgement alone, and how to answer it, in each interface's words.
+REQUEST_HINT = "message {id} is a request: answer it with {reply}, or {fail}"
+
+
+class UnansweredRequest(ProtocolError):
+    """An acknowledgement that would complete a request without its answer. The text gives the CLI's commands;
+    an MCP server words the same hint with its tools."""
+
+    def __init__(self, message_id: str):
+        self.message_id = message_id
+        super().__init__(REQUEST_HINT.format(id=message_id, reply=f"send --reply-to {message_id} --complete",
+                                             fail="ack failed"))
 
 
 @dataclass(frozen=True)
@@ -124,10 +140,10 @@ def upgrade(db: sqlite3.Connection) -> None:
         raise ProtocolError(str(error)) from None
     db.execute("""CREATE INDEX IF NOT EXISTS bridge_watch ON messages
         (project,recipient,created_at,message_id,expires_at) WHERE state='queued'""")
-    db.execute("""CREATE INDEX IF NOT EXISTS bridge_open ON messages
-        (project,recipient,created_at,message_id) WHERE state NOT IN ('completed','failed','withdrawn')""")
-    db.execute("""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
-        (updated_at,project,message_id) WHERE state IN ('completed','failed','withdrawn') AND body != ''""")
+    db.execute(f"""CREATE INDEX IF NOT EXISTS bridge_open ON messages
+        (project,recipient,created_at,message_id) WHERE state NOT IN {FINISHED_SQL}""")
+    db.execute(f"""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
+        (updated_at,project,message_id) WHERE state IN {FINISHED_SQL} AND body != ''""")
     db.execute("""CREATE INDEX IF NOT EXISTS bridge_ack_message ON acknowledgments(project,message_id)""")
 
 
@@ -203,7 +219,7 @@ class Mailbox(ChannelStore):
             cutoff = time.time() - RETENTION_SECONDS
             targets = self.db.execute(
                 f"""SELECT project, message_id FROM messages
-                   WHERE state IN ('completed', 'failed', 'withdrawn') AND body != ''
+                   WHERE state IN {FINISHED_SQL} AND body != ''
                    AND updated_at <= ? {scope}""",
                 (cutoff, *scoped),
             ).fetchall() + self.db.execute(
@@ -298,7 +314,7 @@ class Mailbox(ChannelStore):
         # An empty body marks a retired tombstone, which is no longer actionable work.
         return [Message(*row) for row in self.db.execute(
             f"""SELECT {MESSAGE_COLUMNS} FROM messages WHERE project = ? AND recipient = ?
-               AND state NOT IN ('completed', 'failed', 'withdrawn') AND body != '' ORDER BY created_at, message_id""",
+               AND state NOT IN {FINISHED_SQL} AND body != '' ORDER BY created_at, message_id""",
             (project, agent),
         )]
 
@@ -384,8 +400,7 @@ class Mailbox(ChannelStore):
         if not message.body:
             raise ProtocolError("message retired after retention; cannot acknowledge")
         if state == "completed" and message.kind == "request" and not answered:
-            raise ProtocolError(f"message {message.message_id} is a request: answer it with send --reply-to "
-                                f"{message.message_id} --complete, or ack failed")
+            raise UnansweredRequest(message.message_id)
         allowed = TRANSITIONS[message.state]
         if message.kind == "note" and message.state in ("queued", "received"):
             allowed = allowed | {"completed"}  # A note asks nothing, so one acknowledgement may close it.
