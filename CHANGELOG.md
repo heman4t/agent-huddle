@@ -22,6 +22,13 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   --state failed` stays allowed. A `handoff` is acknowledged step by step. A send without `--kind` is a
   `handoff`, so it behaves as before. `inbox`, `show`, `notices`, the MCP `huddle_inbox` and `huddle_read`, and
   every JSON message show the kind. The kind is part of the payload: a retry must repeat it.
+- `withdraw --id ID` (MCP: `huddle_withdraw`, offered with `huddle_send`) lets a sender take back its message
+  before work starts: a queued or received message becomes `withdrawn`, a new final state. Only the sender can,
+  with its seat's session; a running, completed or failed message, or another seat's, is refused, and a repeat is
+  harmless. A withdrawn message leaves the recipient's inbox, `notices`, `watch` and the `open` count of
+  `channels`; `show` and `huddle_read` report it as withdrawn, and `ack` and `send --reply-to ID --complete`
+  refuse it. Its body is retired 24 hours after the withdrawal, and a retry of its send says it was withdrawn.
+  `capabilities` lists `withdraw` among the commands that need a seat's session.
 
 **Changed**
 

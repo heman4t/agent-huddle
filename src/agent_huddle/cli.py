@@ -30,7 +30,10 @@ TRANSITIONS = {
 ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 RETENTION_SECONDS = 86400
 # The states a retired message can have, as a retry is told how it ended.
-RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (failed)", "queued": "expired unclaimed"}
+RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (failed)", "queued": "expired unclaimed",
+                    "withdrawn": "withdrawn by its sender"}
+# Before work starts, a sender may withdraw its message: a terminal state, reached outside the ack machine.
+WITHDRAWABLE = ("queued", "received")
 # What a message asks of its recipient: a note nothing, a request an answer, a handoff each acknowledgement.
 KINDS = ("note", "request", "handoff")
 # What every message was before kinds existed: it is acknowledged step by step.
@@ -98,15 +101,18 @@ def upgrade(db: sqlite3.Connection) -> None:
     try:
         if _schema(db, previous=True):
             db.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'handoff'")
+            # Their conditions now name withdrawn too; 0.5.0's would no longer match the queries that use them.
+            db.execute("DROP INDEX IF EXISTS bridge_open")
+            db.execute("DROP INDEX IF EXISTS bridge_retire")
             _schema(db)
     except ValueError as error:
         raise ProtocolError(str(error)) from None
     db.execute("""CREATE INDEX IF NOT EXISTS bridge_watch ON messages
         (project,recipient,created_at,message_id,expires_at) WHERE state='queued'""")
     db.execute("""CREATE INDEX IF NOT EXISTS bridge_open ON messages
-        (project,recipient,created_at,message_id) WHERE state NOT IN ('completed','failed')""")
+        (project,recipient,created_at,message_id) WHERE state NOT IN ('completed','failed','withdrawn')""")
     db.execute("""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
-        (updated_at,project,message_id) WHERE state IN ('completed','failed') AND body != ''""")
+        (updated_at,project,message_id) WHERE state IN ('completed','failed','withdrawn') AND body != ''""")
     db.execute("""CREATE INDEX IF NOT EXISTS bridge_ack_message ON acknowledgments(project,message_id)""")
 
 
@@ -164,7 +170,7 @@ class Mailbox(ChannelStore):
             raise
 
     def retire_finished(self, *, project: str | None = None) -> RetentionResult:
-        """Drop content after 24h terminal age; retain routing/ID tombstones and the ack history.
+        """Drop content after 24h terminal age (completed, failed or withdrawn); retain tombstones and the ack history.
 
         Empty body is reserved for retirement: send never accepts an empty
         message. Keeping the row preserves foreign keys and prevents replay.
@@ -181,7 +187,7 @@ class Mailbox(ChannelStore):
             cutoff = time.time() - RETENTION_SECONDS
             targets = self.db.execute(
                 f"""SELECT project, message_id FROM messages
-                   WHERE state IN ('completed', 'failed') AND body != ''
+                   WHERE state IN ('completed', 'failed', 'withdrawn') AND body != ''
                    AND updated_at <= ? {scope}""",
                 (cutoff, *scoped),
             ).fetchall() + self.db.execute(
@@ -276,7 +282,7 @@ class Mailbox(ChannelStore):
         # An empty body marks a retired tombstone, which is no longer actionable work.
         return [Message(*row) for row in self.db.execute(
             f"""SELECT {MESSAGE_COLUMNS} FROM messages WHERE project = ? AND recipient = ?
-               AND state NOT IN ('completed', 'failed') AND body != '' ORDER BY created_at, message_id""",
+               AND state NOT IN ('completed', 'failed', 'withdrawn') AND body != '' ORDER BY created_at, message_id""",
             (project, agent),
         )]
 
@@ -325,10 +331,38 @@ class Mailbox(ChannelStore):
             self.require_session(project, agent, session)
             return self._acknowledge(self.get(project, message_id), agent, state, time.time())
 
+    def withdraw(self, project: str, agent: str, message_id: str, session: str | None = None) -> Message:
+        """The sender takes back its own message before work on it starts; a repeat is harmless."""
+        validate_route(self.routes, project, agent)
+        with self.transaction():
+            self.require_session(project, agent, session)
+            message = self.get(project, message_id)
+            if message.sender != agent:
+                raise ProtocolError("only the sender may withdraw")
+            if message.state == "withdrawn":  # Even once retired.
+                return message
+            if not message.body:
+                raise ProtocolError("message retired after retention; cannot withdraw")
+            if message.state not in WITHDRAWABLE:
+                raise ProtocolError(f"cannot withdraw: the message is already {message.state}")
+            now = time.time()
+            self.db.execute(
+                "UPDATE messages SET state = 'withdrawn', updated_at = ? WHERE project = ? AND message_id = ?",
+                (now, project, message_id),
+            )
+            # The history records who withdrew it and when, as it records each acknowledgement.
+            self.db.execute(
+                "INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?, ?, ?, 'withdrawn', ?)",
+                (project, message_id, agent, now),
+            )
+            return replace(message, state="withdrawn", updated_at=now)
+
     def _acknowledge(self, message: Message, agent: str, state: str, now: float, *, answered: bool = False) -> Message:
         """One step of the acknowledgement machine, inside the caller's write transaction; answered by a reply."""
         if message.recipient != agent:
             raise ProtocolError("only recipient may acknowledge")
+        if message.state == "withdrawn":
+            raise ProtocolError("message was withdrawn by its sender; it cannot be acknowledged")
         if state == message.state:  # Repeating a state stays harmless, even once retired.
             return message
         if not message.body:
@@ -363,7 +397,7 @@ class Mailbox(ChannelStore):
         """
         original = self.get(reply.project, reply.reply_to)
         problem = None
-        if original.state == "failed" or (new and original.state == "completed"):
+        if original.state in ("failed", "withdrawn") or (new and original.state == "completed"):
             problem = f"it is already {original.state}"
         else:
             steps = ("queued", "received", "running", "completed")
@@ -530,14 +564,15 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--kind", choices=KINDS, help="what the recipient owes: note (nothing), request (an answer "
                       "sent with --reply-to and --complete) or handoff (each acknowledgement; the default)")
     send.add_argument("--ttl", type=float, help="seconds until the message expires (default and maximum: 86400)")
-    for name in ("inbox", "show", "ack", "watch", "notices"):
+    for name in ("inbox", "show", "ack", "withdraw", "watch", "notices"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=True)
         sub.add_argument("--agent", required=True)
-        if name in ("show", "ack"):
+        if name in ("show", "ack", "withdraw"):
             sub.add_argument("--id", required=True)
-        if name == "ack":
+        if name in ("ack", "withdraw"):
             sub.add_argument("--session", help="holding session for a channel seat")
+        if name == "ack":
             sub.add_argument("--state", choices=tuple(TRANSITIONS), required=True)
         if name == "watch":
             sub.add_argument("--seconds", type=float, default=1200)
@@ -644,7 +679,7 @@ def main() -> int:
     if args.command == "capabilities":
         from . import __version__
         emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,
-              "channel_session_required_for": ["send", "ack"], "transport": "local-sqlite",
+              "channel_session_required_for": ["send", "ack", "withdraw"], "transport": "local-sqlite",
               # Any process of the same OS account can read the store, so a session is a label, not a secret.
               "seat_ownership": "cooperative",
               "network_service": False,
@@ -726,6 +761,8 @@ def main() -> int:
             emit(mailbox.show(args.project, args.agent, args.id).payload())
         elif args.command == "ack":
             emit(mailbox.ack(args.project, args.agent, args.id, args.state, args.session).payload())
+        elif args.command == "withdraw":
+            emit(mailbox.withdraw(args.project, args.agent, args.id, args.session).payload())
         elif args.command == "watch":
             return watch(mailbox, args)
         return 0

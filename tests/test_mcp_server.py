@@ -490,6 +490,35 @@ class TransportTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT state FROM messages WHERE message_id='ask'").fetchone(), ("completed",))
 
+    def test_a_sender_withdraws_its_pending_message(self):
+        from agent_huddle.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        send = {**self.settings, "AGENT_HUDDLE_MCP_ALLOW_SEND": "1"}
+        reviewer = build(send)
+        author = build({**send, "HUDDLE_AGENT": "author", "HUDDLE_SESSION": "author-chat"})
+        self.assertNotIn("huddle_withdraw", {tool.name for tool in asyncio.run(build(self.settings).list_tools())})
+        for server in (reviewer, author):
+            self.call(server, "huddle_join")
+        for ident in ("ask", "started"):
+            self.call(author, "huddle_send", {"recipient_role": "reviewer", "message_id": ident, "body": "please"})
+        for state in ("received", "running"):
+            self.call(reviewer, "huddle_ack", {"message_id": "started", "state": state})
+        withdrawn = {"message_id": "ask", "state": "withdrawn"}
+        self.assertEqual(self.call(author, "huddle_withdraw", {"message_id": "ask"}), withdrawn)
+        self.assertEqual(self.call(author, "huddle_withdraw", {"message_id": "ask"}), withdrawn)
+        self.assertEqual([m["message_id"] for m in self.call(reviewer, "huddle_inbox")["messages"]], ["started"])
+        self.assertEqual(self.call(reviewer, "huddle_read", {"message_id": "ask"})["state"], "withdrawn")
+        with self.assertRaisesRegex(ToolError, "message was withdrawn by its sender"):
+            self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": "received"})
+        with self.assertRaisesRegex(ToolError, "cannot withdraw: the message is already running"):
+            self.call(author, "huddle_withdraw", {"message_id": "started"})
+        with self.assertRaisesRegex(ToolError, "huddle_withdraw: message unavailable"):  # not the reviewer's own
+            self.call(reviewer, "huddle_withdraw", {"message_id": "started"})
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:  # 25 hours on, before a write retires it
+            db.execute("UPDATE messages SET updated_at = updated_at - 90000 WHERE message_id = 'ask'")
+        with self.assertRaisesRegex(ToolError, "huddle_read: message unavailable"):
+            self.call(reviewer, "huddle_read", {"message_id": "ask"})
+
     def test_a_send_retry_must_repeat_the_lifetime(self):
         from agent_huddle.mcp_server import build
         from mcp.server.mcpserver.exceptions import ToolError
@@ -578,6 +607,7 @@ class TransportTests(unittest.TestCase):
         self.call(server, "huddle_join")
         for name, args in (("huddle_read", lambda mid: {"message_id": mid}),
                            ("huddle_ack", lambda mid: {"message_id": mid, "state": "received"}),
+                           ("huddle_withdraw", lambda mid: {"message_id": mid}),
                            ("huddle_send", lambda mid: {"recipient_role": "author", "message_id": "re-" + mid,
                                                         "body": "hi", "reply_to": mid})):
             answers = []

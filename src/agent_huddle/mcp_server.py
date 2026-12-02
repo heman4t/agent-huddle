@@ -23,7 +23,7 @@ from .team import team_join_registration
 
 # Protocol errors that tell a missing ID apart from another seat's message. At this boundary
 # both answer alike, so tool calls cannot probe which IDs exist on other channels.
-_UNAVAILABLE = frozenset(("message not found", "only recipient may acknowledge",
+_UNAVAILABLE = frozenset(("message not found", "only recipient may acknowledge", "only the sender may withdraw",
                           "reply must reverse original participants"))
 
 
@@ -210,7 +210,7 @@ def build(env):
             raise ProtocolError("limit must be 1–50 and offset 0–1000000")
         with _mail(bound, read_only=True) as box:
             rows = box.db.execute("""SELECT message_id,sender,state,kind,created_at,expires_at FROM messages
-                WHERE project=? AND recipient=? AND state NOT IN ('completed','failed') AND body!=''
+                WHERE project=? AND recipient=? AND state NOT IN ('completed','failed','withdrawn') AND body!=''
                 ORDER BY created_at,message_id LIMIT ? OFFSET ?""",
                 (bound.project, bound.identity, limit + 1, offset)).fetchall()
         return {"messages": [dict(zip(("message_id","sender","state","kind","created_at","expires_at"), r))
@@ -223,7 +223,8 @@ def build(env):
         with _mail(bound, read_only=True) as box:
             message = box.get(bound.project, message_id)
             if message.recipient != bound.identity or not message.body or (
-                    message.state in {"completed", "failed"} and time.time() - message.updated_at >= RETENTION_SECONDS):
+                    message.state in {"completed", "failed", "withdrawn"} and
+                    time.time() - message.updated_at >= RETENTION_SECONDS):
                 raise ProtocolError("message unavailable")
             # As the CLI prints it: the body cannot pose as another line, a notice or a frame of this result.
             return json_line(message.payload(), readable=True)
@@ -253,6 +254,13 @@ def build(env):
                     ttl=ttl, session=bound.session, complete=complete, kind=kind))
             return {"message_id": message.message_id, "state": message.state, "kind": message.kind,
                     "recipient": message.recipient, "recipient_seat": holding}
+
+        @tool(write)
+        def huddle_withdraw(message_id: str) -> dict:
+            """Withdraw your own message while it is queued or received, before work starts. A repeat is harmless."""
+            with _mail(bound, read_only=False) as box:
+                message = box.withdraw(bound.project, bound.identity, message_id, bound.session)
+            return {"message_id": message.message_id, "state": message.state}
     return server
 
 

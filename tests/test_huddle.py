@@ -480,6 +480,11 @@ class HuddleTests(unittest.TestCase):
                 return [db.execute(f"PRAGMA table_info({table})").fetchall()
                         for table in ("messages", "acknowledgments", "seats")]
         self.assertEqual(layout(database), layout(fresh / "mailbox.sqlite3"))
+        def indexes(path):  # partial indexes name the open and finished states, withdrawn among them now
+            with closing(sqlite3.connect(path)) as db:
+                return [(name, " ".join(sql.split())) for name, sql in db.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")]
+        self.assertEqual(indexes(database), indexes(fresh / "mailbox.sqlite3"))
         with closing(sqlite3.connect(database)) as db:
             # Every 0.5.0 message was acknowledged as a handoff is now; nothing else changed.
             self.assertEqual(sorted(db.execute("SELECT * FROM messages")), sorted(row + ("handoff",) for row in rows))
@@ -1044,6 +1049,78 @@ class HuddleTests(unittest.TestCase):
                          "cannot complete the reply-to message: it expired before it was started")
         self.assertEqual([row["message_id"] for row in self.run_cli("inbox", "--project", "demo", "--agent", "claude")],
                          ["work"])
+
+    def test_a_sender_withdraws_its_pending_message(self):
+        sessions = self.seated()
+        for ident in ("waiting", "read"):
+            self.run_cli("send", "--project", "demo", "--sender", "codex-work", "--recipient", "claude-work",
+                         "--id", ident, "--body", "hello", "--kind", "request", "--session", sessions["codex"])
+        recipient = ("--project", "demo", "--agent", "claude-work")
+        self.run_cli("ack", *recipient, "--id", "read", "--state", "received", "--session", sessions["claude"])
+        withdraw = ("withdraw", "--project", "demo", "--agent", "codex-work", "--id")
+        result = self.run_cli(*withdraw, "waiting", "--session", "made-up", ok=False)
+        self.assertIn("session", json.loads(result.stderr)["error"])
+        for ident in ("waiting", "read"):  # queued or received: nothing was started yet
+            with self.subTest(ident=ident):
+                row = self.run_cli(*withdraw, ident, "--session", sessions["codex"])
+                self.assertEqual((row["state"], row["body"], row["kind"]), ("withdrawn", "hello", "request"))
+                self.assertEqual(self.run_cli(*withdraw, ident, "--session", sessions["codex"]), row)  # harmless
+        self.assertEqual(self.history("read"), [("claude-work", "received"), ("codex-work", "withdrawn")])
+        # Gone from everything that shows pending work; reading it says it was withdrawn.
+        self.assertEqual(self.run_cli("inbox", *recipient), [])
+        self.assertEqual(self.run_cli("notices", *recipient)["count"], 0)
+        self.assertEqual({row["identity"]: row["open"] for row in self.run_cli("channels", "--project", "demo")}
+                         ["claude-work"], 0)
+        self.assertEqual(self.run_cli("show", *recipient, "--id", "read")["state"], "withdrawn")
+        for state in ("received", "running", "completed", "failed"):
+            with self.subTest(state=state):
+                result = self.run_cli("ack", *recipient, "--id", "read", "--state", state,
+                                      "--session", sessions["claude"], ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"],
+                                 "message was withdrawn by its sender; it cannot be acknowledged")
+        result = self.run_cli("send", "--project", "demo", "--sender", "claude-work", "--recipient", "codex-work",
+                              "--id", "re-read", "--reply-to", "read", "--complete", "--body", "done",
+                              "--session", sessions["claude"], ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"],
+                         "cannot complete the reply-to message: it is already withdrawn")
+
+    def test_withdraw_is_refused_for_another_seat_and_for_started_or_finished_work(self):
+        for ident in ("running", "done", "rejected", "mine", "old"):
+            self.send(ident)
+        for state in ("received", "running"):
+            self.run_cli("ack", "--project", "demo", "--agent", "claude", "--id", "running", "--state", state)
+        self.finish("done")
+        self.finish("rejected", "failed")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:  # never claimed, retired long ago
+            db.execute("UPDATE messages SET expires_at = ? WHERE message_id = 'old'", (time.time() - 86401,))
+        self.run_cli("init")
+        before = self.snapshot_rows()
+        def refused(agent, ident):
+            result = self.run_cli("withdraw", "--project", "demo", "--agent", agent, "--id", ident, ok=False)
+            return json.loads(result.stderr)["error"]
+        for ident, state in (("running", "running"), ("done", "completed"), ("rejected", "failed")):
+            with self.subTest(ident=ident):
+                self.assertEqual(refused("codex", ident), f"cannot withdraw: the message is already {state}")
+        for agent in ("claude", "gemini"):  # the recipient and a third agent alike
+            with self.subTest(agent=agent):
+                self.assertEqual(refused(agent, "mine"), "only the sender may withdraw")
+        self.assertEqual(refused("codex", "old"), "message retired after retention; cannot withdraw")
+        self.assertEqual(refused("codex", "missing"), "message not found")
+        self.assertEqual(self.snapshot_rows(), before)
+
+    def test_a_withdrawn_body_is_retired_after_retention_and_its_id_stays_taken(self):
+        self.send("gone")
+        self.run_cli("withdraw", "--project", "demo", "--agent", "codex", "--id", "gone")
+        self.age("gone", 86401)
+        self.assertEqual(self.run_cli("init")["retention"], {"retired_messages": 1, "removed_acknowledgments": 0})
+        result = self.run_cli("show", "--project", "demo", "--agent", "claude", "--id", "gone", ok=False)
+        self.assertIn("retired", json.loads(result.stderr)["error"])
+        result = self.run_cli("send", "--project", "demo", "--sender", "codex", "--recipient", "claude", "--id", "gone",
+                              "--body", "hello", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"], "message withdrawn by its sender and its body was retired "
+                         "after 24-hour retention; this id cannot be reused")
+        row = self.run_cli("withdraw", "--project", "demo", "--agent", "codex", "--id", "gone")
+        self.assertEqual((row["state"], row["body"]), ("withdrawn", ""))  # a repeat stays harmless once retired
 
     def test_retention_removes_old_finished_content_but_keeps_the_ack_history(self):
         for ident, state in (("done", "completed"), ("error", "failed")):

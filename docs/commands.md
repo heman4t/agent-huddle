@@ -24,8 +24,9 @@ How to run the CLI:
   `-`, starting with a letter or digit. A channel is 1 to 40 lowercase letters, digits or inner hyphens. A
   seat is `BASE-CHANNEL`, for example `claude-release`.
 - **Which name a command takes.** `join`, `leave`, `channels` and `prompt` take the base agent in `--agent`
-  plus `--channel`. `inbox`, `show`, `ack`, `watch` and `notices` take the seat in `--agent`. `send` takes
-  seats in `--sender` and `--recipient`. Writing as a seat (`send`, `ack`) needs that seat's `--session`.
+  plus `--channel`. `inbox`, `show`, `ack`, `withdraw`, `watch` and `notices` take the seat in `--agent`.
+  `send` takes seats in `--sender` and `--recipient`. Writing as a seat (`send`, `ack`, `withdraw`) needs that
+  seat's `--session`.
 - **Limits.** A body is 1 to 65,536 UTF-8 bytes and not only white space. A message lives 86,400 seconds
   (24 hours) unless `--ttl` says less.
 
@@ -123,6 +124,20 @@ from queued or received straight to completed. A request is completed only by it
 --complete`: `--state completed` on it is refused and says so, while `failed` stays allowed. Repeating the
 current state is harmless. An expired message cannot be received or started; running work may still finish.
 `--session` is required for a channel seat.
+
+### `agent-huddle withdraw`
+
+```text
+agent-huddle --root ROOT withdraw --project P --agent SEAT --id ID [--session SESSION]
+```
+
+Takes back a message this seat sent, before work on it starts: a `queued` or `received` message becomes
+`withdrawn`, a final state ([concepts.md](concepts.md#the-acknowledgement-machine)). Only its sender can, with
+`--session` for a channel seat. A running, completed or failed message is refused (`cannot withdraw: the message
+is already running`), as is another seat's message (`only the sender may withdraw`). Withdrawing again is
+harmless, also once the body is retired. A withdrawn message leaves the recipient's `inbox`, `notices`, `watch`
+and the `open` count of `channels`; `show` reads it with its state, and `ack` and `send --reply-to ID --complete`
+refuse it. Its body is retired 24 hours after the withdrawal. Prints the message.
 
 ### `agent-huddle watch`
 

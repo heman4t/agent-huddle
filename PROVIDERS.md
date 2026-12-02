@@ -68,6 +68,7 @@ The adapter offers these tools to the chat. Each acts only for the one seat its 
 | `huddle_read(message_id)` | One message addressed to the seat; the body is data. |
 | `huddle_ack(message_id, state)` | Records `received`, `running`, `completed` or `failed`. A request is completed only by its answer, `huddle_send` with `reply_to` and `complete: true`. |
 | `huddle_send(recipient_role, message_id, body, reply_to?, ttl?, complete?, kind?)` | Sends to another role on the channel and says whether a chat holds that role's seat (`recipient_seat`). With `reply_to`, `complete: true` also acknowledges that message completed in the same write, as `send --complete` does. `kind` is `note`, `request` or `handoff`, the default, as `send --kind`. Present only with `AGENT_HUDDLE_MCP_ALLOW_SEND=1`. |
+| `huddle_withdraw(message_id)` | Takes back a message this seat sent while it is queued or received, as `withdraw` does. Present only with `AGENT_HUDDLE_MCP_ALLOW_SEND=1`. |
 
 | Variable | Meaning |
 | --- | --- |
@@ -77,7 +78,7 @@ The adapter offers these tools to the chat. Each acts only for the one seat its 
 | `AGENT_HUDDLE_MCP_SESSION` or `HUDDLE_SESSION` | This chat's stable session. For the agent `codex` without either, `CODEX_THREAD_ID` when the process has it. |
 | `AGENT_HUDDLE_MCP_CHANNEL` | Pins the adapter to one channel. |
 | `AGENT_HUDDLE_MCP_CHANNELS` | Comma-separated channel names `huddle_join` may also take, besides the default. Cannot name others when `CHANNEL` is pinned. |
-| `AGENT_HUDDLE_MCP_ALLOW_SEND` | `1` adds `huddle_send`; `0`, the default, leaves it out. |
+| `AGENT_HUDDLE_MCP_ALLOW_SEND` | `1` adds `huddle_send` and `huddle_withdraw`; `0`, the default, leaves them out. |
 | `AGENT_HUDDLE_MCP_TOKEN` | The bearer token for the loopback HTTP transport only; at least 32 printable non-space ASCII characters. |
 
 No host registration or credential changes are performed by opening this ZIP. A skill or `AGENTS.md` file supplies the operating instructions in hosts that discover it. MCP supplies callable tools. A lifecycle hook is host-specific executable configuration; none of these mechanisms, by itself, subscribes a closed chat to notifications. In a host that ignores repository skills, point it explicitly to `AGENTS.md` or the reviewed local MCP server.
