@@ -621,7 +621,9 @@ class RootsTests(unittest.TestCase):
             session.send(INITIALIZED, request(2, "tools/call", {"name": "roots"}))
             rid = session.asked()
             lines = [session.next(), session.next()]  # the cancellation and the call's answer, in either order
-            self.assertGreaterEqual(time.monotonic() - started, 0.3)
+            # Windows Python 3.12 measures monotonic time in ticks that can span several milliseconds.
+            tick = time.get_clock_info("monotonic").resolution
+            self.assertGreaterEqual(time.monotonic() - started, mcp_stdio.ROOTS_TIMEOUT - tick)
             [cancelled] = [line for line in lines if "method" in line]
             self.assertEqual(cancelled, {"jsonrpc": "2.0", "method": "notifications/cancelled",
                                          "params": {"requestId": rid, "reason": "timed out"}})

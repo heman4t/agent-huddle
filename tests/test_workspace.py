@@ -52,9 +52,10 @@ class WorkspaceFixtures(unittest.TestCase):
         (lane / "src").mkdir(parents=True)
         entry = main / ".git" / "worktrees" / "lane"
         entry.mkdir(parents=True)
-        (lane / ".git").write_text("gitdir: " + os.path.relpath(entry, lane) + "\n", encoding="utf-8")
-        (entry / "commondir").write_text("../..\n", encoding="utf-8")
-        (entry / "gitdir").write_text(os.path.relpath(lane / ".git", entry) + "\n", encoding="utf-8")
+        # Git writes LF in its private pointer files on Windows as well.
+        (lane / ".git").write_bytes(os.fsencode("gitdir: " + os.path.relpath(entry, lane) + "\n"))
+        (entry / "commondir").write_bytes(b"../..\n")
+        (entry / "gitdir").write_bytes(os.fsencode(os.path.relpath(lane / ".git", entry) + "\n"))
         return lane
 
 
@@ -177,7 +178,9 @@ class WorkspaceSelectionTests(WorkspaceFixtures):
         if not spelled.exists():
             self.skipTest("one folder spelled two ways needs a case-insensitive file system")
         again = self.bound("again checkout", spelled)
-        self.assertNotEqual(discover(again)["root"], discover(first)["root"])
+        # Windows realpath can canonicalize both registrations before they reach the pin.
+        self.assertNotEqual(str(spelled), discover(first)["root"])
+        self.assertTrue(os.path.samefile(spelled, discover(again)["root"]))
         pin = self.pin()
         self.assertEqual(pin.resolve(cwd=first)["project"], "alpha")
         self.assertEqual(pin.resolve(cwd=again)["project"], "alpha")

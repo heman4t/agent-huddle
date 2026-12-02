@@ -176,7 +176,8 @@ class SetupCommandTests(unittest.TestCase):
         report, run = self.report("--undo", "--yes", code=2)
         self.assertEqual((report["operation"], report["applied"], report["ok"]), ("undo", True, False))
         # The machine key stays while a registration that needs it does.
-        key = self.config / "agent-huddle" / "machine.key"
+        config_home = Path(self.env["LOCALAPPDATA" if os.name == "nt" else "XDG_CONFIG_HOME"])
+        key = config_home / "agent-huddle" / "machine.key"
         self.assertEqual(report["result"]["kept"], [str(cursor), str(key)])
         error = json.loads(run.stderr)["error"]
         self.assertIn(str(cursor), error)
