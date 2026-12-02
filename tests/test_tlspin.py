@@ -144,6 +144,13 @@ class Ed25519Tests(unittest.TestCase):
 
 
 class CertificateTests(unittest.TestCase):
+    def test_a_zero_derived_serial_still_yields_a_positive_integer(self):
+        with mock.patch.object(tlspin.hashlib, "sha256") as digest:
+            digest.return_value.digest.return_value = bytes(32)
+            _, body, _ = element(tlspin.certificate(SEED))
+        serial = list(elements(element(body)[1]))[1][1]
+        self.assertGreater(int.from_bytes(serial, "big", signed=True), 0)
+
     def test_a_certificate_is_a_pure_function_of_its_seed(self):
         self.assertEqual(tlspin.certificate(SEED), tlspin.certificate(SEED))
         self.assertNotEqual(tlspin.certificate(SEED), tlspin.certificate(OTHER_SEED))
@@ -384,7 +391,9 @@ class ContextTests(unittest.TestCase):
 
     def test_a_pinned_client_reaches_the_hub_over_tls_1_3(self):
         hub = self.hub()
-        with hub.connect(tlspin.pinned_context(self.der)) as tls:
+        context = tlspin.pinned_context(self.der)
+        context.verify_flags |= ssl.VERIFY_X509_STRICT
+        with hub.connect(context) as tls:
             self.assertEqual(tls.version(), "TLSv1.3")
             self.assertEqual(tlspin.peer_certificate(tls), self.der)
             tlspin.check_pin(tls, self.der)

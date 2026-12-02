@@ -138,7 +138,7 @@ _EXTENSIONS = _der(0xA3, _sequence(
 def certificate(seed: bytes) -> bytes:
     """The hub's self-signed certificate for a seed, in DER. The same seed always gives the same bytes."""
     public = public_key(seed)
-    serial = int.from_bytes(hashlib.sha256(public).digest()[:16], "big") >> 1  # 127 bits, so always positive
+    serial = max(1, int.from_bytes(hashlib.sha256(public).digest()[:16], "big") >> 1)
     tbs = _sequence(_der(0xA0, _integer(2)), _integer(serial), _ED25519, _NAME, _VALIDITY, _NAME,
                     _sequence(_ED25519, _der(0x03, b"\x00" + public)), _EXTENSIONS)
     return _sequence(tbs, _ED25519, _der(0x03, b"\x00" + sign(seed, tbs)))
