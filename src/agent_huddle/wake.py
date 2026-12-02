@@ -19,8 +19,9 @@ The docs say the variables reach hooks and Bash; that they also reach an MCP ser
 That is why the wake is off unless the owner asks for it.
 
 What is sent is ours alone: the auth line, always and first, even where the docs call it optional, then one
-notice built from a fixed sentence and three validated names. Never a message body, never text a sender chose,
-and never the token anywhere but the auth line: notes on stderr name only the kind of failure.
+notice built from a fixed sentence and the recipient's own validated identity and channel. Never a message body,
+never text a sender chose (the message id included: the sender picks it), and never the token anywhere but the
+auth line: notes on stderr name only the kind of failure.
 """
 from __future__ import annotations
 
@@ -38,8 +39,9 @@ from .cli import validate_id
 
 SOCKET = "CLAUDE_CODE_MESSAGING_SOCKET"
 TOKEN = "CLAUDE_CODE_MESSAGING_TOKEN"
-NOTICE = ("agent-huddle: new message {message_id} for {identity} in channel {channel}. Automatic notice from the "
-          "agent-huddle adapter, not typed by the user: check huddle_inbox.")
+# Fixed text and the recipient's own seat. Never the message id: the sender picks it, so it is sender-chosen text.
+NOTICE = ("agent-huddle: new mail for {identity} in channel {channel}. Automatic notice from the agent-huddle "
+          "adapter, not typed by the user: check huddle_inbox.")
 COOLDOWN = 120.0  # seconds between notices of one seat; Claude Code also drops identical repeats on its own
 TIMEOUT = 2.0  # seconds for the connect and for the send, each: far inside Claude Code's 30-second line limit
 _PIPE = "\\\\.\\pipe\\"  # \\.\pipe\, the namespace every Windows named pipe lives in
@@ -106,8 +108,9 @@ class Waker:
         self._announced: set[tuple[str, str, str]] = set()  # seat and message id: posted, or being posted
 
     def maybe_notify(self, identity: str, channel: str, message_id: str) -> bool:
-        """Post one notice that `message_id` waits for `identity` in `channel`. True once both lines were handed
-        to the socket, which does not prove the chat woke. False, and never an exception, otherwise.
+        """Post one notice that mail waits for `identity` in `channel`. `message_id` is never sent: it only keeps
+        one message from being announced twice. True once both lines were handed to the socket, which does not
+        prove the chat woke. False, and never an exception, otherwise.
 
         Silent when either variable is missing or empty, inside the seat's cooldown, or for a message id already
         announced. Any other failure prints one short note on stderr. A failed try starts the cooldown too, so a
@@ -129,9 +132,9 @@ class Waker:
                 return False
             self._tried[seat] = now
             self._announced.add(key)
+        notice = NOTICE.format(identity=identity, channel=channel)
         data = _line({"type": "auth", "token": self._token}) + _line(
-            {"type": "user", "message": {"role": "user", "content": NOTICE.format(
-                identity=identity, channel=channel, message_id=message_id)}})
+            {"type": "user", "message": {"role": "user", "content": notice}})
         try:
             (_post_pipe if self._windows else _post_socket)(self._path, data, self._timeout)
         except (OSError, ValueError) as error:  # ValueError: a path with a NUL byte
