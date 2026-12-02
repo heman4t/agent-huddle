@@ -21,6 +21,8 @@ from .hosts import _place
 from .notice_state import _try_lock
 from .snapshot import _sync_dir
 
+_STAGED = ".huddle-setup-"
+
 
 @dataclass(frozen=True)
 class Edit:
@@ -116,8 +118,23 @@ def _writable(path, mode):
         raise ValueError(f"setup refuses a read-only file: {path}. Make it writable first, or add the entry by hand.")
 
 
-def _config_bytes(path, *, private=False):
-    """Read one ordinary file and its mode, or return (None, None) at an unused name."""
+def _staged_twin(path, info, data, row):
+    """The staged name a killed first install left as the file's second name, or None.
+
+    A first install links its staged copy to the config's name and removes the staged name afterwards, so a kill in
+    between leaves both. Only that case counts: the receipt row is a pending first install of exactly these bytes,
+    and the one other name is a staged name beside the file."""
+    if (info.st_nlink != 2 or not row or row["before"] is not None or "previous" not in row
+            or row["previous"] is not None or _file_hash(data) != row["after"]):
+        return None
+    twins = [Path(entry.path) for entry in os.scandir(path.parent)
+             if entry.name.startswith(_STAGED) and os.path.samestat(os.lstat(entry.path), info)]
+    return twins[0] if len(twins) == 1 else None
+
+
+def _config_bytes(path, *, private=False, row=None, recover=False):
+    """Read one ordinary file and its mode, or return (None, None) at an unused name. A second name is refused
+    unless it is the staged name a killed first install of `row` left; `recover`, under the lock, removes that name."""
     (_private_state_entry if private else _setup_path)(path)
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -128,8 +145,14 @@ def _config_bytes(path, *, private=False):
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"setup needs a regular file: {path}")
-        _one_link(path, info.st_nlink)
-        return stream.read(), stat.S_IMODE(info.st_mode)
+        data = stream.read()
+        twin = _staged_twin(path, info, data, row)
+        if twin is None:
+            _one_link(path, info.st_nlink)
+        elif recover:
+            twin.unlink()
+            _sync_dir(path.parent)
+        return data, stat.S_IMODE(info.st_mode)
 
 
 def _setup_dir(directory):
@@ -251,7 +274,7 @@ def read_receipt(state: Path) -> dict:
 def _setup_write(path, data, mode=0o600, *, missing=False, expected=None):
     """Publish a fully written, synced file. An initially unused config name must still be free."""
     _setup_dir(path.parent)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".huddle-setup-")
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=_STAGED)
     staged = Path(name)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -303,11 +326,11 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
             target = _setup_target(path, home, allowed_paths)
             if target in planned_names:
                 raise ValueError(f"setup plan contains two edits for {path}")
-            current, mode = _config_bytes(path)
-            old, new = _file_hash(current), _file_hash(edit.after)
             key = names.get(target, str(target))
             planned_names[target] = key
             row = rows.get(key)
+            current, mode = _config_bytes(path, row=row, recover=True)
+            old, new = _file_hash(current), _file_hash(edit.after)
             if current == edit.after and (row["after"] == new if row else current == edit.before):
                 report["unchanged"].append(str(path))
                 continue
@@ -394,7 +417,7 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
                 report["notes"].append(f"{name}: kept while a registration remains.")
                 continue
             original = _original_bytes(state, row)
-            current, mode = _config_bytes(path)
+            current, mode = _config_bytes(path, row=row, recover=yes)
             digest = _file_hash(current)
             if digest == row["before"]:
                 operation = None  # Already undone, or interrupted before the apply.
@@ -729,11 +752,15 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
             path = paths[host][0]
         root = codex_home if host == "codex" else home
         before = _formats_read(path, root)
+        recorded = owned.get(path)
         if before is not None:
             info = path.lstat()
-            _one_link(path, info.st_nlink)
+            twin = _staged_twin(path, info, before, recorded)
+            if twin is None:
+                _one_link(path, info.st_nlink)
+            else:
+                notes.append(f"{host}: an interrupted setup left {twin} as a second name for {path}; --yes removes it.")
             _writable(path, stat.S_IMODE(info.st_mode))
-        recorded = owned.get(path)
         digest = hashlib.sha256(before).hexdigest() if before is not None else None
         pending = recorded is not None and "previous" in recorded
         exact = recorded is None or digest == recorded["after"] or pending and digest == recorded["previous"]
@@ -1031,11 +1058,12 @@ def _machine_key(path, row, yes):
         if row and ("previous" not in row or row["previous"] is not None):
             raise ValueError(f"recorded machine key is missing: {path}")
         return "create", Edit(path, None, os.urandom(32), "machine") if yes else None
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 32
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 and not row or info.st_size != 32
             or os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
         raise ValueError(f"inspect the machine key at {path}: expected 32 bytes in a private regular file")
     if row:
-        data, _ = _config_bytes(path, private=True)
+        # A second name is refused here too, unless it is the staged name a killed first install left.
+        data, _ = _config_bytes(path, private=True, row=row)
         if _file_hash(data) != row["after"]:
             raise ValueError(f"recorded machine key changed: {path}")
         if "previous" in row:

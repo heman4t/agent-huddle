@@ -246,6 +246,38 @@ class SetupReceiptTests(unittest.TestCase):
         self.assertEqual(other.read_bytes(), self.edits[0].after)
         self.assertEqual(self.existing.stat().st_nlink, 2)
 
+    @unittest.skipIf(os.name == "nt", "Windows publishes a new file by renaming it, which leaves no second name")
+    def test_only_the_staged_name_a_killed_first_install_left_counts_as_a_second_link(self):
+        data = b'{"second":true}\n'
+        self.new.parent.mkdir()
+        self.new.write_bytes(data)
+        staged = self.new.with_name(".huddle-setup-killed")
+        os.link(self.new, staged)
+        pending = {"before": None, "previous": None, "after": hashlib.sha256(data).hexdigest()}
+        self.assertEqual(hostconfig._config_bytes(self.new, row=pending)[0], data)
+        finished = {key: value for key, value in pending.items() if key != "previous"}
+        for row in (None, finished, dict(pending, before=pending["after"]), dict(pending, previous=pending["after"]),
+                    dict(pending, after=hashlib.sha256(b"other bytes").hexdigest())):
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "hard-linked"):
+                hostconfig._config_bytes(self.new, row=row, recover=True)
+        # The other name must be a staged name, beside the file, and the only other one.
+        for other in (self.new.with_name("dotfiles.json"), self.home / ".huddle-setup-elsewhere"):
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, "hard-linked"):
+                staged.rename(other)
+                try:
+                    hostconfig._config_bytes(self.new, row=pending, recover=True)
+                finally:
+                    other.rename(staged)
+        third = self.new.with_name(".huddle-setup-third")
+        os.link(self.new, third)
+        with self.assertRaisesRegex(ValueError, "hard-linked"):
+            hostconfig._config_bytes(self.new, row=pending, recover=True)
+        third.unlink()
+        self.assertEqual(self.new.stat().st_nlink, 2)
+        self.assertEqual(hostconfig._config_bytes(self.new, row=pending, recover=True)[0], data)
+        self.assertFalse(staged.exists())
+        self.assertEqual((self.new.stat().st_nlink, self.new.read_bytes()), (1, data))
+
     def test_a_read_only_config_is_refused_before_anything_is_written(self):
         # Windows cannot replace a read-only file, and its owner made it read-only on purpose.
         self.existing.chmod(0o444)
@@ -935,6 +967,56 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertFalse(self.setup_command(yes=True)["ok"])
         self.assertEqual(path.stat().st_nlink, 2)
         self.assertEqual(dotfile.read_bytes(), b'{"theme": "dot"}\n')
+
+    @unittest.skipIf(os.name == "nt", "Windows publishes a new file by renaming it, which leaves no second name")
+    def test_setup_and_undo_recover_the_second_name_a_killed_first_install_left(self):
+        cursor = self.home / ".cursor" / "mcp.json"
+        key = self.home / "config" / "agent-huddle" / "machine.key"
+        unlink = Path.unlink
+
+        class Killed(BaseException):
+            """A hard kill: the staged name is never removed."""
+
+        def kill_after_link(path, *args, **kwargs):
+            if path.name.startswith(".huddle-setup-") and path.is_file() and path.stat().st_nlink == 2:
+                raise Killed
+            return unlink(path, *args, **kwargs)
+
+        def killed_setup():
+            with mock.patch.object(Path, "unlink", autospec=True, side_effect=kill_after_link), \
+                    self.assertRaises(Killed):
+                self.setup_command(yes=True)
+
+        def staged(path):
+            return sorted(path.parent.glob(".huddle-setup-*"))
+
+        (self.home / ".cursor").mkdir()
+        # A new cursor config is published first. With an existing one, only the new machine key is linked.
+        for original in (None, b'{"theme": "dark"}\n'):
+            with self.subTest(existing=original is not None):
+                if original is not None:
+                    cursor.write_bytes(original)
+                killed_setup()
+                linked = cursor if original is None else key
+                self.assertEqual((linked.stat().st_nlink, len(staged(linked))), (2, 1))
+                plan = self.setup_command()
+                self.assertTrue(plan["ok"], plan)
+                self.assertEqual(linked.stat().st_nlink, 2)  # The preview writes nothing.
+                done = self.setup_command(yes=True)
+                self.assertTrue(done["ok"], done)
+                self.assertEqual((linked.stat().st_nlink, staged(linked)), (1, []))
+                rows = hostconfig.read_receipt(Path(done["receipt"]).parent)["files"].values()
+                self.assertFalse([row for row in rows if "previous" in row])
+                self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+                # Undo finishes a killed first install too, and removes the file under both of its names.
+                killed_setup()
+                preview = self.setup_command(None, undo=True)
+                self.assertTrue(preview["ok"], preview)
+                self.assertIn(str(linked), preview["result"]["removed"])
+                self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+                self.assertEqual((staged(cursor), staged(key)), ([], []))
+                self.assertFalse(key.exists())
+                self.assertEqual(cursor.read_bytes() if cursor.exists() else None, original)
 
     def test_a_read_only_host_config_is_reported_in_the_plan(self):
         (self.home / ".cursor").mkdir()
