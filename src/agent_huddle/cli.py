@@ -477,6 +477,20 @@ def create_configuration(root: Path, project: str, agents: list[str]) -> None:
         handle.write(json.dumps(value, indent=2) + "\n")
 
 
+def setup_unfinished(report: dict) -> str:
+    """Why a printed setup report is not ok, in one line built from its own fields."""
+    if report["operation"] == "undo":
+        return "undo kept configuration that changed after setup: " + ", ".join(report["result"]["kept"])
+    if report["operation"] == "check":
+        if not report["hosts"]:
+            return "no host to check; name one with --host"
+        problems = [f"{row['host']} {row['status']}" for row in report["hosts"] if row["status"] != "verified"]
+        if report["shadows"] or report["unexamined"]:
+            problems.append("a project configuration may override the user registration; see shadows and unexamined")
+        return "not verified: " + "; ".join(problems)
+    return "cannot register " + ", ".join(report["unconfigured"]) + "; see notes"
+
+
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--root", type=Path, default=None, help="mailbox directory (default: ~/.agent-huddle)")
@@ -547,6 +561,13 @@ def parser() -> argparse.ArgumentParser:
     hosts.add_argument("action", nargs="?", choices=("plan", "install", "uninstall"), default="plan")
     hosts.add_argument("--host", action="append", metavar="NAME", help="only this host; repeat for several (default: every known host)")
     hosts.add_argument("--yes", action="store_true", help="carry out install or uninstall after reviewing its plan")
+    setup = commands.add_parser("setup", help="preview, apply, undo or check the user-level MCP registration for agent "
+                                "hosts; opens no store")
+    setup.add_argument("--host", action="append", metavar="NAME", help="only this host; repeat for several (default: every detected host)")
+    setup.add_argument("--yes", action="store_true", help="carry out the setup or undo after reviewing its preview")
+    setup.add_argument("--undo", action="store_true", help="reverse what setup recorded in its receipt")
+    setup.add_argument("--check", action="store_true", help="read only: call one read-only tool through each registration")
+    setup.add_argument("--no-allow", action="store_true", help="register without Gemini CLI's automatic approval (trust)")
     cli.set_defaults(command_names=tuple(sorted(commands.choices)))
     return cli
 
@@ -604,6 +625,14 @@ def main() -> int:
         emit(result)
         if unfinished:
             raise ProtocolError(unfinished)
+        return 0
+    if args.command == "setup":  # User-level host configuration only: no mailbox root is resolved, read or created.
+        from .hostconfig import setup
+        report = setup(Path.home(), Path.cwd(), args.host, yes=args.yes, undo=args.undo, check=args.check,
+                       allow=not args.no_allow)
+        emit(report)
+        if not report["ok"]:
+            raise ProtocolError(setup_unfinished(report))
         return 0
     # os.path.realpath, as Path.resolve() is from Python 3.13: until then resolve() raised RuntimeError for a symlink
     # loop, which escaped the one-line JSON error. A loop now fails at first use with an OSError on every version.
