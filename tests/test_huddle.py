@@ -483,7 +483,7 @@ class HuddleTests(unittest.TestCase):
         shutil.copy(self.root / "config.json", fresh)
         subprocess.run([sys.executable, str(SCRIPT), "--root", str(fresh), "init"], check=True, capture_output=True,
                        timeout=10, env=self.env)
-        def layout(path):  # the same upgrade adds the adapter's seat records
+        def layout(path):  # the same upgrade adds the adapter's seat records and the reply that took each step
             with closing(sqlite3.connect(path)) as db:
                 return [db.execute(f"PRAGMA {pragma}({table})").fetchall()
                         for table in ("messages", "acknowledgments", "seats", "adapter_seats")
@@ -497,7 +497,9 @@ class HuddleTests(unittest.TestCase):
         with closing(sqlite3.connect(database)) as db:
             # Every 0.5.0 message was acknowledged as a handoff is now; nothing else changed.
             self.assertEqual(sorted(db.execute("SELECT * FROM messages")), sorted(row + ("handoff",) for row in rows))
-            self.assertEqual(db.execute("SELECT * FROM acknowledgments ORDER BY event_id").fetchall(), acks)
+            # No 0.5.0 step was taken by a reply: replies could not complete a message then.
+            self.assertEqual(db.execute("SELECT * FROM acknowledgments ORDER BY event_id").fetchall(),
+                             [ack + (None,) for ack in acks])
             self.assertEqual(db.execute("SELECT * FROM seats").fetchall(), seats)
             self.assertEqual(db.execute("SELECT * FROM adapter_seats").fetchall(), [])  # a CLI seat has no record
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -541,6 +543,8 @@ class HuddleTests(unittest.TestCase):
         with closing(sqlite3.connect(snapshot / "mailbox.sqlite3")) as db:
             self.assertEqual([column[1] for column in db.execute("PRAGMA table_info(messages)")],
                              [name for name, _ in MESSAGES_050])
+            self.assertEqual([column[1] for column in db.execute("PRAGMA table_info(acknowledgments)")],
+                             ["event_id", "project", "message_id", "agent", "state", "at"])
 
     def test_a_refused_store_leaves_no_connection_open(self):
         # In one process (the MCP server, an in-process caller) a leaked connection lingers, and from Python 3.13 it
@@ -1098,6 +1102,33 @@ class HuddleTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stderr)["error"],
                          "cannot complete the reply-to message: it is already withdrawn")
 
+    def test_a_reply_that_completed_its_message_cannot_be_withdrawn(self):
+        # Found in review: withdrawn afterwards, such a reply left the request completed with its only answer withdrawn.
+        for ident in ("ask", "late", "open"):
+            self.send(ident, kind="request")
+        self.send("job")
+        self.reply("re-ask", "ask", "--complete")
+        self.reply("re-late", "late")  # stored plain, then completed by a retry with --complete
+        self.reply("re-late", "late", "--complete")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:  # each step names the reply that took it
+            steps = db.execute("SELECT message_id, reply_id FROM acknowledgments ORDER BY event_id").fetchall()
+        self.assertEqual(steps, [("ask", "re-ask")] * 3 + [("late", "re-late")] * 3)
+        withdraw = ("withdraw", "--project", "demo", "--agent", "claude", "--id")
+        before = self.snapshot_rows()
+        for ident in ("re-ask", "re-late"):
+            with self.subTest(reply=ident):
+                result = self.run_cli(*withdraw, ident, ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"],
+                                 "cannot withdraw: this reply completed the message it answers")
+        self.assertEqual(self.snapshot_rows(), before)
+        # A plain reply completes nothing, so it can still be withdrawn, also once its message was completed otherwise.
+        self.reply("re-open", "open")
+        self.reply("re-job", "job")
+        self.finish("job")
+        for ident in ("re-open", "re-job"):
+            with self.subTest(reply=ident):
+                self.assertEqual(self.run_cli(*withdraw, ident)["state"], "withdrawn")
+
     def test_a_withdrawn_reply_never_completes_an_open_message_but_its_retry_stays_harmless(self):
         # Found by Codex: a plain answer, withdrawn, then retried with --complete completed the request, while its only
         # answer stayed withdrawn and never reached the requester.
@@ -1116,8 +1147,10 @@ class HuddleTests(unittest.TestCase):
         # A new answer still completes it.
         self.reply("re-ask-again", "ask", "--complete")
         self.assertEqual(self.history("ask"), [("claude", "received"), ("claude", "running"), ("claude", "completed")])
-        # A reply that completed its message, withdrawn afterwards: a retry of it changes nothing and is not refused.
-        answer = self.reply("re-answered", "answered", "--complete")
+        # A plain reply withdrawn after another answer completed its message: a retry of it changes nothing and is not
+        # refused.
+        answer = self.reply("re-answered", "answered")
+        self.reply("re-answered-again", "answered", "--complete")
         withdrawn = self.run_cli(*withdraw, "re-answered")
         self.assertEqual(self.reply("re-answered", "answered", "--complete"), {**answer, **withdrawn})
         self.assertEqual(self.history("answered"), [("claude", "received"), ("claude", "running"),

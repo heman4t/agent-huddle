@@ -126,12 +126,16 @@ ADAPTER_SEATS = """CREATE TABLE IF NOT EXISTS adapter_seats (
 def upgrade(db: sqlite3.Connection) -> None:
     """Check the layout inside the caller's write transaction, upgrading a 0.5.0 store in place, then the indexes.
 
-    0.5.0 had no kind column and no adapter_seats table; each of its messages was acknowledged step by step, as a
-    handoff is now, and each of its seats was joined from the CLI.
+    0.5.0 had no kind column, no reply_id column and no adapter_seats table; each of its messages was acknowledged
+    step by step, as a handoff is now, none of its steps was taken by a reply, and each of its seats was joined from
+    the CLI.
     """
     try:
         if _schema(db, previous=True):
             db.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'handoff'")
+            # The schema check lets reply_id be there already, as it lets adapter_seats be.
+            if not db.execute("SELECT 1 FROM pragma_table_info('acknowledgments') WHERE name='reply_id'").fetchone():
+                db.execute("ALTER TABLE acknowledgments ADD COLUMN reply_id TEXT")
             db.execute(ADAPTER_SEATS)
             # Their conditions now name withdrawn too; 0.5.0's would no longer match the queries that use them.
             db.execute("DROP INDEX IF EXISTS bridge_open")
@@ -179,7 +183,7 @@ class Mailbox(ChannelStore):
         self.db.execute("""CREATE TABLE IF NOT EXISTS acknowledgments (
             event_id INTEGER PRIMARY KEY, project TEXT NOT NULL,
             message_id TEXT NOT NULL, agent TEXT NOT NULL, state TEXT NOT NULL,
-            at REAL NOT NULL,
+            at REAL NOT NULL, reply_id TEXT,
             FOREIGN KEY (project, message_id) REFERENCES messages(project, message_id)
         )""")
         self.db.execute("""CREATE TABLE IF NOT EXISTS seats (
@@ -378,6 +382,11 @@ class Mailbox(ChannelStore):
                 raise ProtocolError("message retired after retention; cannot withdraw")
             if message.state not in WITHDRAWABLE:
                 raise ProtocolError(f"cannot withdraw: the message is already {message.state}")
+            # Withdrawn, the reply that completed a message would leave it completed without an answer.
+            if message.reply_to is not None and self.db.execute(
+                    """SELECT 1 FROM acknowledgments WHERE project = ? AND message_id = ? AND state = 'completed'
+                       AND reply_id = ?""", (project, message.reply_to, message_id)).fetchone() is not None:
+                raise ProtocolError("cannot withdraw: this reply completed the message it answers")
             now = time.time()
             self.db.execute(
                 "UPDATE messages SET state = 'withdrawn', updated_at = ? WHERE project = ? AND message_id = ?",
@@ -390,8 +399,10 @@ class Mailbox(ChannelStore):
             )
             return replace(message, state="withdrawn", updated_at=now)
 
-    def _acknowledge(self, message: Message, agent: str, state: str, now: float, *, answered: bool = False) -> Message:
-        """One step of the acknowledgement machine, inside the caller's write transaction; answered by a reply."""
+    def _acknowledge(self, message: Message, agent: str, state: str, now: float, *,
+                     reply: str | None = None) -> Message:
+        """One step of the acknowledgement machine, inside the caller's write transaction; reply names the reply that
+        answers the message and takes the step, which the history records."""
         if message.recipient != agent:
             raise ProtocolError("only recipient may acknowledge")
         if message.state == "withdrawn":
@@ -400,7 +411,7 @@ class Mailbox(ChannelStore):
             return message
         if not message.body:
             raise ProtocolError("message retired after retention; cannot acknowledge")
-        if state == "completed" and message.kind == "request" and not answered:
+        if state == "completed" and message.kind == "request" and reply is None:
             raise UnansweredRequest(message.message_id)
         allowed = TRANSITIONS[message.state]
         if message.kind == "note" and message.state in ("queued", "received"):
@@ -414,8 +425,8 @@ class Mailbox(ChannelStore):
             (state, now, message.project, message.message_id),
         )
         self.db.execute(
-            "INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?, ?, ?, ?, ?)",
-            (message.project, message.message_id, agent, state, now),
+            "INSERT INTO acknowledgments(project, message_id, agent, state, at, reply_id) VALUES (?, ?, ?, ?, ?, ?)",
+            (message.project, message.message_id, agent, state, now, reply),
         )
         return replace(message, state=state, updated_at=now)
 
@@ -426,7 +437,8 @@ class Mailbox(ChannelStore):
         message only, and an expired one only if no step left is receiving or starting it, which an expired message
         cannot take. A note closes in one step, as ack allows; other kinds take every step. A new reply never completes
         a message twice; a retry of the reply that completed it is harmless. A withdrawn reply, never seen by its
-        recipient, completes nothing that is still open. This is how a request is completed.
+        recipient, completes nothing that is still open, and the reply that completed a message, named in each step's
+        history, cannot be withdrawn. This is how a request is completed.
         """
         original = self.get(reply.project, reply.reply_to)
         problem = None
@@ -446,7 +458,7 @@ class Mailbox(ChannelStore):
             stored = "" if new else "; the reply under this id was already stored and is unchanged"
             raise ProtocolError(f"cannot complete the reply-to message: {problem}{stored}")
         for state in path:
-            original = self._acknowledge(original, reply.sender, state, now, answered=True)
+            original = self._acknowledge(original, reply.sender, state, now, reply=reply.message_id)
 
 
 # What readable JSON leaves raw that line readers and terminals act on: DEL, the C1 controls (NEL among them)

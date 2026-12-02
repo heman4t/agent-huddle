@@ -518,6 +518,13 @@ class TransportTests(unittest.TestCase):
             self.call(author, "huddle_withdraw", {"message_id": "started"})
         with self.assertRaisesRegex(ToolError, "huddle_withdraw: message unavailable"):  # not the reviewer's own
             self.call(reviewer, "huddle_withdraw", {"message_id": "started"})
+        self.call(author, "huddle_send", {"recipient_role": "reviewer", "message_id": "q", "body": "?",
+                                          "kind": "request"})
+        self.call(reviewer, "huddle_send", {"recipient_role": "author", "message_id": "re-q", "body": "because",
+                                            "reply_to": "q", "complete": True})
+        with self.assertRaisesRegex(ToolError, "huddle_withdraw: cannot withdraw: this reply completed the message it "
+                                               "answers$"):
+            self.call(reviewer, "huddle_withdraw", {"message_id": "re-q"})
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:  # 25 hours on, before a write retires it
             db.execute("UPDATE messages SET updated_at = updated_at - 90000 WHERE message_id = 'ask'")
         with self.assertRaisesRegex(ToolError, "huddle_read: message unavailable"):

@@ -116,11 +116,25 @@ class DoctorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "adapter_seats has no seat reference"):
             self.inspect()
 
+    def test_acknowledgments_may_lack_reply_id_only_beside_050_messages(self):
+        # The upgrade that adds kind adds reply_id in the same transaction: kind without reply_id is refused.
+        self.initialize()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DROP TABLE acknowledgments")
+            db.execute("""CREATE TABLE acknowledgments (
+                event_id INTEGER PRIMARY KEY, project TEXT NOT NULL, message_id TEXT NOT NULL, agent TEXT NOT NULL,
+                state TEXT NOT NULL, at REAL NOT NULL,
+                FOREIGN KEY (project, message_id) REFERENCES messages(project, message_id))""")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "columns or primary key of acknowledgments"):
+            self.inspect()
+
     def test_reports_fk_fault_without_exposing_orphan_contents(self):
         self.initialize()
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("PRAGMA foreign_keys=OFF")
-            db.execute("INSERT INTO acknowledgments VALUES(NULL,'demo','private-orphan','reader','received',1)")
+            db.execute("INSERT INTO acknowledgments(project, message_id, agent, state, at) "
+                       "VALUES('demo','private-orphan','reader','received',1)")
         db.close()
         with self.assertRaisesRegex(ValueError, "foreign key") as failure:
             self.inspect()

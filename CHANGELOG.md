@@ -83,10 +83,11 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   final state. Only the sender can, with its seat's session; a running, completed or failed message, or another
   seat's, is refused, and a repeat is harmless. A withdrawn message leaves the recipient's inbox, `notices`,
   `watch`, the `open` count of `channels` and the MCP `huddle_inbox` and `huddle_wait`; `show` and `huddle_read`
-  report it as withdrawn, and `ack` and `send --reply-to ID --complete` refuse it. A withdrawn reply completes
-  nothing: a retry of it with `--complete` is refused while the message it answers is still open, since the
-  requester never sees it. Its body is retired 24 hours after the withdrawal, and a retry of its send says it was
-  withdrawn.
+  report it as withdrawn, and `ack` and `send --reply-to ID --complete` refuse it. Its body is retired 24 hours
+  after the withdrawal, and a retry of its send says it was withdrawn. A withdrawn reply completes nothing: a
+  retry of it with `--complete` is refused while the message it answers is still open, since the requester never
+  sees it. The reply that completed a message cannot be withdrawn (`cannot withdraw: this reply completed the
+  message it answers`), so a completed request keeps its answer.
   `capabilities` lists `withdraw` among the commands that need a seat's session.
 - The project skill and the user-level skill say how to send: `--kind note`, `request` or `handoff` (the
   default), a request answered with a reply that completes it, and a sender's withdraw of a queued or received
@@ -97,10 +98,11 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
 **Changed**
 
 - Every message has a `kind`, stored in a new column and shown in its JSON. The first command, `team-join` or
-  MCP write tool that opens a 0.5.0 mailbox adds the column, and the MCP adapter's `adapter_seats` table, in one
-  transaction; every message, acknowledgement and seat is kept, and each existing message becomes a `handoff`,
-  acknowledged as before. `doctor`, `backup` and `team-info` read a 0.5.0 mailbox without changing it; an MCP
-  read tool says `mailbox has the 0.5.0 layout` until something writes it, except `huddle_channels` of
+  MCP write tool that opens a 0.5.0 mailbox adds the column, a `reply_id` column that names the reply that took
+  an acknowledgement step, and the MCP adapter's `adapter_seats` table, in one transaction; every message,
+  acknowledgement and seat is kept, and each existing message becomes a `handoff`, acknowledged as before.
+  `doctor`, `backup` and `team-info` read a 0.5.0 mailbox without changing it. An MCP read tool says
+  `mailbox has the 0.5.0 layout` until something writes it, except `huddle_channels` of
   `agent-huddle mcp`, which lists it as it is. A 0.5.0 runtime refuses an upgraded
   mailbox with `incompatible mailbox schema: columns or primary key of messages` (exit 2) and writes nothing to
   it.
