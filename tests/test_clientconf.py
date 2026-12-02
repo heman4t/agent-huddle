@@ -38,6 +38,99 @@ class ClientConfigTests(TestCase):
     def save(self, **kwargs):
         return clientconf.save_pairing(self.paired, home=self.home, **kwargs)
 
+    def test_forget_removes_only_the_named_private_record_and_the_old_workspace_serves_a_fresh_pairing(self):
+        absent = {"hub_id": self.hub, "forgotten": False}
+        self.assertEqual(clientconf.forget_pairing(self.hub, home=self.home), absent)
+        with self.assertRaisesRegex(ValueError, "invalid hub identifier"):
+            clientconf.forget_pairing("../" + self.hub, home=self.home)
+        self.assertEqual(list(self.home.iterdir()), [self.work])
+        path = Path(self.save(workspace=self.work)["hub_file"])
+        marker = self.marker.read_bytes()
+        other = PairedRemote({**self.reply, "hub_id": "d" * 32}, self.der)
+        other_file = Path(clientconf.save_pairing(other, home=self.home)["hub_file"])
+        other_before = other_file.read_bytes()
+        with mock.patch.object(os, "scandir", side_effect=AssertionError("forget must not scan")):
+            self.assertEqual(clientconf.forget_pairing(self.hub, home=self.home),
+                             {"hub_id": self.hub, "forgotten": True})
+            self.assertEqual(clientconf.forget_pairing(self.hub, home=self.home), absent)
+        self.assertFalse(path.exists())
+        self.assertEqual(other_file.read_bytes(), other_before)
+        self.assertEqual(self.marker.read_bytes(), marker)
+        self.reply["machine_id"] = "e" * 32
+        self.reply["credential"] = "ah1_" + self.reply["machine_id"] + "_" + "f" * 64
+        self.save()
+        saved = clientconf.load_saved_pairing(clientconf.bound_hub_id(self.work), home=self.home)
+        self.assertEqual(saved.record["machine_id"], self.reply["machine_id"])
+        self.assertEqual(self.marker.read_bytes(), marker)
+
+    def test_a_forget_waiting_for_the_lock_keeps_a_replacement_pairing(self):
+        self.save()
+        lock = clientconf.binding_lock
+
+        @contextmanager
+        def replace_before_lock(directory):
+            with mock.patch.object(clientconf, "binding_lock", lock):
+                clientconf.forget_pairing(self.hub, home=self.home)
+                self.reply["machine_id"] = "e" * 32
+                self.reply["credential"] = "ah1_" + self.reply["machine_id"] + "_" + "f" * 64
+                self.save()
+            with lock(directory):
+                yield
+
+        with mock.patch.object(clientconf, "binding_lock", replace_before_lock):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                clientconf.forget_pairing(self.hub, home=self.home)
+        self.assertEqual(clientconf.load_saved_pairing(self.hub, home=self.home).record["credential"],
+                         self.reply["credential"])
+
+    def test_private_save_holds_the_lock_used_by_forget(self):
+        held = set()
+        lock, publish = clientconf.binding_lock, clientconf._publish
+
+        @contextmanager
+        def track_lock(directory):
+            with lock(directory):
+                held.add(directory)
+                try:
+                    yield
+                finally:
+                    held.remove(directory)
+
+        def check_publication(path, data, *, private):
+            self.assertIn(path.parent, held)
+            return publish(path, data, private=private)
+
+        with mock.patch.object(clientconf, "binding_lock", track_lock):
+            with mock.patch.object(clientconf, "_publish", check_publication):
+                self.save()
+
+    def test_forget_retry_completes_the_sync_after_an_interrupted_removal(self):
+        path = Path(self.save()["hub_file"])
+        with mock.patch.object(clientconf, "_sync_dir", side_effect=OSError("interrupted sync")):
+            with self.assertRaisesRegex(OSError, "interrupted sync"):
+                clientconf.forget_pairing(self.hub, home=self.home)
+        self.assertFalse(path.exists())
+        with mock.patch.object(clientconf, "_sync_dir", wraps=clientconf._sync_dir) as sync:
+            self.assertFalse(clientconf.forget_pairing(self.hub, home=self.home)["forgotten"])
+            sync.assert_called_once_with(path.parent)
+
+    def test_forget_refuses_foreign_contents_and_another_link_without_scanning(self):
+        record = Path(self.save()["hub_file"])
+        other = record.with_name("other")
+        try:
+            os.link(record, other)
+        except OSError:
+            self.skipTest("hard links unavailable")
+        with mock.patch.object(os, "scandir", side_effect=AssertionError("forget must not scan")):
+            with self.assertRaises(ValueError):
+                clientconf.forget_pairing(self.hub, home=self.home)
+        self.assertTrue(os.path.samefile(record, other))
+        other.unlink()
+        record.write_text('{"owner_file":true}')
+        with self.assertRaises(ValueError):
+            clientconf.forget_pairing(self.hub, home=self.home)
+        self.assertEqual(record.read_text(), '{"owner_file":true}')
+
     def test_preview_is_read_only_and_save_keeps_secrets_out_of_the_workspace_and_result(self):
         clientconf.preflight_pairing(home=self.home, workspace=self.work)
         self.assertEqual(list(self.home.iterdir()), [self.work])
@@ -120,12 +213,15 @@ class ClientConfigTests(TestCase):
         self.assertEqual(json.loads(self.marker.read_bytes())["project"], "demo")
 
     def test_workspace_is_checked_again_after_acquiring_the_binding_lock(self):
+        real_lock = clientconf.binding_lock
+
         @contextmanager
         def local_bound_first(marker_dir):
-            self.assertEqual(marker_dir, self.marker.parent)
-            marker_dir.mkdir(mode=0o700)
-            (marker_dir / "team.json").write_text("{}")
-            yield
+            if marker_dir == self.marker.parent:
+                marker_dir.mkdir(mode=0o700)
+                (marker_dir / "team.json").write_text("{}")
+            with real_lock(marker_dir):
+                yield
 
         with mock.patch.object(clientconf, "binding_lock", side_effect=local_bound_first):
             with self.assertRaisesRegex(ValueError, "Credential saved privately"):

@@ -180,6 +180,36 @@ def load_saved_pairing(hub_id, *, home=None) -> SavedPairing:
     return SavedPairing(record, _checked_record(record, hub_id))
 
 
+def forget_pairing(hub_id, *, home=None) -> dict:
+    """Forget only the named private pairing. Keep a pairing saved after this operation observed its target."""
+    hubs = _hubs(home)
+    path = _hub_file(hubs, hub_id)
+    _usable_dir(hubs, private=True)
+    # No staging recovery here: a second hard link is grounds to preserve the file without looking for its peers.
+    observed, mode = _config_bytes(path, private=True)
+    if observed is None:
+        if hubs.is_dir():
+            _sync_dir(hubs)  # Complete a retry after unlink succeeded but its directory sync failed.
+        return {"hub_id": hub_id, "forgotten": False}
+    if os.name != "nt" and mode != 0o600:
+        raise ValueError("expected a private 0600 hub file")
+    try:
+        record = json.loads(observed.decode("utf-8"), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid saved pairing file") from None
+    _checked_record(record, hub_id)
+    with binding_lock(hubs):
+        current, current_mode = _config_bytes(path, private=True)
+        if current is None:
+            _sync_dir(hubs)
+            return {"hub_id": hub_id, "forgotten": False}
+        if (current, current_mode) != (observed, mode):
+            raise ValueError("the saved pairing changed before it could be forgotten; the replacement was kept")
+        path.unlink()
+        _sync_dir(hubs)
+    return {"hub_id": hub_id, "forgotten": True}
+
+
 def bind_saved_pairing(hub_id, *, workspace, home=None) -> dict:
     """Finish binding a saved pairing without spending another invite."""
     saved = load_saved_pairing(hub_id, home=home)
@@ -243,7 +273,8 @@ def save_pairing(paired: PairedRemote, *, home=None, workspace=None) -> dict:
                 raise ValueError("workspace already has a different remote binding")
         _setup_dir(hubs)
         _usable_dir(hubs, private=True)
-        _publish(path, data, private=True)
+        with binding_lock(hubs):
+            _publish(path, data, private=True)
     except (ValueError, OSError) as error:
         # A write can raise after publication (for example while syncing). Inspect the actual destination.
         try:

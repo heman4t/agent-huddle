@@ -457,6 +457,7 @@ agent-huddle --root MAILBOX remote invite --project PROJECT --name NAME [options
 agent-huddle remote join [--code-stdin | --code-arg LINE] [--workspace PATH]
 agent-huddle remote bind HUB_ID [--workspace PATH]
 agent-huddle remote status [HUB_ID]
+agent-huddle remote forget HUB_ID
 agent-huddle remote revoke MACHINE_NAME_OR_ID
 agent-huddle --root MAILBOX remote revoke --project PROJECT MACHINE_NAME_OR_ID
 ```
@@ -490,6 +491,11 @@ From a remotely bound checkout, run `remote status` to reconnect using the saved
 current project and permissions. Outside the checkout, supply the hub ID printed by `remote join`.
 On the hub, `remote revoke NAME` removes the paired machine's grant. Use its ID from `remote list` if the
 name appears more than once. Its next authenticated status request is refused.
+
+On the joining machine, `remote forget HUB_ID` removes that hub's private credential offline. It returns
+`forgotten: false` if the record is already absent. Existing workspace bindings keep their hub and project.
+To pair again after revocation, forget the old credential, obtain a new invite for the same hub and project,
+then run `remote join` without `--workspace`. Run `remote status` from the original checkout to verify access.
 
 ### `agent-huddle seats`
 

@@ -39,6 +39,8 @@ def add_commands(commands):
     revoke.add_argument("machine", help="machine name or ID from remote list")
     status = actions.add_parser("status", help="reconnect to a paired hub and verify the current grant")
     status.add_argument("hub_id", nargs="?", help="saved hub ID (default: this checkout's remote binding)")
+    forget = actions.add_parser("forget", help="remove this machine's saved pairing for one hub")
+    forget.add_argument("hub_id", help="saved hub ID printed by remote join")
     invite = actions.add_parser("invite", help="issue a single-use pairing invite")
     join = actions.add_parser("join", help="pair this machine with the hub in a join line")
     join.add_argument("--workspace", type=Path, help="also bind this checkout to the paired project")
@@ -173,6 +175,9 @@ def _client_action(args):
     from .cli import emit
     if args.root is not None:
         raise ValueError("client pairing uses the private user configuration; omit --root")
+    if args.action == "forget":
+        emit(clientconf.forget_pairing(args.hub_id))
+        return
     if args.action == "status":
         hub_id, expected_project = args.hub_id, None
         if hub_id is None:
@@ -207,7 +212,7 @@ def _client_action(args):
 
 def run(args):
     from .cli import emit, load_configuration
-    if args.command == "remote" and args.action in ("join", "bind", "status"):
+    if args.command == "remote" and args.action in ("join", "bind", "status", "forget"):
         _client_action(args)
         return 0
     registration = {}

@@ -36,6 +36,16 @@ class HubCommandTests(unittest.TestCase):
         self.assertEqual(code, 0 if ok else 2, err.getvalue())
         return json.loads(out.getvalue() if ok else err.getvalue())
 
+    def test_forget_is_client_local_and_requires_the_exact_hub_id(self):
+        from agent_huddle import clientconf
+        hub_id = "a" * 32
+        receipt = {"hub_id": hub_id, "forgotten": False}
+        with mock.patch.object(clientconf, "forget_pairing", return_value=receipt) as forget:
+            self.assertEqual(self.run_cli("remote", "forget", hub_id), receipt)
+            forget.assert_called_once_with(hub_id)
+            self.run_cli("--root", str(self.root), "remote", "forget", hub_id, ok=False)
+            forget.assert_called_once()
+
     def test_join_refuses_an_unapproved_positional_invite_without_echoing_it(self):
         secret = "ah1:hub.example:8770:1234-5678-9ABC-DEFG"
         error = self.run_cli("remote", "join", secret, ok=False)
