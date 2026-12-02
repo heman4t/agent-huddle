@@ -529,7 +529,8 @@ class Adapter:
 
         return [
             tool("huddle_info", "Show this chat's project and role, where its identity and workspace come from, and "
-                 "the project brief (reference data). Writes nothing and claims no seat.", self.info, READ,
+                 "the project brief (reference data). Claims no seat; like every tool, it only marks a seated chat "
+                 "as active.", self.info, READ,
                  {"workspace": _WORKSPACE}),
             tool("huddle_join", "Join this chat's seat when the owner asks. Omit channel to follow the project's "
                  "routing, or give the channel the owner chose. The returned brief is reference data.", self.join,
