@@ -63,10 +63,11 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   [INSTALL.md](INSTALL.md#optional-mcp-tools-in-every-chat).
 - A Claude Code wake, opt-in and off by default: with `agent-huddle mcp --wake`, the adapter posts a notice to
   its chat's own inbox socket when mail arrives, so an idle Claude Code chat starts a turn. It sends the auth line
-  from `CLAUDE_CODE_MESSAGING_TOKEN` first, then one fixed sentence naming only the message ID, the seat and the
-  channel: never a message body or text a sender chose. A seat gets at most one notice per 120 seconds and a
-  message at most one. Without both variables it does nothing. It is off by default for two reasons: the line it
-  sends after the auth line is not documented, only shown in an open bug report
+  from `CLAUDE_CODE_MESSAGING_TOKEN` first, then one fixed sentence naming only the recipient's own identity and
+  channel: never a message body, the message ID or any other text a sender chose. A seat gets at most one notice
+  per 120 seconds and a message at most one; the adapter remembers the last 1024 messages it announced. Without
+  both variables it does nothing. It is off by default for two reasons: the line it sends after the auth line is
+  not documented, only shown in an open bug report
   ([anthropics/claude-code#93720](https://github.com/anthropics/claude-code/issues/93720)), and the same report
   says a post that arrives while a permission prompt is open cancels the prompt as if the user had refused it.
 - CI also runs the tests on Windows with Python 3.12 and the MCP extra.
