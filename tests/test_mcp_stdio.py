@@ -104,11 +104,11 @@ def modern(mid, method, params=None, meta=MODERN_META):
     return request(mid, method, {**(params or {}), "_meta": dict(meta)})
 
 
-def exchange(*messages, tools=TOOLS, instructions=None):
+def exchange(*messages, tools=TOOLS, instructions=None, out=None):
     """Feed each message as one line (bytes go as they are), until EOF; return the response objects in output order.
     serve() runs on a thread, so a server that never returns fails the test instead of hanging the whole run."""
     lines = [m if isinstance(m, bytes) else json.dumps(m).encode() + b"\n" for m in messages]
-    out, raised = io.BytesIO(), []
+    out, raised = io.BytesIO() if out is None else out, []
 
     def run():
         try:
@@ -128,6 +128,21 @@ def exchange(*messages, tools=TOOLS, instructions=None):
 
 def by_id(responses):
     return {r["id"]: r for r in responses}
+
+
+class Stalled(io.BytesIO):
+    """A stdout whose first write waits for `resume`, as a pipe does when the host has stopped reading it."""
+
+    def __init__(self):
+        super().__init__()
+        self.resume, self.writes, self.writer = threading.Event(), 0, None
+
+    def write(self, data):
+        self.writes += 1
+        if self.writes == 1:
+            self.writer = threading.current_thread()
+            self.resume.wait(5)
+        return super().write(data)
 
 
 def read_line(stream, timeout=5.0):
@@ -404,6 +419,27 @@ class CancellationTests(unittest.TestCase):
                            request(9, "tools/call", {"name": "echo"}))
         self.assertEqual(sorted(r["id"] for r in replies), [1, 9])
 
+    def test_a_cancellation_after_the_answer_does_not_drop_a_later_call_that_reuses_the_id(self):
+        (r_in, w_in), (r_out, w_out) = os.pipe(), os.pipe()
+        stdin, feed, stdout, answers = open(r_in, "rb"), open(w_in, "wb"), open(w_out, "wb"), open(r_out, "rb")
+        # Write ends first: a thread still reading either pipe sees EOF and lets go of its stream before it is closed.
+        self.addCleanup(lambda: [stream.close() for stream in (feed, stdout, answers, stdin)])
+        server = threading.Thread(target=serve, args=(TOOLS,), kwargs={"stdin": stdin, "stdout": stdout}, daemon=True)
+        server.start()
+
+        def send(*messages):
+            feed.write(b"".join(json.dumps(m).encode() + b"\n" for m in messages))
+            feed.flush()
+
+        send(initialize("2025-11-25"), request(5, "tools/call", {"name": "echo"}))
+        self.assertEqual([json.loads(read_line(answers))["id"] for _ in range(2)], [1, 5])  # call 5 is over
+        send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 5}},
+             request(5, "tools/call", {"name": "echo"}))
+        self.assertEqual(json.loads(read_line(answers))["id"], 5)
+        feed.close()
+        server.join(5.0)
+        self.assertFalse(server.is_alive())
+
 
 class ShutdownTests(unittest.TestCase):
     """A host ends a stdio server by closing its stdin, then by SIGTERM; Codex never sends SIGKILL. Each must end the
@@ -470,6 +506,28 @@ class ShutdownTests(unittest.TestCase):
                 proc = self.start_stalled(message)
                 proc.stdin.close()
                 self.assert_ends_within_a_second(proc)
+
+    def test_nothing_more_goes_out_once_serve_has_returned(self):
+        out = Stalled()
+        self.assertEqual(exchange(initialize("2025-11-25"), request(2, "ping"), out=out), [])  # returned while stalled
+        out.resume.set()  # the host reads again: the write under way finishes, and the queued ping answer stays
+        out.writer.join(5.0)
+        self.assertEqual([json.loads(line)["id"] for line in out.getvalue().splitlines()], [1])
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host ends a process with TerminateProcess")
+    def test_serve_puts_back_the_sigterm_handler_it_found(self):
+        def previous(signum, frame):
+            pass
+
+        def overdue(signum, frame):
+            raise AssertionError("serve() was still running 5 s after its stdin ended")
+
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, previous))
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, overdue))
+        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
+        signal.setitimer(signal.ITIMER_REAL, 5.0)  # serve() runs on the main thread here, so no join can time it out
+        serve(TOOLS, stdin=io.BytesIO(b""), stdout=io.BytesIO())  # the main thread is where it sets its own handler
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
 
     @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host ends a process with TerminateProcess")
     def test_sigterm_ends_the_server_within_a_second_while_stdout_is_not_read(self):
