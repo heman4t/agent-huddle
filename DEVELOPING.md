@@ -71,7 +71,8 @@ message ID, machine ID, body size in UTF-8 bytes and creation time from `send_or
 with `agent` set to the full identity of the held seat. Inbox lists unfinished incoming mail with optional
 integer `limit` (1–50, default 20) and `offset` (0–1,000,000, default 0). Its `messages` rows exclude
 the body. Show also requires `id` and returns the message body to its recipient. An unavailable ID returns
-404. Both responses include `from_machine` on each message, the original remote machine ID or null for local mail.
+404. Each message in either response includes `from_machine`. It holds the original sending machine's ID
+or null for local mail.
 
 ## Remote seat claims
 
