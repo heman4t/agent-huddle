@@ -24,7 +24,7 @@ _FIELDS = {
     # Which adapter chat holds a seat (cli.ADAPTER_SEATS); a seat without a row here was joined from the CLI.
     "adapter_seats": (
         ("project", "TEXT"), ("identity", "TEXT"), ("session", "TEXT"), ("role", "TEXT"), ("host", "TEXT"),
-        ("machine", "TEXT"), ("last_seen", "REAL"),
+        ("machine", "TEXT"), ("last_seen", "REAL"), ("locked", "INTEGER"),
     ),
 }
 

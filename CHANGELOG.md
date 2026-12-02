@@ -15,11 +15,16 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   creates (`machine.key` in `~/.config/agent-huddle/`, `%LOCALAPPDATA%\agent-huddle\` on Windows), and no tool
   shows it. While the chat runs, a lock file in the mailbox's `leases/` folder holds its seat. In the same
   transaction as the seat, the adapter records which chat holds it: the chat's key, its role and host, a
-  fingerprint of this machine (an HMAC under the machine key, never the key) and when it was last active. Another
-  chat takes a held seat only when that record exists and names its own machine, role, project and seat, and the
-  holder's process has ended; it then gets the seat at once, and a `huddle_join` without a channel counts that
-  seat as vacant when it picks one. A seat with no record, which is every seat joined from the CLI whatever its
-  session looks like, is never taken over. The record goes with the seat when it is left. Its tools are
+  fingerprint of this machine (an HMAC under the machine key, never the key) and when it last made a call; every
+  tool call by the chat renews that time. Another chat takes a held seat only when that record exists and names
+  its own machine, role, project and seat, and either the holder's process has ended (the seat moves at once) or
+  the holder has made no call for 10 minutes, as Codex keeps the process of a closed thread running. In the second
+  case the new holder takes the lock once the old process lets it go, and `huddle_info` shows `"lease":
+  "waiting"` until then. A `huddle_join` without a channel counts such a seat as vacant when it picks one. A seat
+  with no record, which is every seat joined from the CLI whatever its session looks like, is never taken over;
+  nor is the seat of a chat that made a call in the last 10 minutes. The record goes with the seat when it is
+  left. The same chat starting again waits up to 5 seconds for its old process to end. On Windows, which frees a
+  dead process's lock only after a while, a takeover waits up to 3 seconds for it. Its tools are
   `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`, `huddle_inbox`, `huddle_read`, `huddle_ack`,
   `huddle_wait` (up to 45 seconds) and `huddle_channels`. `agent-huddle-mcp` is unchanged.
 - `send` and the MCP `huddle_send` report `recipient_seat`: `held` when a chat holds the recipient's seat,

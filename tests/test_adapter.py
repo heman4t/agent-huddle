@@ -20,6 +20,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from unittest import mock
 
 import agent_huddle
 from agent_huddle.cli import Mailbox, create_configuration, json_line, load_configuration
@@ -137,6 +138,18 @@ class AdapterTests(unittest.TestCase):
             return {row[0]: row[1:] for row in db.execute(
                 "SELECT identity, session, role, host, machine FROM adapter_seats WHERE project='demo'")}
 
+    def record(self, identity="codex-build"):
+        """(last_seen, locked) of the adapter record of one seat."""
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            return db.execute("SELECT last_seen, locked FROM adapter_seats WHERE project='demo' AND identity=?",
+                              (identity,)).fetchone()
+
+    def age(self, seconds, identity="codex-build"):
+        """As if the seat's holder had made no call for this many seconds."""
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE adapter_seats SET last_seen=? WHERE project='demo' AND identity=?",
+                       (time.time() - seconds, identity))
+
     def message(self, message_id, sender, recipient, body="hello", state="queued"):
         now = time.time()
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
@@ -178,7 +191,7 @@ class AdapterTests(unittest.TestCase):
         again = self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
         self.assertEqual((again["status"], again["identity"]), ("already_joined", "codex-build"))
         self.assertEqual(self.call(adapter, "huddle_info", meta={"threadId": "thread-a"})["joined"],
-                         {"identity": "codex-build", "channel": "build"})
+                         {"identity": "codex-build", "channel": "build", "lease": "held"})
 
     def test_two_threads_in_one_adapter_hold_two_seats(self):
         adapter = self.adapter()
@@ -300,6 +313,121 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("no vacant channel", self.failure(self.adapter(cwd=str(workspace)), "huddle_join",
                                                         meta={"threadId": "thread-b"}))
         self.assertEqual(self.seats(), {"codex-build": "cli-session"})
+
+    def test_the_same_chat_restarting_reattaches_while_its_old_process_ends(self):
+        from agent_huddle import adapter as module
+        old = self.adapter()
+        self.call(old, "huddle_join", meta={"threadId": "thread-a"})
+        ending = threading.Timer(0.5, old.close)  # the old process still holds the lock for a moment
+        ending.start()
+        self.addCleanup(ending.cancel)
+        new = self.adapter()
+        started = time.monotonic()
+        again = self.call(new, "huddle_join", meta={"threadId": "thread-a"})
+        self.assertLess(time.monotonic() - started, module._REATTACH)
+        self.assertEqual((again["status"], again["identity"]), ("already_joined", "codex-build"))
+        self.assertEqual(self.call(new, "huddle_info", meta={"threadId": "thread-a"})["joined"]["lease"], "held")
+        self.assertEqual(self.record()[1], 1)
+        # A process of the same chat that goes on running keeps the seat; the restart stops waiting and says so.
+        with mock.patch.object(module, "_REATTACH", 0.3):
+            started = time.monotonic()
+            self.assertIn("held by a running chat",
+                          self.failure(self.adapter(), "huddle_join", meta={"threadId": "thread-a"}))
+            self.assertGreaterEqual(time.monotonic() - started, 0.3)
+
+    def test_every_call_by_the_holder_marks_it_active(self):
+        adapter = self.adapter()
+        meta = {"threadId": "thread-a"}
+        self.call(adapter, "huddle_join", meta=meta)
+        self.message("m-1", "cursor-build", "codex-build")
+        for name, arguments in (("huddle_info", {}), ("huddle_channels", {}), ("huddle_inbox", {}),
+                                ("huddle_read", {"message_id": "m-1"}),
+                                ("huddle_ack", {"message_id": "m-1", "state": "received"}),
+                                ("huddle_wait", {"seconds": 0.1}),
+                                ("huddle_send", {"recipient_role": "cursor", "message_id": "m-2", "body": "hi"})):
+            with self.subTest(name=name):
+                self.age(300)
+                before = time.time()
+                self.call(adapter, name, arguments, meta)
+                self.assertGreaterEqual(self.record()[0], before)
+
+    def test_a_quiet_holder_whose_lock_is_still_held_is_taken_over_after_ten_minutes(self):
+        # Codex keeps the process of a closed thread running (openai/codex#17832), so its lock is never freed.
+        quiet, taker = self.adapter(), self.adapter()
+        self.call(quiet, "huddle_join", meta={"threadId": "thread-a"})
+        self.age(590)
+        self.assertIn("held by a running chat", self.failure(taker, "huddle_join", meta={"threadId": "thread-b"}))
+        self.age(601)
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:  # never by another machine
+            db.execute("UPDATE adapter_seats SET machine=?", (fingerprint(b"another-machine-key-of-32-bytes!"),))
+        self.assertIn("held", self.failure(taker, "huddle_join", meta={"threadId": "thread-b"}))
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE adapter_seats SET machine=?", (fingerprint(self.key_file.read_bytes()),))
+        taken = self.call(taker, "huddle_join", meta={"threadId": "thread-b"})
+        self.assertEqual((taken["status"], taken["identity"]), ("joined", "codex-build"))
+        self.assertEqual(self.seats(), {"codex-build": derived(self.key_file.read_bytes(), "codex", "thread-b")})
+        self.assertEqual(self.call(taker, "huddle_info", meta={"threadId": "thread-b"})["joined"]["lease"], "waiting")
+        self.assertEqual(self.record()[1], 0)
+        # The quiet chat learns on its next call and lets the lock go; the new holder takes it on its next call.
+        self.assertIn("no longer holds its seat", self.failure(quiet, "huddle_inbox", meta={"threadId": "thread-a"}))
+        self.assertIsNone(self.call(quiet, "huddle_info", meta={"threadId": "thread-a"})["joined"])
+        self.assertEqual(self.call(taker, "huddle_info", meta={"threadId": "thread-b"})["joined"]["lease"], "held")
+        self.assertEqual(self.record()[1], 1)
+
+    def test_an_active_holder_keeps_its_seat_even_while_it_waits_for_the_lock(self):
+        from agent_huddle import adapter as module
+        quiet, waiting, other = self.adapter(), self.adapter(), self.adapter()
+        self.call(quiet, "huddle_join", meta={"threadId": "thread-a"})
+        started = time.monotonic()
+        self.assertIn("held by a running chat", self.failure(other, "huddle_join", meta={"threadId": "thread-c"}))
+        self.assertLess(time.monotonic() - started, 1 + module._TAKEOVER)
+        self.age(601)
+        self.call(waiting, "huddle_join", meta={"threadId": "thread-b"})
+        quiet.close()  # the lock is free now, but the seat's holder is active and has not taken it yet
+        self.assertIn("held", self.failure(other, "huddle_join", meta={"threadId": "thread-c"}))
+        self.assertEqual(self.seats(), {"codex-build": derived(self.key_file.read_bytes(), "codex", "thread-b")})
+        self.assertEqual(self.call(waiting, "huddle_info", meta={"threadId": "thread-b"})["joined"]["lease"], "held")
+
+    def test_a_quiet_thread_of_this_process_hands_its_seat_and_lease_to_another(self):
+        adapter = self.adapter()  # one Codex process serving two threads; the first was closed and stays quiet
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        self.assertIn("held by another chat", self.failure(adapter, "huddle_join", meta={"threadId": "thread-b"}))
+        self.age(601)
+        self.assertEqual(self.call(adapter, "huddle_join", meta={"threadId": "thread-b"})["identity"], "codex-build")
+        self.assertEqual(self.call(adapter, "huddle_info", meta={"threadId": "thread-b"})["joined"]["lease"], "held")
+        self.assertIn("no longer holds its seat", self.failure(adapter, "huddle_inbox", meta={"threadId": "thread-a"}))
+        self.assertIsNone(Lease.try_acquire(lease_path(self.root, "demo", "codex-build")))  # still held, by thread-b
+        self.assertEqual(self.record()[1], 1)
+
+    def test_a_join_without_arguments_applies_the_same_rules_to_a_quiet_holder(self):
+        workspace = self.top / "undefaulted"
+        workspace.mkdir()
+        bind(workspace, self.root, "demo", None, {})
+        quiet, waiting, other = (self.adapter(cwd=str(workspace)) for _ in range(3))
+        self.call(quiet, "huddle_join", {"channel": "build"}, {"threadId": "thread-a"})
+        self.assertIn("no vacant channel", self.failure(waiting, "huddle_join", meta={"threadId": "thread-b"}))
+        self.age(601)
+        taken = self.call(waiting, "huddle_join", meta={"threadId": "thread-b"})
+        self.assertEqual((taken["selection"], taken["identity"]), ("waiting", "codex-build"))
+        quiet.close()  # the lease is free, but its new holder is active and still waits for it
+        self.assertIn("no vacant channel", self.failure(other, "huddle_join", meta={"threadId": "thread-c"}))
+        self.assertEqual(self.seats(), {"codex-build": derived(self.key_file.read_bytes(), "codex", "thread-b")})
+
+    def test_a_takeover_waits_a_few_seconds_for_windows_to_free_a_dead_holders_lock(self):
+        # Windows frees the lock of a process that died "eventually"; a takeover retries instead of failing at once.
+        from agent_huddle import adapter as module
+        dead = self.adapter()
+        self.call(dead, "huddle_join", meta={"threadId": "thread-a"})
+        dead.close()
+        lingering = Lease.try_acquire(lease_path(self.root, "demo", "codex-build"))
+        self.addCleanup(lingering.close)
+        freed = threading.Timer(0.5, lingering.close)
+        freed.start()
+        self.addCleanup(freed.cancel)
+        with mock.patch.object(module, "_TAKEOVER", 3.0):
+            taken = self.call(self.adapter(), "huddle_join", meta={"threadId": "thread-b"})
+        self.assertEqual((taken["status"], taken["identity"]), ("joined", "codex-build"))
+        self.assertEqual(self.record()[1], 1)
 
     def test_doctor_and_backup_accept_a_store_with_adapter_seats(self):
         from agent_huddle.diagnostics import doctor
@@ -604,7 +732,8 @@ class EndToEndTests(unittest.TestCase):
         holder.child.wait(timeout=5)
         started = time.monotonic()
         taken = other.call("huddle_join", meta={"threadId": THREAD_C})
-        self.assertLess(time.monotonic() - started, 2)
+        from agent_huddle.adapter import _TAKEOVER  # Windows frees a killed holder's lock only after a while
+        self.assertLess(time.monotonic() - started, 2 + _TAKEOVER)
         self.assertEqual((taken["status"], taken["identity"]), ("joined", "codex-build"))
         self.assertEqual(self.seats(), {"codex-build": derived(MACHINE, "codex", THREAD_C)})
         self.assert_nothing_private_was_printed()

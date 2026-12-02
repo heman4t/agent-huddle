@@ -110,7 +110,7 @@ class DoctorTests(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("""CREATE TABLE adapter_seats (
                 project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, role TEXT NOT NULL,
-                host TEXT NOT NULL, machine TEXT NOT NULL, last_seen REAL NOT NULL,
+                host TEXT NOT NULL, machine TEXT NOT NULL, last_seen REAL NOT NULL, locked INTEGER NOT NULL,
                 PRIMARY KEY (project, identity))""")
         db.close()
         with self.assertRaisesRegex(ValueError, "adapter_seats has no seat reference"):

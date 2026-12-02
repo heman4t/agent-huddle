@@ -94,12 +94,13 @@ def positive_bound(value: float, maximum: float, name: str) -> None:
 
 
 # Which adapter chat holds a seat: its session (the chat's derived key), role, host, the fingerprint of the machine
-# it runs on and when it last made a call. The adapter writes the row in the join's transaction; the row goes when
-# its seat row does, on any leave (the check is deferred to COMMIT, as the join writes the seat row after this one).
-# A seat without a row was joined from the CLI, and no adapter takes it over.
+# it runs on, when it last made a call, and whether it holds the seat's lock (1) or still waits for a quiet
+# holder's process to free it (0). The adapter writes the row in the join's transaction; the row goes when its seat
+# row does, on any leave (the check is deferred to COMMIT, as the join writes the seat row after this one). A seat
+# without a row was joined from the CLI, and no adapter takes it over.
 ADAPTER_SEATS = """CREATE TABLE IF NOT EXISTS adapter_seats (
     project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, role TEXT NOT NULL, host TEXT NOT NULL,
-    machine TEXT NOT NULL, last_seen REAL NOT NULL,
+    machine TEXT NOT NULL, last_seen REAL NOT NULL, locked INTEGER NOT NULL,
     PRIMARY KEY (project, identity),
     FOREIGN KEY (project, identity) REFERENCES seats(project, identity) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
 )"""
