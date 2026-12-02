@@ -357,7 +357,8 @@ mailbox. The current directory is only read, for project registrations that woul
 It prints one JSON line: `operation` (`plan`, `apply`, `undo` or `check`), `applied`, `ok` and the details.
 When `ok` is false (a host that cannot be registered, an undo that kept a changed file, a check that did not
 verify every host or found a project registration), the report is followed by an error line and exit 2. A
-refused combination or configuration is an error line and exit 2, with nothing written.
+refused combination or configuration is an error line and exit 2, with nothing written. Which files it may
+write, and which it never writes: [INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat).
 
 ### `bootstrap.py`
 
