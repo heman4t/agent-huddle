@@ -12,6 +12,7 @@ import threading
 
 from . import __version__, pairing, tlspin
 from .netapi import MAX_FRAME, PairRateLimiter, WireError, _json_request, pair_v1
+from .netmail import mail_v1
 from .netseats import join_v1
 
 
@@ -149,6 +150,10 @@ class _Request(BaseHTTPRequestHandler):
             elif self.path == "/v1/join":
                 result = join_v1(self._read_body(), credential=self._bearer(), peer_ip=self.client_address[0],
                                  store=self.server.store)
+            elif self.path in ("/v1/send", "/v1/inbox", "/v1/show"):
+                keys = self.headers.get_all("X-Huddle-Seat-Key", [])
+                result = mail_v1(self.path[4:], self._read_body(), key=keys[0] if len(keys) == 1 else None,
+                                 credential=self._bearer(), peer_ip=self.client_address[0], store=self.server.store)
             else:
                 raise WireError(404, "unknown operation")
         except WireError as error:

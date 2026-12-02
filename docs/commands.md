@@ -326,8 +326,10 @@ NEW_DIR must exist and NEW_DIR must not; it may not be inside the mailbox. Wait 
 `"verified": true`. The copy holds message bodies and seat assignments: keep it private. Pause roster
 edits while backing up, since `config.json` is copied as a separate file.
 
-A snapshot is a complete mailbox root. To rehearse a restore, copy it to an isolated folder and run `doctor`
-there. To switch to it for real, stop every chat of the old mailbox first, then point the binding at the
+A snapshot contains `config.json` and `mailbox.sqlite3`. A paired hub also keeps its grants and audit
+mirror in `network.sqlite3` and its TLS identity under `hub/`, outside this snapshot. To rehearse a local
+mailbox restore, copy the snapshot to an isolated folder and run `doctor` there.
+To switch a local mailbox for real, stop every chat of the old mailbox first, then point the binding at the
 snapshot (delete `.agent-huddle/team.json` and bind again with `--root` naming it). Never run chats on both.
 
 ### `agent-huddle capabilities`
@@ -340,6 +342,10 @@ What this installed CLI supports, without opening a mailbox: `package_version`, 
 `commands`, `channel_session_required_for`, `transport`, `seat_ownership` (`"cooperative"`; see
 [security.md](security.md#seat-ownership-is-cooperative)), `network_service`, `network_operations`,
 `optional_interfaces`, `executes_messages` (false) and `background_wake_verified` (false).
+The `transports` list and `seat_ownership_by_transport` map distinguish cooperative access to
+`local-sqlite`, a key and lease held by the local `mcp-stdio` adapter, and a machine-bound seat over
+`huddle-https`. On HTTPS, mail access requires the paired machine's bearer and its chat's seat key.
+`network_operations` lists the operations implemented by the foreground hub.
 The two optional interfaces are `mcp` and `mcp_adapter`. The `agent-huddle-mcp` server needs the `mcp` extra.
 The `agent-huddle mcp` adapter speaks stdio and uses the standard library (`extra` is null).
 
@@ -433,15 +439,29 @@ agent-huddle serve [--bind ADDRESS] [--port PORT]
 agent-huddle --root MAILBOX serve [--bind ADDRESS] [--port PORT]
 ```
 
-Run the foreground TLS pairing endpoint for a bound checkout or an explicitly named private mailbox.
+Run the foreground HTTPS hub for a bound checkout or an explicitly named private mailbox.
 The first start listens on `127.0.0.1:8770`. To pair a machine on your LAN, give the hub's numeric private
 address with `--bind`. An additional address shares the same port and limits with the IPv4 loopback listener.
 The first JSON line reports the advertised endpoint once all listeners are ready. Press Ctrl+C to stop.
 
 The hub keeps its certificate and private key in `hub/cert.pem` and `hub/key.pem` under the mailbox root.
 It saves a changed address or port in `hub/listen.json` after binding succeeds. The next start and the next
-invite reuse that endpoint. The listener handles pairing through `POST /v1/pair`, authenticated status
-through `POST /v1/hello`, and remote channel-seat claims through `POST /v1/join`.
+invite reuse that endpoint.
+
+| HTTPS operation | What it does |
+| --- | --- |
+| `POST /v1/pair` | Redeems a single-use invite for a machine credential. |
+| `POST /v1/hello` | Returns the authenticated machine's current project and grant. |
+| `POST /v1/join` | Claims a channel seat for a chat within the machine's grant. |
+| `POST /v1/send` | Sends from the held seat when the grant allows sending. Retry a lost response with the same message and ID. |
+| `POST /v1/inbox` | Lists unfinished incoming mail for the held seat, without message bodies. |
+| `POST /v1/show` | Reads the body of a message addressed to the held seat. |
+
+The hub allows 60 new messages per machine per rolling minute and 1,000 per rolling 24 hours.
+A retry of the same message uses no extra quota. `from_machine` in an inbox row or a displayed message
+identifies the original sending machine and is null for local mail. These are HTTPS operations for
+protocol clients. The owner CLI commands for pairing, status and grant management appear below.
+
 An interrupted first start can leave only one identity file. For an established hub, restore its matching
 certificate and key from backup. If you have confirmed this hub was never used, move the leftover aside
 before starting again. The command preserves the existing file.

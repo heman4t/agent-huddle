@@ -16,6 +16,7 @@ from .mailbox_ops import tool_text
 
 
 MAX_FRAME = 512 * 1024
+V1_OPERATIONS = ("pair", "hello", "join", "send", "inbox", "show")
 _SEND_REQUIRED = {"sender", "recipient", "id", "body"}
 _SEND_TEXT = _SEND_REQUIRED | {"reply_to", "kind"}
 
@@ -84,19 +85,24 @@ def send_v1(raw_bytes: bytes, *, authorized_mail) -> dict:
     """
     fields = _send_fields(raw_bytes)
     with authorized_mail as (box, seat):
-        if (fields["sender"] != seat.identity or not seat.session
-                or seat.identity in box.routes[seat.project]):
-            raise WireError(403, "send requires the bound channel seat")
-        command = argparse.Namespace(project=seat.project, sender=seat.identity, session=seat.session,
-                                     recipient=fields["recipient"], id=fields["id"], body=fields["body"],
-                                     reply_to=fields.get("reply_to"), ttl=fields.get("ttl"),
-                                     kind=fields.get("kind"), complete=fields.get("complete", False))
-        try:
-            message, holding = box.send(command)
-        except ProtocolError as error:
-            if str(error) == "channel seat requires its joined --session":
-                raise WireError(409, "seat is no longer held") from None
-            raise WireError(400, tool_text(error)) from None
+        return apply_send(fields, box, seat)
+
+
+def apply_send(fields, box, seat):
+    """Apply already parsed send fields inside an authorized mailbox transaction."""
+    if (fields["sender"] != seat.identity or not seat.session
+            or seat.identity in box.routes[seat.project]):
+        raise WireError(403, "send requires the bound channel seat")
+    command = argparse.Namespace(project=seat.project, sender=seat.identity, session=seat.session,
+                                 recipient=fields["recipient"], id=fields["id"], body=fields["body"],
+                                 reply_to=fields.get("reply_to"), ttl=fields.get("ttl"),
+                                 kind=fields.get("kind"), complete=fields.get("complete", False))
+    try:
+        message, holding = box.send(command)
+    except ProtocolError as error:
+        if str(error) == "channel seat requires its joined --session":
+            raise WireError(409, "seat is no longer held") from None
+        raise WireError(400, tool_text(error)) from None
     return {"message_id": message.message_id, "state": message.state, "kind": message.kind,
             "recipient": message.recipient, "recipient_seat": holding, "created_at": message.created_at,
             "updated_at": message.updated_at, "expires_at": message.expires_at}

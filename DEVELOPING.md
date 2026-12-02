@@ -28,8 +28,9 @@ built distributions.
 | `src/agent_huddle/wake.py` | The opt-in Claude Code wake: one fixed, body-free notice to the chat's own inbox socket, auth line first, with a cooldown. |
 | `src/agent_huddle/pairing.py` | Network pairing: the invite code and how a typed code is read and shown, the version 1 pairing proofs, their encodings and the short key, and the join line (`ah1:` addresses, code and optional pin). |
 | `src/agent_huddle/tlspin.py` | The hub's TLS identity: its Ed25519 key and self-signed certificate (RFC 8032 and RFC 8410, the only crypto written here), and the TLS 1.3 server, pinned-client and pairing contexts. |
-| `src/agent_huddle/netcli.py`, `server.py` | The foreground hub, owner commands, and HTTP handlers for pairing, status and seat claims. |
+| `src/agent_huddle/netcli.py`, `server.py` | The foreground hub, owner commands and version 1 HTTPS handlers. |
 | `src/agent_huddle/netseats.py` | Grant-scoped seat selection and lease ownership for remote machines. |
+| `src/agent_huddle/netmail.py`, `netaudit.py` | Seat-scoped remote mail, immutable send origins, per-machine quotas and the audit mirror. |
 | `src/agent_huddle/netapi.py`, `grants.py` | Request validation, pairing rate limits, invite redemption, machine authentication and project-scoped revocation. |
 | `src/agent_huddle/remote.py`, `clientconf.py` | The pairing client, pinned reconnects, private per-hub credentials and public workspace bindings. |
 | `bootstrap.py` | Verified install, the workspace launcher (`LAUNCHER`) and the project skill (`BOUND_SKILL`). |
@@ -54,8 +55,23 @@ show the original expiry after a retry. If the response is lost, delivery is unk
 message with the same ID.
 To compare lifetimes on retry, the mailbox checks `created_at + ttl` against the expiry stored in SQLite.
 Very close fractional lifetimes can round to the same timestamp.
-The foreground hub serves `/v1/pair`, `/v1/hello` and `/v1/join`. The HTTP handler for `/v1/send` still
-needs to verify the machine's send permission and current seat in the mailbox write transaction.
+
+The hub checks the machine bearer, private `X-Huddle-Seat-Key`, held seat and send grant in the
+transaction that writes the message. Each machine may originate 60 new messages per rolling minute
+and 1,000 per rolling 24 hours across its seats. An identical retry by the originating machine uses
+no additional quota. A new send over either limit receives 429.
+
+The message and its immutable origin commit together in `mailbox.sqlite3`. The hub mirrors the project,
+message ID, machine ID, body size in UTF-8 bytes and creation time from `send_origins` into
+`network.sqlite3`'s `send_audit` table. Pending records can be replayed after an interruption.
+
+## Reading remote mail
+
+`POST /v1/inbox` and `POST /v1/show` require the same bearer and `X-Huddle-Seat-Key`. Send a JSON object
+with `agent` set to the full identity of the held seat. Inbox lists unfinished incoming mail with optional
+integer `limit` (1–50, default 20) and `offset` (0–1,000,000, default 0). Its `messages` rows exclude
+the body. Show also requires `id` and returns the message body to its recipient. An unavailable ID returns
+404. Both responses include `from_machine` on each message, the original remote machine ID or null for local mail.
 
 ## Remote seat claims
 

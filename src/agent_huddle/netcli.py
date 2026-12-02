@@ -116,7 +116,8 @@ def _serve_requests(servers):
 
 
 def _serve(args, hub, store):
-    from . import server
+    from . import netaudit, server
+    from .netapi import V1_OPERATIONS
     from .cli import emit
     chosen = server.bind_address(args.bind) if args.bind is not None else None
     if args.port is not None:
@@ -134,6 +135,7 @@ def _serve(args, hub, store):
         address = pairing.format_address(host, port)
         _identity(hub, create=True)
         store.initialize()
+        netaudit.flush_audit(store)
         limits = server.HubLimits()
         servers = []
         for item in dict.fromkeys(((_DEFAULT[0], port), (host, port))):
@@ -142,7 +144,7 @@ def _serve(args, hub, store):
             servers.append(stack.enter_context(listener))
         if previous != (host, port):
             _save_endpoint(hub, (host, port))
-        emit({"status": "serving", "endpoint": address, "operations": ["pair", "hello", "join"]})
+        emit({"status": "serving", "endpoint": address, "operations": V1_OPERATIONS})
         _serve_requests(servers)
 
 

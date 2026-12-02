@@ -36,6 +36,21 @@ class HubCommandTests(unittest.TestCase):
         self.assertEqual(code, 0 if ok else 2, err.getvalue())
         return json.loads(out.getvalue() if ok else err.getvalue())
 
+    def test_offline_capabilities_distinguish_transports_and_match_the_serving_hub(self):
+        from agent_huddle import netcli, server
+        missing = self.top / "no-mailbox"
+        caps = self.run_cli("--root", str(missing), "capabilities")
+        self.assertFalse(missing.exists())
+        self.assertEqual((caps["transport"], caps["seat_ownership"]), ("local-sqlite", "cooperative"))
+        self.assertEqual(caps["transports"], ["local-sqlite", "mcp-stdio", "huddle-https"])
+        self.assertEqual(caps["seat_ownership_by_transport"],
+                         {"local-sqlite": "cooperative", "mcp-stdio": "adapter-held key, leased",
+                          "huddle-https": "machine-bound"})
+        self.assertEqual(caps["network_operations"], ["pair", "hello", "join", "send", "inbox", "show"])
+        with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
+            serving = self.run_cli("serve")
+        self.assertEqual(serving["operations"], caps["network_operations"])
+
     def test_forget_is_client_local_and_requires_the_exact_hub_id(self):
         from agent_huddle import clientconf
         hub_id = "a" * 32
