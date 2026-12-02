@@ -2181,9 +2181,11 @@ class BootstrapTests(unittest.TestCase):
             text = " ".join(skill.decode("utf-8").split())
             with self.subTest(skill=name):
                 self.assertIn("Send with `--kind note`, `request` or `handoff` (the default).", text)
-                self.assertIn("A request is answered with a reply that completes it "
-                              "(`send --reply-to ID --complete`).", text)
-                self.assertIn("A sender can withdraw its own queued or received message (`withdraw`).", text)
+                # Each in the CLI's words and the MCP tools', as a chat may have either.
+                self.assertIn("A request is answered with `send --reply-to ID --complete` (MCP: `huddle_send` with "
+                              "`reply_to` and `complete=true`).", text)
+                self.assertIn("A sender withdraws its own queued or received message with `withdraw --id ID` "
+                              "(MCP: `huddle_withdraw`).", text)
 
 
 class ReleaseListTests(unittest.TestCase):

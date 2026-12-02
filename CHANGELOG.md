@@ -89,9 +89,9 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   `capabilities` lists `withdraw` among the commands that need a seat's session.
 - The project skill and the user-level skill say how to send: `--kind note`, `request` or `handoff` (the
   default), a request answered with a reply that completes it, and a sender's withdraw of a queued or received
-  message. Binding again replaces the 0.5.0 project skill and its Claude Code copy, as it replaces the 0.5.0
-  launcher; an edited project skill is a collision and an edited copy is left alone with a note. `hosts install
-  --yes` updates the user-level skill.
+  message, these two with both the command and the MCP tool. Binding again replaces the 0.5.0 project skill and
+  its Claude Code copy, as it replaces the 0.5.0 launcher; an edited project skill is a collision and an edited
+  copy is left alone with a note. `hosts install --yes` updates the user-level skill.
 
 **Changed**
 
