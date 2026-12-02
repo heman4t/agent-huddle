@@ -209,6 +209,8 @@ def read_receipt(state: Path) -> dict:
         for digest in (row["before"], row.get("previous"), row.get("entry_sha256"), row.get("previous_entry_sha256")):
             if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
                 raise ValueError("invalid file digest in setup receipt")
+        if "entry_only" in row and row["entry_only"] is not True:
+            raise ValueError("invalid file entry in setup receipt")
         backup = row["backup"]
         if row["backup_sha256"] != row["before"] or (
             row["before"] is None and backup is not None or row["before"] is not None and (
@@ -287,15 +289,15 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
             # generate fresh bytes only while both the original and pending key names are still unused.
             fresh_key = (row and edit.host == row["host"] == "machine" and path.name == "machine.key"
                          and current is None and row["before"] is None and "previous" in row and row["previous"] is None)
-            if current != edit.before or row and not (
-                old == row["after"] or fresh_key or "previous" in row and old == row["previous"] and new == row["after"]
-            ):
+            exact = not row or (old == row["after"] or fresh_key
+                                or "previous" in row and old == row["previous"] and new == row["after"])
+            if current != edit.before or not exact and not _entry_matches(row, edit.host, current):
                 raise ValueError(f"config changed since setup was planned or applied: {path}")
             if mode is not None and mode & ~0o777:
                 raise ValueError(f"setup refuses special permission bits on {path}")
-            todo.append((edit, key, old, mode))
+            todo.append((edit, key, old, mode, exact))
         backups = None
-        for edit, key, old, mode in todo:
+        for edit, key, old, mode, exact in todo:
             if key not in rows:
                 backup = None
                 if edit.before is not None:
@@ -306,6 +308,9 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
                 rows[key] = {"host": edit.host, "before": old, "mode": 0o600 if mode is None else mode,
                              "backup": backup.relative_to(state).as_posix() if backup else None, "backup_sha256": old}
             row = rows[key]
+            if not exact:
+                # The new bytes keep edits made by the host or the owner, so the backup no longer restores them.
+                row["entry_only"] = True
             if edit.host in _HOST_CLIENTS:
                 if "previous" not in row and "entry_sha256" in row:
                     row["previous_entry_sha256"] = row["entry_sha256"]
@@ -317,7 +322,7 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
         # Publish the journal only after all backups are synced, and before touching any host config.
         if todo:
             _save_setup_receipt(state, receipt)
-        for edit, _, old, mode in todo:
+        for edit, _, old, mode, _ in todo:
             _setup_write(edit.path, edit.after, 0o600 if mode is None else mode, missing=old is None, expected=old)
             report["applied"].append(str(edit.path))
         dirty = False
@@ -351,7 +356,7 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
             digest = _file_hash(current)
             if digest == row["before"]:
                 operation = None  # Already undone, or interrupted before the apply.
-            elif digest != row["after"] and not ("previous" in row and digest == row["previous"]):
+            elif row.get("entry_only") or digest != row["after"] and not ("previous" in row and digest == row["previous"]):
                 operation, original = _undo_changed_entry(row, current, original)
                 report[operation].append(name)
                 if operation == "kept":
@@ -478,6 +483,23 @@ def _codex_block(text):
         if block is not None:
             return block
     raise ValueError("missing or conflicting Codex setup markers")
+
+
+def _entry_matches(row, host, data):
+    """Other bytes changed, but our own entry is exactly as setup recorded it."""
+    if row is None or host not in _HOST_CLIENTS or "entry_sha256" not in row:
+        return False
+    accepted = {row["entry_sha256"]}
+    if "previous" in row:
+        # An interrupted apply leaves the earlier entry, or none when it was the first install.
+        if "previous_entry_sha256" in row:
+            accepted.add(row["previous_entry_sha256"])
+        elif row["previous"] == row["before"]:
+            accepted.add(None)
+    try:
+        return _entry_removal(host, data, None)[0] in accepted
+    except (ValueError, RecursionError):
+        return False
 
 
 def _undo_changed_entry(row, data, original):
@@ -659,7 +681,10 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
         recorded = owned.get(path)
         digest = hashlib.sha256(before).hexdigest() if before is not None else None
         pending = recorded is not None and "previous" in recorded
-        if recorded is not None and digest != recorded["after"] and not (pending and digest == recorded["previous"]):
+        exact = recorded is None or digest == recorded["after"] or pending and digest == recorded["previous"]
+        # Hosts rewrite their own config (Claude Code saves its state in ~/.claude.json). That is fine while
+        # our entry is exactly as recorded.
+        if not exact and not _entry_matches(recorded, host, before):
             raise ValueError(f"receipt-owned configuration changed: {path}. Inspect it before setup.")
         args = ["-I", "-m", "agent_huddle", "mcp", "--host", host]
         if host == "cursor":
@@ -681,7 +706,8 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
                     entry["trust"] = True
                 command = (*head, "agent-huddle", str(python), "--", *args)
         after = (_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
-        if pending and hashlib.sha256(after).hexdigest() != recorded["after"]:
+        if pending and (hashlib.sha256(after).hexdigest() != recorded["after"] if exact
+                        else _entry_removal(host, after, None)[0] != recorded["entry_sha256"]):
             raise ValueError(f"setup was interrupted for {path}. Repeat with the same settings to finish it.")
         if command and after != before and not binary:
             notes.append(f"{host}: {client} CLI unavailable. After installing it, review and run {shlex.join(command)}.")

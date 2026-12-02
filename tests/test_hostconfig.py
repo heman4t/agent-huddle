@@ -951,6 +951,78 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertEqual(result["result"]["unregistered"], [str(path)])
         self.assertEqual(json.loads(path.read_bytes()), {"theme": "mine"})
 
+    def native_hosts(self):
+        return mock.patch("shutil.which", return_value=str(Path(sys.executable))), \
+            mock.patch.object(hostconfig, "_verify_native")
+
+    def test_a_host_rewriting_its_own_config_does_not_block_setup_or_undo(self):
+        path = self.home / ".claude.json"
+        path.write_text('{"numStartups": 1}')
+        which, verify = self.native_hosts()
+        with which, verify:
+            self.setup_command(("claude-code",), yes=True)
+            # Claude Code saves its own state into the same file on its next start.
+            config = json.loads(path.read_text())
+            config["numStartups"] = 2
+            path.write_text(json.dumps(config, indent=2))
+            rewritten = path.read_bytes()
+            plan = self.setup_command(("claude-code", "cursor"))
+            self.assertTrue(plan["ok"], plan)
+            self.assertEqual([edit["host"] for edit in plan["edits"]], ["cursor"])
+            again = self.setup_command(("claude-code",), yes=True)
+        self.assertTrue(again["ok"])
+        self.assertEqual(again["result"]["applied"], [])
+        self.assertEqual(path.read_bytes(), rewritten)
+        undone = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(undone["ok"])
+        self.assertEqual(undone["result"]["unregistered"], [str(path)])
+        self.assertEqual(json.loads(path.read_bytes()), {"numStartups": 2})
+
+    def test_a_trust_change_after_host_edits_is_undone_by_entry_not_by_the_old_backup(self):
+        path = self.home / ".gemini" / "settings.json"
+        path.parent.mkdir()
+        path.write_bytes(b'{"theme": "light"}\n')
+        which, verify = self.native_hosts()
+        with which, verify:
+            self.setup_command(("gemini-cli",), yes=True, allow=True)
+            path.write_bytes(path.read_bytes().replace(b'"light"', b'"dark"'))  # Gemini's settings dialog
+            changed = self.setup_command(("gemini-cli",), yes=True, allow=False)
+        self.assertTrue(changed["ok"])
+        self.assertEqual(changed["result"]["applied"], [str(path)])
+        config = json.loads(path.read_bytes())
+        self.assertEqual(config["theme"], "dark")
+        self.assertNotIn("trust", config["mcpServers"]["agent-huddle"])
+        undone = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(undone["ok"])
+        self.assertEqual(undone["result"]["unregistered"], [str(path)])
+        self.assertEqual(json.loads(path.read_bytes()), {"theme": "dark"})
+
+    def test_an_interrupted_setup_resumes_after_the_host_wrote_its_config(self):
+        path = self.home / ".gemini" / "settings.json"
+        path.parent.mkdir()
+        path.write_bytes(b'{"theme": "light"}\n')
+        replace = os.replace
+
+        def interrupt(src, dst):
+            if Path(dst) == path:
+                raise OSError("interrupted")
+            replace(src, dst)
+
+        which, verify = self.native_hosts()
+        with which, verify:
+            with mock.patch.object(os, "replace", side_effect=interrupt), self.assertRaisesRegex(OSError, "interrupted"):
+                self.setup_command(("gemini-cli",), yes=True)
+            path.write_bytes(b'{"theme": "dark"}\n')
+            resumed = self.setup_command(("gemini-cli",), yes=True)
+        self.assertTrue(resumed["ok"])
+        config = json.loads(path.read_bytes())
+        self.assertEqual(config["theme"], "dark")
+        self.assertIn("agent-huddle", config["mcpServers"])
+        self.assertNotIn("previous", hostconfig.read_receipt(Path(resumed["receipt"]).parent)["files"][str(path)])
+        undone = self.setup_command(None, undo=True, yes=True)
+        self.assertTrue(undone["ok"])
+        self.assertEqual(json.loads(path.read_bytes()), {"theme": "dark"})
+
     def test_applying_a_registration_preserves_unrelated_json_bytes(self):
         path = self.home / ".cursor/mcp.json"
         path.parent.mkdir()
