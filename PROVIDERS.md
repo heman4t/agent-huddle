@@ -10,7 +10,7 @@ The rest of this page is for operators. `agent-huddle-mcp`, the server below wit
 
 ## Local MCP: one operator-configured adapter per chat identity
 
-1. Complete the offline setup and bind the workspace as described in the README. Choose a provider alias or base role that this workspace recognizes.
+1. Complete the offline setup. To use a workspace binding, set `AGENT_HUDDLE_MCP_WORKSPACE` to its absolute path and select a base role or an alias from that binding. For a fixed mailbox, supply an absolute `AGENT_HUDDLE_MCP_ROOT`, `AGENT_HUDDLE_MCP_PROJECT` and `AGENT_HUDDLE_MCP_CHANNEL`, and select a base role from that project's roster. The fixed-mailbox option works without a workspace binding.
 2. Create a separate environment for the optional adapter. Install the included wheel **with the `mcp` extra**, using an approved package index or a compatible pre-populated wheelhouse for its dependencies. The core bootstrap does not fetch these dependencies. For example, with an activated adapter venv and exactly one release wheel in `dist`, run this from the extracted ZIP:
 
    ```sh
