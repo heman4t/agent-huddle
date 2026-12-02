@@ -239,7 +239,8 @@ or any other permission or allow list (existing rules that name the server are r
 managed or enterprise files, Gemini CLI's `trustedFolders.json`, Antigravity app settings, project files
 (`.mcp.json` and the like are only read), the mailbox, or another server's entry. An `agent-huddle` entry it
 did not write, or a file it cannot parse (JSON with comments, for example), is refused, and the error shows the
-entry to add by hand; a symlink in the path is refused too. With `CLAUDE_CONFIG_DIR` set, or `GEMINI_CLI_HOME`
+entry to add by hand; a symlink in the path is refused too. A read-only or hard-linked file is never replaced:
+setup refuses it only when it needs a change. With `CLAUDE_CONFIG_DIR` set, or `GEMINI_CLI_HOME`
 naming another folder, it refuses to include Claude Code or Gemini CLI.
 
 To take it back, preview, then undo:
@@ -252,7 +253,8 @@ To take it back, preview, then undo:
 Undo works from the receipt. A file still as setup left it is restored from its backup, or removed if setup
 created it, the machine key included. In a file edited since, only the `agent-huddle` entry is removed, and
 only while it is exactly the one setup wrote; otherwise the file is kept, listed under `kept`, and the command
-exits 2.
+exits 2. A read-only or hard-linked file is kept too, with the reason in `notes`, and the other files are still
+undone.
 
 ## Optional: `agent-huddle` on PATH
 

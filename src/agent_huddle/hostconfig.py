@@ -105,17 +105,21 @@ def _private_state_entry(path):
             raise ValueError(f"setup state must be private to the current user: {path}")
 
 
+class _LeaveAlone(ValueError):
+    """A file setup must not replace. Undo keeps its row and undoes the others."""
+
+
 def _one_link(path, links):
     """Replacing a hard-linked file would detach it from its other name, such as a dotfiles copy."""
     if links > 1:
-        raise ValueError(f"setup refuses a hard-linked file: {path}. Replacing it would detach the other link; "
-                         "add the entry by hand or make it a plain file.")
+        raise _LeaveAlone(f"setup refuses a hard-linked file: {path}. Replacing it would detach the other link; "
+                          "make it a plain file, or edit it by hand.")
 
 
 def _writable(path, mode):
     """Its owner made a read-only config so on purpose, and Windows cannot replace one."""
     if mode is not None and not mode & stat.S_IWUSR:
-        raise ValueError(f"setup refuses a read-only file: {path}. Make it writable first, or add the entry by hand.")
+        raise _LeaveAlone(f"setup refuses a read-only file: {path}. Make it writable first, or edit it by hand.")
 
 
 def _staged_twin(path, info, data, row):
@@ -417,20 +421,25 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
                 report["notes"].append(f"{name}: kept while a registration remains.")
                 continue
             original = _original_bytes(state, row)
-            current, mode = _config_bytes(path, row=row, recover=yes)
-            digest = _file_hash(current)
-            if digest == row["before"]:
-                operation = None  # Already undone, or interrupted before the apply.
-            elif row.get("entry_only") or digest != row["after"] and not ("previous" in row and digest == row["previous"]):
-                operation, original = _undo_changed_entry(row, current, original)
+            try:
+                current, mode = _config_bytes(path, row=row, recover=yes)
+                digest = _file_hash(current)
+                if digest == row["before"]:
+                    operation = None  # Already undone, or interrupted before the apply.
+                elif row.get("entry_only") or digest != row["after"] and not ("previous" in row and digest == row["previous"]):
+                    operation, original = _undo_changed_entry(row, current, original)
+                else:
+                    operation = "removed" if original is None else "restored"
+                if operation in ("removed", "restored", "unregistered"):
+                    _writable(path, mode)
+            except _LeaveAlone as error:  # A read-only or hard-linked file: keep this row, undo the others.
+                report["kept"].append(name)
+                report["notes"].append(str(error))
+                continue
+            if operation is not None:
                 report[operation].append(name)
-                if operation == "kept":
-                    continue
-            else:
-                operation = "removed" if original is None else "restored"
-                report[operation].append(name)
-            if operation in ("removed", "restored", "unregistered"):
-                _writable(path, mode)
+            if operation == "kept":
+                continue
             todo.append((path, operation, original, mode if operation == "unregistered" else row["mode"], digest))
         if yes:
             for path, operation, original, mode, digest in todo:
@@ -753,14 +762,12 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
         root = codex_home if host == "codex" else home
         before = _formats_read(path, root)
         recorded = owned.get(path)
+        info = twin = None
         if before is not None:
             info = path.lstat()
             twin = _staged_twin(path, info, before, recorded)
-            if twin is None:
-                _one_link(path, info.st_nlink)
-            else:
+            if twin is not None:
                 notes.append(f"{host}: an interrupted setup left {twin} as a second name for {path}; --yes removes it.")
-            _writable(path, stat.S_IMODE(info.st_mode))
         digest = hashlib.sha256(before).hexdigest() if before is not None else None
         pending = recorded is not None and "previous" in recorded
         exact = recorded is None or digest == recorded["after"] or pending and digest == recorded["previous"]
@@ -792,10 +799,15 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
                     and any(re.search(r'["%!^&|<>\r\n]', part) for part in command)):
                 raise ValueError(f"{host}: {command[0]} is a batch file, and cmd.exe would misread a character in "
                                  f"{python}. Install under a path without \" % ! ^ & | < >, or register by hand.")
-        after =(_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
+        after = (_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
         if pending and (hashlib.sha256(after).hexdigest() != recorded["after"] if exact
                         else _entry_removal(host, after, None)[0] != recorded["entry_sha256"]):
             raise ValueError(f"setup was interrupted for {path}. Repeat with the same settings to finish it.")
+        if info is not None and after != before:
+            # Only a write needs a plain, writable file. An entry already in place is reported as set up.
+            if twin is None:
+                _one_link(path, info.st_nlink)
+            _writable(path, stat.S_IMODE(info.st_mode))
         if command and after != before and not binary:
             notes.append(f"{host}: {client} CLI unavailable. After installing it, review and run {shlex.join(command)}.")
             continue

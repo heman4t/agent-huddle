@@ -241,10 +241,18 @@ class SetupReceiptTests(unittest.TestCase):
         other.unlink()
         self.apply()
         os.link(self.existing, other)
-        with self.assertRaisesRegex(ValueError, "hard-linked"):
-            self.undo()
+        # Undo keeps that file, says why, and undoes the rest.
+        for yes in (False, True):
+            with self.subTest(yes=yes):
+                result = self.undo(yes)
+                self.assertEqual((result["kept"], result["removed"]), ([str(self.existing)], [str(self.new)]))
+                self.assertTrue(any(str(self.existing) in note and "hard-linked" in note for note in result["notes"]))
+        self.assertFalse(self.new.exists())
         self.assertEqual(other.read_bytes(), self.edits[0].after)
         self.assertEqual(self.existing.stat().st_nlink, 2)
+        other.unlink()
+        self.assertEqual(self.undo()["restored"], [str(self.existing)])
+        self.assertEqual(self.existing.read_bytes(), self.original)
 
     @unittest.skipIf(os.name == "nt", "Windows publishes a new file by renaming it, which leaves no second name")
     def test_only_the_staged_name_a_killed_first_install_left_counts_as_a_second_link(self):
@@ -290,10 +298,14 @@ class SetupReceiptTests(unittest.TestCase):
         self.existing.chmod(0o644)
         self.apply()
         self.existing.chmod(0o444)
-        with self.assertRaisesRegex(ValueError, "read-only"):
-            self.undo()
+        # Undo keeps that file, says why, and undoes the rest.
+        for yes in (False, True):
+            with self.subTest(yes=yes):
+                result = self.undo(yes)
+                self.assertEqual((result["kept"], result["removed"]), ([str(self.existing)], [str(self.new)]))
+                self.assertTrue(any(str(self.existing) in note and "read-only" in note for note in result["notes"]))
         self.assertEqual(self.existing.read_bytes(), self.edits[0].after)
-        self.assertTrue(self.new.exists())
+        self.assertFalse(self.new.exists())
         self.existing.chmod(0o644)
         self.undo()
         self.assertEqual(self.existing.read_bytes(), self.original)
@@ -1027,6 +1039,35 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         plan = self.setup_command()
         self.assertEqual(plan["unconfigured"], ["cursor"])
         self.assertTrue(any(str(path) in note and "read-only" in note for note in plan["notes"]))
+
+    def test_an_installed_entry_in_a_read_only_or_hard_linked_file_is_reported_as_set_up(self):
+        # Only a write needs a plain, writable file; an entry already in place needs none.
+        (self.home / ".cursor").mkdir()
+        path = self.home / ".cursor" / "mcp.json"
+        path.write_bytes(b'{"theme": "managed"}\n')
+        self.assertTrue(self.setup_command(yes=True)["ok"])
+        installed = path.read_bytes()
+        dotfile = self.home.parent / "dotfiles-mcp.json"
+
+        def read_only():
+            path.chmod(0o444)
+            return lambda: path.chmod(0o644)
+
+        def hard_linked():
+            os.link(path, dotfile)
+            return dotfile.unlink
+
+        for change in (read_only, hard_linked):
+            with self.subTest(change=change.__name__):
+                restore = change()
+                try:
+                    for yes in (False, True):
+                        report = self.setup_command(yes=yes)
+                        self.assertTrue(report["ok"], report)
+                        self.assertEqual((report["unconfigured"], report["edits"]), ([], []))
+                    self.assertEqual(path.read_bytes(), installed)
+                finally:
+                    restore()
 
     def test_one_refused_host_does_not_stop_the_others(self):
         gemini = self.home / ".gemini" / "settings.json"
