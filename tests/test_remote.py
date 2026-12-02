@@ -255,3 +255,218 @@ class RemoteStatusTests(TestCase):
         with self.assertRaises(ValueError) as caught:
             self.status()
         self.assertNotIn(self.credential, str(caught.exception))
+
+
+class RemoteJoinTests(TestCase):
+    def setUp(self):
+        from agent_huddle import clientconf, tlspin
+        self.der = tlspin.certificate(bytes(range(32)))
+        self.hub = "a" * 32
+        self.machine = "b" * 32
+        self.credential = f"ah1_{self.machine}_" + "2" * 64
+        self.key = "m1-" + "A2B3C4D5E6F7G2H3I4J5K6L7M2"
+        self.receipt = {
+            "project": "demo",
+            "agent": "builder",
+            "channel": "dev",
+            "identity": "builder-dev",
+            "status": "joined",
+            "selection": "waiting",
+        }
+        record = dict(hub_id=self.hub, machine_id=self.machine, project="demo", credential=self.credential,
+                      roles=["builder"], channels=None, aliases={}, default_channel=None, send_allowed=True,
+                      addresses=["one.example:8770", "two.example:8770"], repo_ids=[])
+        load = mock.patch.object(clientconf, "load_saved_pairing",
+                                 return_value=clientconf.SavedPairing(record=record, peer_der=self.der))
+        self.load = load.start()
+        self.addCleanup(load.stop)
+        self.conn = mock.Mock()
+        self.conn.sock.getpeercert.return_value = self.der
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(self.receipt).encode())
+        factory = mock.patch.object(remote, "HTTPSConnection", return_value=self.conn)
+        self.factory = factory.start()
+        self.addCleanup(factory.stop)
+
+    def join(self, **kwargs):
+        params = dict(role="builder", key=self.key, home="disposable unused home")
+        params.update(kwargs)
+        return remote.remote_join(self.hub, **params)
+
+    def assert_no_secrets(self, text):
+        self.assertNotIn(self.credential, text)
+        self.assertNotIn(self.key, text)
+
+    def test_verified_join_sends_bearer_only_after_pin_check_and_omits_unset_channel(self):
+        def request(method, path, *, body, headers):
+            self.conn.connect.assert_called_once_with()
+            self.conn.sock.getpeercert.assert_called_once_with(binary_form=True)
+            self.assertEqual((method, path), ("POST", "/v1/join"))
+            self.assertEqual(json.loads(body), {"role": "builder", "key": self.key})
+            self.assertEqual(headers["Authorization"], "Bearer " + self.credential)
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertEqual(headers["X-Huddle-Protocol"], "1")
+            self.assertEqual(headers["Connection"], "close")
+
+        self.conn.request.side_effect = request
+        result = self.join()
+        self.assertEqual(result, self.receipt)
+        self.assert_no_secrets(repr(result))
+        self.assertEqual(self.factory.call_args.kwargs["context"].verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(self.factory.call_args.kwargs["context"].minimum_version, ssl.TLSVersion.TLSv1_3)
+        self.assertEqual(self.conn.auto_open, 0)
+        self.conn.close.assert_called_once()
+
+    def test_explicit_channel_routes_existing_and_takeover_shapes(self):
+        cases = [
+            (dict(channel="ops"), {"role": "builder", "key": self.key, "channel": "ops"},
+             {**self.receipt, "channel": "ops", "identity": "builder-ops", "selection": "explicit"}),
+            (dict(routes=["ops", "dev"]), {"role": "builder", "key": self.key, "routes": ["ops", "dev"]},
+             {**self.receipt, "channel": "ops", "identity": "builder-ops", "selection": "route"}),
+            (dict(), {"role": "builder", "key": self.key},
+             {**self.receipt, "selection": "default"}),
+            (dict(), {"role": "builder", "key": self.key},
+             {**self.receipt, "status": "already_joined", "selection": "existing"}),
+            (dict(channel="dev"), {"role": "builder", "key": self.key, "channel": "dev"},
+             {**self.receipt, "selection": "takeover", "previous_holder_idle_seconds": 0}),
+            (dict(), {"role": "builder", "key": self.key},
+             {**self.receipt, "selection": "takeover", "previous_holder_idle_seconds": 125}),
+        ]
+        for kwargs, expected_body, expected_reply in cases:
+            self.conn.request.reset_mock()
+            self.conn.getresponse.side_effect = lambda r=expected_reply: Reply(json.dumps(r).encode())
+            with self.subTest(selection=expected_reply["selection"]):
+                got = self.join(**kwargs)
+                self.assertEqual(got, expected_reply)
+                self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]), expected_body)
+                self.assert_no_secrets(repr(got))
+
+    def test_invalid_inputs_and_workspace_project_mismatch_send_nothing(self):
+        bad_cases = [
+            dict(role=""),
+            dict(role="../builder"),
+            dict(role=123),
+            dict(key="m1-short"),
+            dict(key="m1-" + "a" * 26),
+            dict(key="m1-" + "0" * 26),
+            dict(key="m1-" + "1" * 26),
+            dict(key="m1-" + "8" * 26),
+            dict(key="m2-" + "A" * 26),
+            dict(key=None),
+            dict(channel=""),
+            dict(channel="DEV"),
+            dict(channel="../dev"),
+            dict(routes="dev"),
+            dict(routes=["src/app"]),
+            dict(routes=["dev", "dev"]),
+            dict(routes=["BAD"]),
+            dict(expected_project="other-project"),
+        ]
+        for kwargs in bad_cases:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError) as caught:
+                self.join(**kwargs)
+            self.assert_no_secrets(str(caught.exception))
+            self.factory.assert_not_called()
+
+    def test_unreachable_then_changed_certificate_sends_no_bearer_or_key(self):
+        first = mock.Mock()
+        first.connect.side_effect = OSError("network unavailable")
+        self.conn.sock.getpeercert.return_value = b"other fixture"
+        self.factory.side_effect = [first, self.conn]
+        with self.assertRaisesRegex(ValueError, "certificate") as caught:
+            self.join()
+        self.assert_no_secrets(str(caught.exception))
+        first.request.assert_not_called()
+        self.conn.request.assert_not_called()
+        self.assertEqual([c.args[:2] for c in self.factory.call_args_list],
+                         [("one.example", 8770), ("two.example", 8770)])
+
+    def test_no_transparent_retry_after_submission(self):
+        secret_err = f"{self.credential} {self.key}"
+        for method_name in ("request", "getresponse"):
+            conn = mock.Mock()
+            conn.sock.getpeercert.return_value = self.der
+            getattr(conn, method_name).side_effect = OSError(secret_err)
+            second = mock.Mock()
+            self.factory.reset_mock()
+            self.factory.side_effect = [conn, second]
+            with self.subTest(stage=method_name), self.assertRaises(ValueError) as caught:
+                self.join()
+            self.assertEqual(self.factory.call_count, 1)
+            second.connect.assert_not_called()
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertIsNone(caught.exception.__context__)
+            self.assert_no_secrets(str(caught.exception))
+
+    def test_http_error_statuses_never_read_body_retry_or_leak_secrets(self):
+        secret_body = f"{self.credential} {self.key}".encode()
+        for code in (301, 400, 401, 403, 409, 503):
+            response = Reply(secret_body, code)
+            self.factory.reset_mock()
+            self.conn.getresponse.side_effect = lambda r=response: r
+            with self.subTest(status=code), self.assertRaisesRegex(ValueError, str(code)) as caught:
+                self.join()
+            response.read.assert_not_called()
+            self.assertEqual(self.factory.call_count, 1)
+            self.assert_no_secrets(str(caught.exception))
+
+    def test_malformed_or_mismatched_join_reply_is_refused(self):
+        bad_replies = [
+            (dict(), {**self.receipt, "project": "other"}),
+            (dict(), {**self.receipt, "agent": "reviewer"}),
+            (dict(), {**self.receipt, "channel": "BAD"}),
+            (dict(channel="ops"), {**self.receipt, "channel": "dev", "identity": "builder-dev"}),
+            (dict(), {**self.receipt, "identity": "reviewer-dev"}),
+            (dict(), {**self.receipt, "identity": "builder-other"}),
+            (dict(), {**self.receipt, "status": "unknown"}),
+            (dict(), {**self.receipt, "status": ["joined"]}),
+            (dict(), {**self.receipt, "selection": "guess"}),
+            (dict(), {**self.receipt, "selection": {"explicit": True}}),
+            (dict(), {**self.receipt, "selection": "explicit"}),
+            (dict(), {**self.receipt, "selection": "route"}),
+            (dict(routes=["ops"]), {**self.receipt, "channel": "dev", "identity": "builder-dev", "selection": "route"}),
+            (dict(), {**self.receipt, "selection": "takeover"}),
+            (dict(), {**self.receipt, "selection": "takeover", "previous_holder_idle_seconds": -1}),
+            (dict(), {**self.receipt, "selection": "takeover", "previous_holder_idle_seconds": True}),
+            (dict(), {**self.receipt, "selection": "takeover", "previous_holder_idle_seconds": 1.5}),
+            (dict(), {**self.receipt, "selection": "takeover", "previous_holder_idle_seconds": "5"}),
+            (dict(), {**self.receipt, "status": "already_joined", "selection": "takeover",
+                      "previous_holder_idle_seconds": 5}),
+            (dict(), {**self.receipt, "previous_holder_idle_seconds": 5}),
+            (dict(), {**self.receipt, "extra": self.key}),
+            (dict(), {k: v for k, v in self.receipt.items() if k != "identity"}),
+            (dict(), ["not", "a", "dict"]),
+        ]
+        for kwargs, payload in bad_replies:
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            with self.subTest(payload=payload), self.assertRaises(ValueError) as caught:
+                self.join(**kwargs)
+            self.assert_no_secrets(str(caught.exception))
+        # Also verify oversized unframed reply, duplicate keys, bad protocol header, and all-unreachable addresses
+        big = Reply(b" " * (512 * 1024 + 1))
+        big.length = None
+        self.conn.getresponse.side_effect = lambda: big
+        with self.assertRaises(ValueError) as caught:
+            self.join()
+        self.assert_no_secrets(str(caught.exception))
+
+        dup = (b'{"project":"demo","project":"demo","agent":"builder","channel":"dev",'
+               b'"identity":"builder-dev","status":"joined","selection":"waiting"}')
+        self.conn.getresponse.side_effect = lambda: Reply(dup)
+        with self.assertRaises(ValueError) as caught:
+            self.join()
+        self.assert_no_secrets(str(caught.exception))
+
+        bad_proto = Reply(json.dumps(self.receipt).encode())
+        bad_proto.getheader = lambda name: {"Content-Type": "application/json", "X-Huddle-Protocol": "2"}.get(name)
+        self.conn.getresponse.side_effect = lambda: bad_proto
+        with self.assertRaises(ValueError) as caught:
+            self.join()
+        self.assert_no_secrets(str(caught.exception))
+
+        offline = mock.Mock()
+        offline.connect.side_effect = OSError(f"{self.credential} {self.key}")
+        self.factory.side_effect = [offline, offline]
+        with self.assertRaisesRegex(ValueError, "unreachable") as caught:
+            self.join()
+        self.assert_no_secrets(str(caught.exception))
+        offline.request.assert_not_called()

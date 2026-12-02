@@ -1,6 +1,7 @@
 """Client side of version 1 pairing. The caller owns presentation and private storage."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from http.client import HTTPException, HTTPSConnection, HTTPResponse
@@ -9,6 +10,8 @@ import re
 import ssl
 
 from . import pairing, tlspin
+from .channels import CHANNEL
+from .cli import ID_PATTERN
 from .grants import grant_fields
 from .netapi import MAX_FRAME, _json_request
 
@@ -39,6 +42,16 @@ class PairedRemote:
 
 _MACHINE_ID = re.compile(r"[0-9a-f]{32}")
 _CREDENTIAL = re.compile(r"ah1_([0-9a-f]{32})_[0-9a-f]{64}")
+_SEAT_KEY = re.compile(r"m1-[A-Z2-7]{26}\Z")
+_JOIN_FIELDS = frozenset({"project", "agent", "channel", "identity", "status", "selection"})
+_JOIN_STATUSES = frozenset({"joined", "already_joined"})
+_JOIN_SELECTIONS = frozenset({"explicit", "existing", "route", "default", "waiting", "takeover"})
+_JOIN_ERRORS = {
+    400: "The hub rejected the join request as invalid (HTTP 400).",
+    401: "The hub refused the join authentication (HTTP 401).",
+    403: "The hub refused the join as outside this machine's grant (HTTP 403).",
+    409: "The requested seat is held or channel selection is ambiguous (HTTP 409).",
+}
 
 
 def _response_bytes(response: HTTPResponse) -> bytes:
@@ -142,32 +155,124 @@ def _checked_status(response, record):
     return hello
 
 
-def remote_status(hub_id, *, home=None, expected_project=None) -> dict:
-    """Read current hub status. Every address must pass TLS verification and exact DER comparison before HTTP."""
+def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_project=None,
+                 label: str, handle_response):
+    """POST JSON to a paired hub after TLS verification and exact DER comparison on the same socket.
+
+    Only a connection failure before HTTP submission tries the next saved address. Once the request is sent,
+    never retry transparently on another address or connection.
+    """
     from .clientconf import load_saved_pairing
     saved = load_saved_pairing(hub_id, home=home)
     if expected_project is not None and saved.record["project"] != expected_project:
         raise ValueError("Workspace project differs from the saved pairing. No credential sent.")
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload else b"{}"
     context = tlspin.pinned_context(saved.peer_der)
     for address in saved.record["addresses"]:
         host, port = pairing.parse_address(address)
         with closing(HTTPSConnection(host, port, context=context, timeout=5)) as conn:
             conn.auto_open = 0
+            cert_mismatch = False
             try:
                 conn.connect()
                 tlspin.check_pin(conn.sock, saved.peer_der)
             except ssl.SSLCertVerificationError:
-                raise ValueError("Hub certificate mismatch. No credential sent.") from None
+                cert_mismatch = True
             except (OSError, HTTPException):
                 continue
+            if cert_mismatch:
+                raise ValueError("Hub certificate mismatch. No credential sent.")
+            lost = False
             try:
-                conn.request("POST", "/v1/hello", body=b"{}", headers={
+                conn.request("POST", path, body=body, headers={
                     "Authorization": "Bearer " + saved.record["credential"], "Content-Type": "application/json",
                     "X-Huddle-Protocol": "1", "Connection": "close"})
                 with closing(conn.getresponse()) as response:
-                    if response.status != 200:
-                        raise ValueError(f"The hub refused the status request (HTTP {response.status}).")
-                    return _checked_status(response, saved.record)
+                    return handle_response(response, saved.record)
             except (OSError, HTTPException):
-                raise ValueError("Could not read the status response from the paired hub.") from None
+                lost = True
+            if lost:
+                raise ValueError(f"Could not read the {label} response from the paired hub.")
     raise ValueError("Hub unreachable. No credential sent.")
+
+
+def remote_status(hub_id, *, home=None, expected_project=None) -> dict:
+    """Read current hub status. Every address must pass TLS verification and exact DER comparison before HTTP."""
+    def handle(response, record):
+        if response.status != 200:
+            raise ValueError(f"The hub refused the status request (HTTP {response.status}).")
+        return _checked_status(response, record)
+
+    return _post_pinned(hub_id, "/v1/hello", {}, home=home, expected_project=expected_project,
+                        label="status", handle_response=handle)
+
+
+def _checked_join(response, record, *, role: str, key: str, channel: str | None, routes: list[str]) -> dict:
+    """Validate the public seat-join receipt returned by POST /v1/join."""
+    if response.status != 200:
+        raise ValueError(_JOIN_ERRORS.get(response.status,
+                                          f"The hub refused the join request (HTTP {response.status})."))
+    invalid = False
+    try:
+        reply = _json_request(_response_bytes(response))
+        if not isinstance(reply, dict):
+            raise ValueError
+        status = reply.get("status")
+        selection = reply.get("selection")
+        if (not isinstance(status, str) or status not in _JOIN_STATUSES
+                or not isinstance(selection, str) or selection not in _JOIN_SELECTIONS):
+            raise ValueError
+        if selection == "takeover":
+            expected_keys = _JOIN_FIELDS | {"previous_holder_idle_seconds"}
+            idle = reply.get("previous_holder_idle_seconds")
+            if status != "joined" or type(idle) is not int or idle < 0:
+                raise ValueError
+        else:
+            expected_keys = _JOIN_FIELDS
+        if reply.keys() != expected_keys:
+            raise ValueError
+        joined_channel = reply["channel"]
+        if (reply["project"] != record["project"] or reply["agent"] != role
+                or not isinstance(joined_channel, str) or not CHANNEL.fullmatch(joined_channel)
+                or channel is not None and joined_channel != channel
+                or selection == "explicit" and channel is None
+                or selection == "route" and joined_channel not in routes
+                or reply["identity"] != f"{role}-{joined_channel}"):
+            raise ValueError
+        serialized = json.dumps(reply)
+        if record["credential"] in serialized or key in serialized:
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        invalid = True
+    if invalid:
+        raise ValueError("Invalid join response from the paired hub")
+    return reply
+
+
+def remote_join(hub_id, *, role: str, key: str, channel: str | None = None,
+                routes: Sequence[str] | None = None, home=None, expected_project=None) -> dict:
+    """Claim one channel seat on a paired hub over the pinned status TLS path, with no retry after submission."""
+    if not isinstance(role, str) or not ID_PATTERN.fullmatch(role):
+        raise ValueError("Invalid role for remote join")
+    if not isinstance(key, str) or not _SEAT_KEY.fullmatch(key):
+        raise ValueError("Invalid seat key for remote join")
+    if channel is not None and (not isinstance(channel, str) or not CHANNEL.fullmatch(channel)):
+        raise ValueError("Invalid channel name for remote join")
+    if routes is None:
+        route_list: list[str] = []
+    elif isinstance(routes, (list, tuple)):
+        route_list = list(routes)
+    else:
+        raise ValueError("Invalid routes for remote join")
+    if (any(not isinstance(item, str) or not CHANNEL.fullmatch(item) for item in route_list)
+            or len(set(route_list)) != len(route_list)):
+        raise ValueError("Routes must be unique valid channel names")
+    payload: dict[str, object] = {"role": role, "key": key}
+    if channel is not None:
+        payload["channel"] = channel
+    if route_list:
+        payload["routes"] = route_list
+    return _post_pinned(
+        hub_id, "/v1/join", payload, home=home, expected_project=expected_project, label="join",
+        handle_response=lambda response, record: _checked_join(
+            response, record, role=role, key=key, channel=channel, routes=route_list))

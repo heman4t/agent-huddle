@@ -14,7 +14,9 @@ import threading
 import unittest
 
 from agent_huddle import tlspin
-from agent_huddle.remote import pair_remote
+from agent_huddle.chatseat import ChatSeat
+from agent_huddle.clientconf import save_pairing
+from agent_huddle.remote import pair_remote, remote_join
 
 
 class RemoteJoinHTTPTests(unittest.TestCase):
@@ -79,6 +81,23 @@ class RemoteJoinHTTPTests(unittest.TestCase):
 
     def held(self):
         return {row["identity"] for row in self.cli("channels", "--project", "demo") if row["held"]}
+
+    def test_pinned_client_claims_and_resumes_a_granted_seat_from_a_saved_pairing(self):
+        client_home = self.home / "client"
+        client_home.mkdir(mode=0o700)
+        receipt = save_pairing(self.pair("desk"), home=client_home)
+        chat = ChatSeat(host="codex", machine_key=os.urandom(32))
+        key = chat.resolve({"threadId": "fixture-thread"}).key
+        args = dict(role="builder", key=key, home=client_home, expected_project="demo")
+        first = remote_join(receipt["hub_id"], routes=["triage"], **args)
+        self.assertEqual((first["identity"], first["selection"]), ("builder-triage", "route"))
+        second = remote_join(receipt["hub_id"], **args)
+        self.assertEqual((second["status"], second["selection"]), ("already_joined", "existing"))
+        self.assertEqual(self.held(), {"builder-triage"})
+        self.cli("remote", "revoke", "desk", "--project", "demo")
+        with self.assertRaisesRegex(ValueError, "401"):
+            remote_join(receipt["hub_id"], **args)
+        self.assertFalse(self.held())
 
     def test_join_requires_a_valid_envelope_a_credential_and_a_granted_role_and_channel(self):
         client = self.pair("laptop")
