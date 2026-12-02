@@ -360,6 +360,175 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(listing["default_channel"], "build")
 
 
+MACHINE = b"e2e-synthetic-private-machine-01"  # 32 bytes, so a leak of it as text is searchable too
+THREAD_A, THREAD_B, THREAD_C = "e2e-private-thread-a7f1", "e2e-private-thread-b2c9", "e2e-private-thread-c5d3"
+CLAUDE_CHAT = "e2e-private-claude-session-9e4b"
+
+
+class _AdapterProcess:
+    """One real `agent-huddle mcp` process. call() sends one request and reads its answer before the next."""
+
+    def __init__(self, test, host, cwd, env):
+        self.test, self.mid, self.output = test, 0, []
+        self.errors = tempfile.TemporaryFile(mode="w+t")
+        self.child = subprocess.Popen([sys.executable, "-B", "-m", "agent_huddle", "mcp", "--host", host], cwd=cwd,
+                                      env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors,
+                                      text=True, encoding="utf-8")
+        self.guard = threading.Timer(30, self.child.kill)
+        self.guard.start()
+        test.addCleanup(self.stop)
+        reply = self.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                            "clientInfo": {"name": "e2e", "version": "0"}})
+        test.assertEqual(reply["result"]["protocolVersion"], "2025-11-25")
+        self.child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+
+    def request(self, method, params):
+        self.mid += 1
+        self.child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.mid, "method": method, "params": params}) + "\n")
+        self.child.stdin.flush()
+        line = self.child.stdout.readline()
+        self.test.assertTrue(line, f"stdout closed before the answer to {method} (exit {self.child.poll()})")
+        self.output.append(line)
+        reply = json.loads(line)
+        self.test.assertEqual(reply["id"], self.mid)
+        return reply
+
+    def call(self, name, arguments=None, meta=None):
+        """The tool's value, or its error text as an AssertionError-free ("error", text) pair."""
+        result = self.request("tools/call", {"name": name, "arguments": arguments or {}, "_meta": meta or {}})["result"]
+        text = result["content"][0]["text"]
+        if result["isError"]:
+            return ("error", text)
+        return result.get("structuredContent", text)
+
+    def stop(self):
+        """End the process (stdin EOF, as a host does) and keep everything it wrote. Safe to call twice."""
+        if self.child.stdout.closed:
+            return self.stopped
+        if self.child.poll() is None:
+            self.child.stdin.close()
+            try:
+                self.child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait()
+        elif not self.child.stdin.closed:
+            self.child.stdin.close()
+        self.guard.cancel()
+        self.output.append(self.child.stdout.read())
+        self.child.stdout.close()
+        self.errors.seek(0)
+        error_text = self.errors.read()
+        self.errors.close()
+        self.stopped = "".join(self.output), error_text
+        return self.stopped
+
+
+class EndToEndTests(unittest.TestCase):
+    """Real adapter processes over stdio: seats per chat, leases per process, mail between two adapters, and no
+    key, machine secret or host chat ID in anything they print."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        top = Path(temp.name).resolve()
+        self.workspace, self.root, home = top / "repo", top / "mail", top / "home"
+        self.workspace.mkdir()
+        home.mkdir()
+        create_configuration(self.root, "demo", ["codex", "claude-code"])
+        Mailbox(self.root, load_configuration(self.root)).close()
+        bind(self.workspace, self.root, "demo", "build", {})
+        self.env = private_env(home)
+        key = Path(self.env["LOCALAPPDATA"] if os.name == "nt" else self.env["XDG_CONFIG_HOME"], "agent-huddle",
+                   "machine.key")
+        key.parent.mkdir(mode=0o700, parents=True)
+        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(MACHINE)
+        self.processes = []
+
+    def start(self, host, **extra):
+        process = _AdapterProcess(self, host, self.workspace, {**self.env, **extra})
+        self.processes.append(process)
+        return process
+
+    def seats(self):
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            return dict(db.execute("SELECT identity, session FROM seats WHERE project='demo'"))
+
+    def assert_nothing_private_was_printed(self):
+        printed = []
+        for process in self.processes:
+            output, errors = process.stop()
+            self.assertEqual(errors, "")
+            printed.append(output + errors)
+        public = "".join(printed).casefold()
+        chats = [("codex", THREAD_A), ("codex", THREAD_B), ("codex", THREAD_C), ("claude-code", CLAUDE_CHAT)]
+        for secret in [THREAD_A, THREAD_B, THREAD_C, CLAUDE_CHAT, MACHINE.decode(), MACHINE.hex(),
+                       base64.b64encode(MACHINE).decode(), *(derived(MACHINE, host, chat) for host, chat in chats),
+                       *(hashlib.sha256(chat.encode()).hexdigest() for _, chat in chats)]:
+            self.assertNotIn(secret.casefold(), public)
+
+    def test_two_threads_in_one_process_hold_two_seats(self):
+        codex = self.start("codex")
+        first = codex.call("huddle_join", meta={"threadId": THREAD_A})
+        second = codex.call("huddle_join", {"channel": "review"}, {"threadId": THREAD_B})
+        self.assertEqual((first["identity"], second["identity"]), ("codex-build", "codex-review"))
+        self.assertEqual((first["identity_source"], second["identity_source"]), ("thread_meta", "thread_meta"))
+        self.assertEqual(self.seats(), {"codex-build": derived(MACHINE, "codex", THREAD_A),
+                                        "codex-review": derived(MACHINE, "codex", THREAD_B)})
+        self.assertEqual(codex.call("huddle_info", meta={"threadId": THREAD_B})["joined"]["identity"], "codex-review")
+        self.assert_nothing_private_was_printed()
+
+    def test_a_held_seat_is_refused_and_taken_at_once_after_its_holder_is_killed(self):
+        holder, other = self.start("codex"), self.start("codex")
+        self.assertEqual(holder.call("huddle_join", meta={"threadId": THREAD_A})["identity"], "codex-build")
+        refused = other.call("huddle_join", meta={"threadId": THREAD_C})
+        self.assertEqual(refused[0], "error")
+        self.assertIn("held by a running chat", refused[1])
+        self.assertEqual(self.seats(), {"codex-build": derived(MACHINE, "codex", THREAD_A)})
+        holder.child.kill()  # SIGKILL on POSIX: no cleanup runs, so only the OS frees the lease
+        holder.child.wait(timeout=5)
+        started = time.monotonic()
+        taken = other.call("huddle_join", meta={"threadId": THREAD_C})
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual((taken["status"], taken["identity"]), ("joined", "codex-build"))
+        self.assertEqual(self.seats(), {"codex-build": derived(MACHINE, "codex", THREAD_C)})
+        self.assert_nothing_private_was_printed()
+
+    def test_send_inbox_read_and_ack_between_two_adapters(self):
+        codex, claude = self.start("codex"), self.start("claude-code", CLAUDE_CODE_SESSION_ID=CLAUDE_CHAT)
+        self.assertEqual(codex.call("huddle_join", meta={"threadId": THREAD_A})["identity"], "codex-build")
+        joined = claude.call("huddle_join")
+        self.assertEqual((joined["identity"], joined["identity_source"]), ("claude-code-build", "claude_session_env"))
+        sent = codex.call("huddle_send", {"recipient_role": "claude-code", "message_id": "e2e-1",
+                                          "body": "please check line two\nand reply"}, {"threadId": THREAD_A})
+        self.assertEqual((sent["recipient"], sent["state"], sent["recipient_seat"]),
+                         ("claude-code-build", "queued", "held"))
+        woken = claude.call("huddle_wait", {"seconds": 5})
+        self.assertEqual([m["message_id"] for m in woken["messages"]], ["e2e-1"])
+        self.assertEqual([m["message_id"] for m in claude.call("huddle_inbox")["messages"]], ["e2e-1"])
+        line = claude.call("huddle_read", {"message_id": "e2e-1"})
+        self.assertEqual(len(line.splitlines()), 1)
+        self.assertEqual(json.loads(line)["body"], "please check line two\nand reply")
+        for state in ("received", "running"):
+            self.assertEqual(claude.call("huddle_ack", {"message_id": "e2e-1", "state": state})["state"], state)
+        reply = claude.call("huddle_send", {"recipient_role": "codex", "message_id": "e2e-2", "body": "done",
+                                            "reply_to": "e2e-1", "complete": True})
+        self.assertEqual(reply["recipient"], "codex-build")
+        self.assertEqual(claude.call("huddle_inbox")["messages"], [])
+        self.assertEqual([m["message_id"] for m in codex.call("huddle_inbox", meta={"threadId": THREAD_A})["messages"]],
+                         ["e2e-2"])
+        self.assertEqual(json.loads(codex.call("huddle_read", {"message_id": "e2e-2"}, {"threadId": THREAD_A}))["body"],
+                         "done")
+        self.assertEqual(codex.call("huddle_ack", {"message_id": "e2e-2", "state": "received"},
+                                    {"threadId": THREAD_A})["state"], "received")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            self.assertEqual(dict(db.execute("SELECT message_id, state FROM messages")),
+                             {"e2e-1": "completed", "e2e-2": "received"})
+        self.assert_nothing_private_was_printed()
+
+
 @unittest.skipIf(os.name == "nt", "SIGTERM is POSIX")
 class SignalTests(unittest.TestCase):
     def test_sigterm_ends_the_adapter_cleanly_and_frees_its_seat(self):
