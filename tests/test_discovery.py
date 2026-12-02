@@ -536,8 +536,11 @@ class DiscoveryTests(unittest.TestCase):
             'symlinked gitfile': symlinked_gitfile,
             'symlinked commondir': symlinked_commondir,
             'symlinked main checkout': symlinked_main,
-            'relative pointer through a symlink': relative_through_symlink,
         }
+        # Not on Windows: its path functions drop each '..' with the name before it, as text, before any link is
+        # followed, and git for Windows opens the pointer that way too. There it names the entry it spells.
+        if os.name != 'nt':
+            cases['relative pointer through a symlink'] = relative_through_symlink
         for index, (case, breaks) in enumerate(cases.items()):
             lane, entry = self.worktree(name=f'lane{index}')
             breaks(lane, entry)
