@@ -197,7 +197,9 @@ harmless. A withdrawn message leaves the recipient's inbox, `notices`, `watch` a
 `channels`. `show` still reads it, with the state `withdrawn`. It can no longer be acknowledged, nor completed
 by a reply. A withdrawn reply completes nothing either: retried with `--complete`, it is refused while the
 message it answers is still open, since its recipient never sees it; send the answer under a new ID. The
-history records who withdrew it and when, beside the acknowledgements.
+history records who withdrew it and when, beside the acknowledgements. When a reply completes another message,
+the mailbox records the reply's ID and refuses to withdraw that reply. Other pending replies can still be
+withdrawn.
 
 Retries are safe: sending again with the same ID and the same payload (sender, recipient, reply link, body,
 lifetime and kind) returns the stored message, and repeating an acknowledgement is harmless. A message ID cannot

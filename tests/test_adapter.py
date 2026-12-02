@@ -724,6 +724,8 @@ class AdapterTests(unittest.TestCase):
         self.call(cursor, "huddle_send", {"recipient_role": "codex", "message_id": "re-ask", "body": "because",
                                           "reply_to": "ask", "complete": True})
         self.assertEqual(json.loads(self.call(cursor, "huddle_read", {"message_id": "ask"}))["state"], "completed")
+        self.assertEqual(self.failure(cursor, "huddle_withdraw", {"message_id": "re-ask"}),
+                         "cannot withdraw: this reply completed the message it answers")
         for state in ("received", "running"):
             self.call(cursor, "huddle_ack", {"message_id": "job", "state": state})
         self.assertIn("cannot withdraw: the message is already running",

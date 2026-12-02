@@ -136,10 +136,11 @@ agent-huddle --root ROOT withdraw --project P --agent SEAT --id ID [--session SE
 Takes back a message this seat sent, before work on it starts: a `queued` or `received` message becomes
 `withdrawn`, a final state ([concepts.md](concepts.md#the-acknowledgement-machine)). Only its sender can, with
 `--session` for a channel seat. A running, completed or failed message is refused (`cannot withdraw: the message
-is already running`), as is another seat's message (`only the sender may withdraw`). Withdrawing again is
-harmless, also once the body is retired. A withdrawn message leaves the recipient's `inbox`, `notices`, `watch`
-and the `open` count of `channels`; `show` reads it with its state, and `ack` and `send --reply-to ID --complete`
-refuse it. Its body is retired 24 hours after the withdrawal. Prints the message.
+is already running`), as is another seat's message (`only the sender may withdraw`). The mailbox refuses to
+withdraw a reply that completed the message it answers, even if that reply is still queued or received.
+Withdrawing again is harmless, also once the body is retired. A withdrawn message leaves the recipient's
+`inbox`, `notices`, `watch` and the `open` count of `channels`. `show` reads it with its state. `ack` and
+`send --reply-to ID --complete` refuse it. Its body is retired 24 hours after the withdrawal. Prints the message.
 
 ### `agent-huddle watch`
 

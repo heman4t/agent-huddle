@@ -16,9 +16,10 @@ _FIELDS = {
         ("created_at", "REAL"), ("expires_at", "REAL"), ("state", "TEXT"),
         ("updated_at", "REAL"), ("kind", "TEXT"),
     ),
+    # reply_id: the reply that took the step (send --reply-to --complete), else NULL.
     "acknowledgments": (
         ("event_id", "INTEGER"), ("project", "TEXT"), ("message_id", "TEXT"),
-        ("agent", "TEXT"), ("state", "TEXT"), ("at", "REAL"),
+        ("agent", "TEXT"), ("state", "TEXT"), ("at", "REAL"), ("reply_id", "TEXT"),
     ),
     "seats": (("project", "TEXT"), ("identity", "TEXT"), ("session", "TEXT"), ("joined_at", "REAL")),
     # Which adapter chat holds a seat (cli.ADAPTER_SEATS); a seat without a row here was joined from the CLI.
@@ -35,10 +36,13 @@ _PRIMARY_KEYS = {
     "adapter_seats": ("project", "identity"),
 }
 
-# The messages table of 0.3.0 to 0.5.0, without kind. The first write by this release adds the column (cli.upgrade);
-# since a 0.5.0 check requires its exact column list, 0.5.0 then refuses the store instead of misreading it.
-_PREVIOUS_MESSAGES = _FIELDS["messages"][:-1]
-# The table the same upgrade adds: only a store whose messages still lack kind may be without it.
+# The tables of 0.3.0 to 0.5.0 that this release changed: messages without kind, acknowledgments without reply_id.
+# The first write by this release adds the columns (cli.upgrade); since a 0.5.0 check requires its exact column
+# lists, 0.5.0 then refuses the store instead of misreading it.
+_PREVIOUS = {"messages": _FIELDS["messages"][:-1], "acknowledgments": _FIELDS["acknowledgments"][:-1]}
+# The columns that may be NULL: a message's reply link and a step's reply.
+_NULLABLE = frozenset(("reply_to", "reply_id"))
+# The table the same upgrade adds: only a store whose messages still lack kind may be without it, or without reply_id.
 _ADDED = "adapter_seats"
 
 
@@ -59,11 +63,12 @@ def _schema(db: sqlite3.Connection, *, previous: bool = False) -> bool:
         ).fetchall()
         keys = tuple(name for name, _, position, _ in sorted(columns, key=lambda col: col[2]) if position)
         layout = tuple((name, typ.upper()) for name, typ, _, _ in columns)
-        older = table == "messages" and layout != fields and layout == _PREVIOUS_MESSAGES
+        # Messages come first, so earlier says by now whether they have the 0.5.0 layout.
+        older = layout != fields and layout == _PREVIOUS.get(table) and (table == "messages" or earlier)
         if ((layout != fields and not older) or
                 keys != _PRIMARY_KEYS[table] or
-                any(not required for name, _, _, required in columns if name not in {"reply_to", "event_id"}) or
-                any(required for name, _, _, required in columns if name == "reply_to")):
+                any(not required for name, _, _, required in columns if name not in _NULLABLE | {"event_id"}) or
+                any(required for name, _, _, required in columns if name in _NULLABLE)):
             raise ValueError(f"incompatible mailbox schema: columns or primary key of {table}")
         earlier = earlier or older
     for table, referenced in (("messages", "reply_to"), ("acknowledgments", "message_id")):
