@@ -928,6 +928,7 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         done = self.setup_command(yes=True)
         path = Path(done["edits"][0]["path"])
         receipt = Path(done["receipt"])
+        kept = [str(path), done["machine_key"]["path"]]  # The key stays while the registration does.
         original = path.read_bytes()
         for current in (original.replace(b'"command":', b'"owner": true, "command":'),
                         original.replace(b'"command":', b'"command": "duplicate", "command":'),
@@ -936,14 +937,14 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
                 path.write_bytes(current)
                 result = self.setup_command(None, undo=True, yes=True)
                 self.assertFalse(result["ok"])
-                self.assertEqual(result["result"]["kept"], [str(path)])
+                self.assertEqual(result["result"]["kept"], kept)
                 self.assertEqual(path.read_bytes(), current)
         previous_receipt = json.loads(receipt.read_bytes())
         self.assertRegex(previous_receipt["files"][str(path)].pop("entry_sha256"), r"^[0-9a-f]{64}$")
         receipt.write_text(json.dumps(previous_receipt), encoding="utf-8")
         current = original + b"\n"
         path.write_bytes(current)
-        self.assertEqual(self.setup_command(None, undo=True, yes=True)["result"]["kept"], [str(path)])
+        self.assertEqual(self.setup_command(None, undo=True, yes=True)["result"]["kept"], kept)
         self.assertEqual(path.read_bytes(), current)
 
     def test_undo_removes_exact_codex_block_only_when_other_toml_meanings_are_preserved(self):
@@ -966,7 +967,7 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
             with self.subTest(current=current):
                 path.write_bytes(current)
                 result = self.setup_command(None, undo=True, yes=True)
-                self.assertEqual(result["result"]["kept"], [str(path)])
+                self.assertEqual(result["result"]["kept"], [str(path), done["machine_key"]["path"]])
                 self.assertEqual(path.read_bytes(), current)
         path.write_bytes(prefix + block + tail)
         result = self.setup_command(None, undo=True, yes=True)
@@ -974,6 +975,19 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertEqual(result["result"]["unregistered"], [str(path)])
         self.assertEqual(path.read_bytes(), prefix + tail)
         self.assertFalse(hostconfig.read_receipt(Path(done["receipt"]).parent)["files"])
+
+    def test_undo_keeps_the_machine_key_while_a_registration_is_kept(self):
+        done = self.setup_command(yes=True)
+        path = Path(done["edits"][0]["path"])
+        key = Path(done["machine_key"]["path"])
+        installed = path.read_bytes()
+        path.write_bytes(installed.replace(b'"command":', b'"owner": true, "command":'))
+        result = self.setup_command(None, undo=True, yes=True)
+        self.assertEqual(result["result"]["kept"], [str(path), str(key)])
+        self.assertTrue(key.is_file())
+        path.write_bytes(installed)
+        self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+        self.assertFalse(key.exists())
 
     def test_undo_removes_the_codex_block_after_an_editor_changes_line_endings(self):
         path = self.home / ".codex/config.toml"

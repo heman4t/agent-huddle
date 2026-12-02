@@ -370,9 +370,14 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
         for name in elsewhere:
             report["kept"].append(name)
             report["notes"].append(_elsewhere_note(name))
-        for name in names.values():
+        # The machine key comes last: a registration that stays still needs it.
+        for name in sorted(names.values(), key=lambda name: rows[name]["host"] == "machine"):
             row = rows[name]
             path = Path(name)
+            if row["host"] == "machine" and any(rows[kept]["host"] in _HOST_CLIENTS for kept in report["kept"]):
+                report["kept"].append(name)
+                report["notes"].append(f"{name}: kept while a registration remains.")
+                continue
             original = _original_bytes(state, row)
             current, mode = _config_bytes(path)
             digest = _file_hash(current)
