@@ -41,10 +41,14 @@ takes it back.
   arguments and environment. A per-chat ID supplied to an MCP server is **UNVERIFIED**. The Huddle adapter
   uses a random key for each Cursor adapter process and reports `identity_source: random`.
   [Cursor hooks](https://cursor.com/docs/hooks) · [Cursor MCP](https://cursor.com/docs/mcp)
-- The MCP guide does not specify whether Cursor starts one server per chat, shares one across windows, or
-  stops a server when its chat ends. Chats sharing a Huddle adapter process share its key, its seat and its
-  first bound project. Closing the adapter's stdin or ending its process releases its seat lock.
-  [Cursor MCP](https://cursor.com/docs/mcp)
+- A Cursor Community Support Engineer reported that all Cursor windows share one background process for
+  local MCP servers. Chats using the same Huddle adapter process therefore share its key, seat and first
+  bound project. The staff report addresses local desktop windows. Huddle has not independently measured
+  process reuse across chats or profiles in a live Cursor install.
+  [Cursor staff reply on shared local servers](https://forum.cursor.com/t/changes-in-mcp-server-not-detected-until-cursor-restart/173112/6)
+- Cursor staff also confirmed a reported issue where server children survived a window reload or Cursor
+  restart. Huddle releases its seat lock when its adapter sees stdin close or the process exits.
+  [Cursor staff reply on orphaned children](https://forum.cursor.com/t/mcp-process-leak-orphaned-children-on-restart/156478/6)
 
 ## What still asks
 
