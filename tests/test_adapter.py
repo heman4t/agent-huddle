@@ -403,7 +403,19 @@ class AdapterTests(unittest.TestCase):
                           self.failure(self.adapter(), "huddle_join", meta={"threadId": "thread-a"}))
             self.assertGreaterEqual(time.monotonic() - started, 0.3)
 
-    def test_every_call_by_the_holder_marks_it_active(self):
+    def test_discovering_an_existing_key_never_removes_its_staged_name(self):
+        machine = b"k" * 32
+        self.key_file.parent.mkdir(parents=True, mode=0o700)
+        self.key_file.write_bytes(machine)
+        self.key_file.chmod(0o600)
+        staged = self.key_file.with_name(".machine.key-live.tmp")
+        os.link(self.key_file, staged)
+        adapter = self.adapter()
+        for name in ("huddle_info", "huddle_channels"):
+            self.call(adapter, name, meta={"threadId": "thread-a"})
+            self.assertTrue(staged.exists())
+
+    def test_only_writes_renew_a_joined_seat(self):
         adapter = self.adapter()
         meta = {"threadId": "thread-a"}
         self.call(adapter, "huddle_join", meta=meta)
@@ -416,9 +428,13 @@ class AdapterTests(unittest.TestCase):
                                 ("huddle_withdraw", {"message_id": "m-2"})):
             with self.subTest(name=name):
                 self.age(300)
+                previous = self.record()
                 before = time.time()
                 self.call(adapter, name, arguments, meta)
-                self.assertGreaterEqual(self.record()[0], before)
+                if name in READ_ONLY:
+                    self.assertEqual(self.record(), previous)
+                else:
+                    self.assertGreaterEqual(self.record()[0], before)
 
     def test_a_quiet_holder_whose_lock_is_still_held_is_taken_over_after_ten_minutes(self):
         # Codex keeps the process of a closed thread running (openai/codex#17832), so its lock is never freed.

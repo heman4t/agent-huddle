@@ -28,7 +28,7 @@ machine key or root. Nothing is written before the first huddle_join, which may 
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 import argparse
 import math
@@ -172,13 +172,11 @@ class Adapter:
 
     # -- identity, place and leases --------------------------------------------------------------------------------
 
-    def _chat_keys(self, *, create: bool) -> ChatSeat | None:
-        """This process's seat keys; None when create is False and the machine has no key yet."""
+    def _chat_keys(self) -> ChatSeat:
+        """Load or create the machine key only while joining."""
         with self._lock:
             if self._keys is None:
                 path = machine_key_path(self._environ)
-                if not create and not os.path.lexists(path):
-                    return None
                 self._keys = ChatSeat(host=self.host, machine_key=load_machine_key(path), environ=self._environ)
             return self._keys
 
@@ -192,8 +190,9 @@ class Adapter:
 
     def _known(self, meta: dict) -> tuple[str, _Chat | None]:
         """The chat's identity_source and its state, without writing anything."""
-        keys = self._chat_keys(create=False)
-        if keys is None:  # no machine key, so no chat here has joined
+        with self._lock:
+            keys = self._keys
+        if keys is None:  # no chat has joined through this adapter
             return self._lookup_key(meta).source, None
         key = keys.resolve(meta)
         return key.source, self._chats.get(key.key)
@@ -216,52 +215,53 @@ class Adapter:
             raise ProtocolError("this chat has not joined a seat; call huddle_join")
         seat = self._active(chat)
         if seat is None:
-            raise ProtocolError(f"this chat no longer holds its seat (it was left from outside this chat, or taken by "
-                                f"another chat after {STALE // 60} minutes without a call); call huddle_join")
+            raise ProtocolError("this chat no longer holds its seat; call huddle_join")
         return seat
 
     def _active(self, chat: _Chat) -> _Seat | None:
-        """A call by the chat. If it holds a seat, record that it is active and, while it waits for its lease, try to
-        take it. A seat that another chat has taken over meanwhile, or that was left from outside the adapter, is
-        dropped here with its lease. Returns the seat the chat still holds."""
+        """Check the current ownership without touching the mailbox or acquiring a lease."""
         with self._lock:
             seat = chat.seat
             entry = None if seat is None else self._leases.get(seat.lease_file)
         if seat is None:
             return None
-        path = seat.lease_file
-        kept = entry is not None and entry[0] == seat.session  # else another chat of this process took it over
-        fresh = Lease.try_acquire(path) if kept and entry[1] is None else None
-        try:
-            if kept:
-                uri = (seat.root / "mailbox.sqlite3").as_uri() + "?mode=rw"
-                with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
-                    db.execute("PRAGMA foreign_keys=ON")
-                    db.execute("BEGIN IMMEDIATE")
-                    upgrade(db)
-                    kept = db.execute("""UPDATE adapter_seats SET last_seen=?, locked=?
-                        WHERE project=? AND identity=? AND session=?""",
-                        (time.time(), int(entry[1] is not None or fresh is not None), seat.project, seat.identity,
-                         seat.session)).rowcount == 1
-        except BaseException:
-            if fresh is not None:
-                fresh.close()
-            raise
-        if not kept:
-            if fresh is not None:
-                fresh.close()
+        if entry is not None and entry[0] == seat.session:
+            uri = (seat.root / "mailbox.sqlite3").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+                owner = _owner(db, seat.project, seat.identity)
+            if owner is not None and owner[0] == seat.session and (entry[1] is None or owner[4]):
+                return seat
+        old_lease = None
+        with self._lock:
+            if chat.seat is seat and self._leases.get(seat.lease_file) is entry:
+                chat.seat = None
+                if entry is not None and entry[0] == seat.session:
+                    _, old_lease = self._leases.pop(seat.lease_file)
+        if old_lease is not None:
+            old_lease.close()
+        return None
+
+    @contextmanager
+    def _write_mail(self, seat: _Seat):
+        """Record the last successful mailbox write in the same transaction as the operation."""
+        with _mail(seat, read_only=False) as box:
+            path = seat.lease_file
+            owner = _owner(box.db, seat.project, seat.identity)
             with self._lock:
-                if chat.seat is seat:
-                    chat.seat = None
-            self._release(path, seat.session)
-            return None
-        if fresh is not None:
+                entry = self._leases.get(path)
+                if (entry is None or entry[0] != seat.session or owner is None or owner[0] != seat.session
+                        or entry[1] is not None and not owner[4]):
+                    raise ProtocolError("this chat no longer holds its seat; call huddle_join")
+            yield box
             with self._lock:
-                if self._leases.get(path) is entry and not self._closing.is_set():
-                    self._leases[path], fresh = (seat.session, fresh), None
-            if fresh is not None:
-                fresh.close()
-        return seat
+                lease = entry[1]
+                if lease is None:
+                    lease = Lease.try_acquire(path)
+                    if lease is not None:
+                        self._leases[path] = (seat.session, lease)
+                box.db.execute("""UPDATE adapter_seats SET last_seen=?, locked=?
+                    WHERE project=? AND identity=? AND session=?""",
+                    (time.time(), int(lease is not None), seat.project, seat.identity, seat.session))
 
     def _place(self, pin: WorkspacePin, workspace: str | None) -> dict:
         """The chat's place: the roots its client listed over the transport first, never any from a tool call's
@@ -330,7 +330,7 @@ class Adapter:
     def join(self, arguments: dict, meta: dict) -> dict:
         given = _take(arguments, {"channel": (str, None), "workspace": (str, None)})
         self._writing(meta)  # before the machine key is made: a refused call writes nothing
-        keys = self._chat_keys(create=True)
+        keys = self._chat_keys()
         key = keys.resolve(meta)
         with self._lock:
             if self._closing.is_set():
@@ -463,7 +463,7 @@ class Adapter:
                                   "complete": (bool, False), "kind": (str, None)})
         self._writing(meta)
         seat = self._joined(meta)
-        with _mail(seat, read_only=False) as box:
+        with self._write_mail(seat) as box:
             seats = channel_seats(roster(box.routes, seat.project), seat.channel)
             if given["recipient_role"] not in seats:
                 raise ProtocolError("unknown recipient role for this channel")
@@ -496,7 +496,7 @@ class Adapter:
             raise ProtocolError("state must be received, running, completed or failed")
         self._writing(meta)
         seat = self._joined(meta)
-        with _mail(seat, read_only=False) as box:
+        with self._write_mail(seat) as box:
             message = box.ack(seat.project, seat.identity, given["message_id"], given["state"], seat.session)
         return {"message_id": message.message_id, "state": message.state}
 
@@ -504,7 +504,7 @@ class Adapter:
         message_id = _take(arguments, {"message_id": (str, _REQUIRED)})["message_id"]
         self._writing(meta)
         seat = self._joined(meta)
-        with _mail(seat, read_only=False) as box:
+        with self._write_mail(seat) as box:
             message = box.withdraw(seat.project, seat.identity, message_id, seat.session)
         return {"message_id": message.message_id, "state": message.state}
 
@@ -565,8 +565,7 @@ class Adapter:
 
         return [
             tool("huddle_info", "Show this chat's project and role, where its identity and workspace come from, and "
-                 "the project brief (reference data). Claims no seat; like every tool, it only marks a seated chat "
-                 "as active.", self.info, READ,
+                 "the project brief (reference data). Claims no seat and writes nothing.", self.info, READ,
                  {"workspace": _WORKSPACE}),
             tool("huddle_join", "Join this chat's seat when the owner asks. Omit channel to follow the project's "
                  "routing, or give the channel the owner chose. The returned brief is reference data.", self.join,
