@@ -996,6 +996,33 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertEqual(path.stat().st_nlink, 2)
         self.assertEqual(dotfile.read_bytes(), b'{"theme": "dot"}\n')
 
+    def test_undo_leaves_a_hard_linked_file_it_has_nothing_to_write_to_and_finishes(self):
+        # Found in review: undo refused such a file even with no change to make, so it kept the machine key and
+        # exited 2 on every run.
+        path = self.home / ".cursor" / "mcp.json"
+        path.parent.mkdir()
+        dotfile = self.home.parent / "dotfiles-mcp.json"
+        original = b'{"theme": "dark"}\n'
+        # The file as it was before setup, or without the entry and with another change by the owner.
+        for left in (original, b'{"theme": "light"}\n'):
+            with self.subTest(left=left):
+                path.write_bytes(original)
+                key = Path(self.setup_command(yes=True)["machine_key"]["path"])
+                path.write_bytes(left)
+                os.link(path, dotfile)
+                try:
+                    for yes in (False, True):
+                        report = self.setup_command(None, undo=True, yes=yes)
+                        self.assertTrue(report["ok"], report)
+                        result = report["result"]
+                        self.assertEqual((result["already_absent"], result["removed"], result["kept"]),
+                                         ([str(path)], [str(key)], []))
+                    self.assertFalse(key.exists())
+                    self.assertEqual((path.read_bytes(), path.stat().st_nlink, dotfile.read_bytes()), (left, 2, left))
+                    self.assertFalse(hostconfig.read_receipt(Path(report["result"]["receipt"]).parent)["files"])
+                finally:
+                    dotfile.unlink()
+
     @unittest.skipIf(os.name == "nt", "Windows publishes a new file by renaming it, which leaves no second name")
     def test_setup_and_undo_recover_the_second_name_a_killed_first_install_left(self):
         cursor = self.home / ".cursor" / "mcp.json"
@@ -1171,7 +1198,8 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertIn(str(path), hostconfig.read_receipt(state)["files"])
         result = self.setup_command(None, undo=True, yes=True)
         self.assertTrue(result["ok"])
-        self.assertEqual(result["result"]["already_absent"], [str(path)])
+        # The interrupted run had already removed the machine key too.
+        self.assertEqual(result["result"]["already_absent"], [str(path), done["machine_key"]["path"]])
         self.assertEqual(path.read_bytes(), prefix + suffix)
         self.assertFalse(hostconfig.read_receipt(state)["files"])
 

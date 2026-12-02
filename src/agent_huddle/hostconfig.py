@@ -142,27 +142,33 @@ def _staged_twin(path, info, data, row):
     return twins[0] if len(twins) == 1 else None
 
 
-def _config_bytes(path, *, private=False, row=None, recover=False):
-    """Read one ordinary file and its mode, or return (None, None) at an unused name. A second name is refused
-    unless it is the staged name a killed first install of `row` left; `recover`, under the lock, removes that name."""
+def _read_config(path, *, private=False, row=None, recover=False):
+    """Read one ordinary file: its bytes, mode and number of names, or (None, None, 0) at an unused name. The
+    staged name a killed first install of `row` left does not count; `recover`, under the lock, removes that name."""
     (_private_state_entry if private else _setup_path)(path)
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                      | getattr(os, "O_BINARY", 0))
     except FileNotFoundError:
-        return None, None
+        return None, None, 0
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"setup needs a regular file: {path}")
         data = stream.read()
         twin = _staged_twin(path, info, data, row)
-        if twin is None:
-            _one_link(path, info.st_nlink)
-        elif recover:
+        if twin is not None and recover:
             twin.unlink()
             _sync_dir(path.parent)
-        return data, stat.S_IMODE(info.st_mode)
+        return data, stat.S_IMODE(info.st_mode), info.st_nlink - (twin is not None)
+
+
+def _config_bytes(path, **options):
+    """Read one ordinary file and its mode, or return (None, None) at an unused name. A second name is refused
+    unless it is the staged name a killed first install of `row` left."""
+    data, mode, links = _read_config(path, **options)
+    _one_link(path, links)
+    return data, mode
 
 
 def _setup_dir(directory):
@@ -430,28 +436,30 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
                 continue
             original = _original_bytes(state, row)
             try:
-                current, mode = _config_bytes(path, row=row, recover=yes)
+                current, mode, links = _read_config(path, row=row, recover=yes)
                 digest = _file_hash(current)
                 if digest == row["before"]:
-                    operation = None  # Already undone, or interrupted before the apply.
+                    operation = "already_absent"  # Already undone, or interrupted before the apply.
                 elif row.get("entry_only") or digest != row["after"] and not ("previous" in row and digest == row["previous"]):
                     operation, original = _undo_changed_entry(row, current, original)
                 else:
                     operation = "removed" if original is None else "restored"
                 if operation in ("removed", "restored", "unregistered"):
+                    # Only a change needs a plain, writable file. A file undo leaves as it is may have other names.
+                    _one_link(path, links)
                     _writable(path, mode)
             except _LeaveAlone as error:  # A read-only or hard-linked file: keep this row, undo the others.
                 report["kept"].append(name)
                 report["notes"].append(str(error))
                 continue
-            if operation is not None:
-                report[operation].append(name)
+            report[operation].append(name)
             if operation == "kept":
                 continue
             todo.append((path, operation, original, mode if operation == "unregistered" else row["mode"], digest))
         if yes:
             for path, operation, original, mode, digest in todo:
-                if _file_hash(_config_bytes(path)[0]) != digest:
+                current = (_read_config(path) if operation == "already_absent" else _config_bytes(path))[0]
+                if _file_hash(current) != digest:
                     raise ValueError(f"config changed before setup could undo it: {path}")
                 if operation == "removed":
                     path.unlink()

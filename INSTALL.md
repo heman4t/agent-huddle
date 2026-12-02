@@ -261,8 +261,8 @@ To take it back, preview, then undo:
 Undo works from the receipt. A file still as setup left it is restored from its backup, or removed if setup
 created it, the machine key included. In a file edited since, only the `agent-huddle` entry is removed, and
 only while it is exactly the one setup wrote; otherwise the file is kept, listed under `kept`, and the command
-exits 2. A read-only or hard-linked file is kept too, with the reason in `notes`, and the other files are still
-undone. An undo that finds no receipt also exits 2, and names where it looked.
+exits 2. A read-only or hard-linked file that undo would change is kept too, with the reason in `notes`, and the
+other files are still undone. An undo that finds no receipt also exits 2, and names where it looked.
 
 ## Optional: `agent-huddle` on PATH
 
