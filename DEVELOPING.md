@@ -26,7 +26,7 @@ built distributions.
 | `src/agent_huddle/leases.py` | Seat leases: a lock per seat that a running adapter holds and its death frees. |
 | `src/agent_huddle/workspace.py` | Which folder and project an adapter's chat works in, kept to its first project. |
 | `src/agent_huddle/wake.py` | The opt-in Claude Code wake: one fixed, body-free notice to the chat's own inbox socket, auth line first, with a cooldown. |
-| `src/agent_huddle/pairing.py` | Network pairing: the invite code and how a typed code is read and shown, and the version 1 pairing proofs, their encodings and the short key. |
+| `src/agent_huddle/pairing.py` | Network pairing: the invite code and how a typed code is read and shown, the version 1 pairing proofs, their encodings and the short key, and the join line (`ah1:` addresses, code and optional pin). |
 | `bootstrap.py` | Verified install, the workspace launcher (`LAUNCHER`) and the project skill (`BOUND_SKILL`). |
 
 The SQLite indexes are still named `bridge_*`, from the project's first name. Renaming them would change the

@@ -1,4 +1,4 @@
-"""Pairing a machine with a hub (0.7.0): the invite code and the pairing proofs.
+"""Pairing a machine with a hub (0.7.0): the invite code, the pairing proofs and the join line.
 
 A code has 16 Crockford base32 characters (80 bits), drawn from `secrets`, and is shown in four groups of four.
 
@@ -16,11 +16,25 @@ a credential.
 Inside a message every 32-byte value is 64 lowercase hex characters, and from_hex reads that form and no other.
 Proofs are compared with hmac.compare_digest. An error never repeats a key, pin, nonce, proof or credential: each
 is one of four fixed messages.
+
+The join line (version 1) is what the hub prints for an invite and the joining machine reads:
+"ah1:" + host:port[,host:port...] + ":" + code [+ ":sha256=" + the pin in 64 lowercase hex]. It lists 1 to
+MAX_ADDRESSES addresses in the order the client tries them. An address, port and pin each have one spelling, which
+join_line writes: IPv4 as four decimal octets, IPv6 in brackets in lower-case compressed form, a host name as
+lower-case LDH labels, a port with no leading zero, a pin in lowercase hex. The code is read as Crockford reads it,
+in either case with hyphens and aliases, and join_line prints it in four upper-case groups; spaces are allowed in a
+bare code only.
+A host that a resolver would read as IPv4 (a last label of digits, or of 0x and hex digits) must be a real IPv4
+address. 0.0.0.0 and :: are refused, and so are IPv6 zone IDs, link-local and IPv4-mapped addresses. A line is
+printable ASCII with no spaces. No error repeats any part of a line, or chains an error that does, because a
+misplaced field can put the code where an address belongs, and a JoinLine's repr leaves the code out.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import hmac
+import ipaddress
 import secrets
 
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Crockford base32: no I, L, O or U
@@ -33,6 +47,24 @@ SIZE = 32  # bytes in a key, pin, nonce and proof
 _CLIENT_LABEL = b"ah-pair-v1|client|"
 _SERVER_LABEL = b"ah-pair-v1|server|"
 _HEX_DIGITS = frozenset("0123456789abcdef")
+
+JOIN_PREFIX = "ah1:"
+PIN_FIELD = "sha256="
+MAX_ADDRESSES = 8
+_LINE_CHARACTERS = frozenset(map(chr, range(0x21, 0x7F)))  # printable ASCII, no space
+_DIGITS = frozenset("0123456789")
+_LDH = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
+_IPV6_CHARACTERS = frozenset("0123456789abcdef:")
+_LINE_TEXT = "a join line is printable ASCII text with no spaces"
+_LINE_PREFIX = f"a join line starts with {JOIN_PREFIX}"
+_COUNT = f"a join line lists 1 to {MAX_ADDRESSES} addresses, separated by commas"
+_DUPLICATE = "a join line lists each address once"
+_ADDRESS = "an address is host:port, with an IPv6 host in brackets"
+_PORT = "a port is a number from 1 to 65535, with no sign or leading zero"
+_HOST = "a host is an IPv4 address, an IPv6 address in brackets, or a lower-case host name"
+_IPV6 = "an IPv6 address is lower case and compressed, with no zone ID, and neither link-local nor IPv4-mapped"
+_WILDCARD = "a hub address is never 0.0.0.0 or ::"
+_CODE_TEXT = "a pairing code is text"
 
 
 def new_code() -> str:
@@ -134,3 +166,126 @@ def _credential(credential: str) -> bytes:
     if type(credential) is not str or not credential or not credential.isascii():
         raise ValueError("a pairing credential is non-empty ASCII text")
     return credential.encode("ascii")
+
+
+@dataclasses.dataclass(frozen=True)
+class JoinLine:
+    """A parsed join line. The code is canonical, and the repr leaves it out because it is a secret."""
+
+    addresses: tuple[tuple[str, int], ...]
+    code: str = dataclasses.field(repr=False)
+    pin: bytes | None = None
+
+
+def parse_join_line(line: str) -> JoinLine:
+    """Read a join line. The pin, then the code, are the last ":" fields: only a bracketed IPv6 host holds ":"."""
+    if type(line) is not str or not _LINE_CHARACTERS.issuperset(line):
+        raise ValueError(_LINE_TEXT)
+    if not line.startswith(JOIN_PREFIX):
+        raise ValueError(_LINE_PREFIX)
+    head, _, last = line[len(JOIN_PREFIX):].rpartition(":")
+    pin = None
+    if last.startswith(PIN_FIELD):
+        pin = from_hex(last[len(PIN_FIELD):])
+        head, _, last = head.rpartition(":")
+    items = head.split(",")
+    if len(items) > MAX_ADDRESSES:
+        raise ValueError(_COUNT)
+    addresses = tuple(parse_address(item) for item in items)
+    if len(set(addresses)) != len(addresses):
+        raise ValueError(_DUPLICATE)
+    return JoinLine(addresses, normalize(last), pin)
+
+
+def join_line(addresses: tuple[tuple[str, int], ...], code: str, pin: bytes | None = None) -> str:
+    """A join line from (host, port) pairs in the order the client tries them: the inverse of parse_join_line."""
+    if type(addresses) is not tuple or not 0 < len(addresses) <= MAX_ADDRESSES:
+        raise ValueError(_COUNT)
+    texts = []
+    for address in addresses:
+        if type(address) is not tuple or len(address) != 2:
+            raise ValueError(_ADDRESS)
+        texts.append(format_address(*address))
+    if len(set(texts)) != len(texts):
+        raise ValueError(_DUPLICATE)
+    if type(code) is not str:
+        raise ValueError(_CODE_TEXT)
+    line = JOIN_PREFIX + ",".join(texts) + ":" + grouped(code)
+    if pin is not None:
+        line += ":" + PIN_FIELD + _hex(pin).decode("ascii")
+    return line
+
+
+def parse_address(text: str) -> tuple[str, int]:
+    """Read one host:port. An IPv6 host is written in brackets and comes back without them."""
+    if type(text) is not str:
+        raise ValueError(_ADDRESS)
+    if text.startswith("["):
+        host, bracket, port = text[1:].partition("]:")
+        if not bracket:
+            raise ValueError(_ADDRESS)
+        _check_ipv6(host)
+    else:
+        host, colon, port = text.rpartition(":")
+        if not colon:
+            raise ValueError(_ADDRESS)
+        _check_host(host)
+    return host, _port(port)
+
+
+def format_address(host: str, port: int) -> str:
+    """One host:port as a join line writes it: the inverse of parse_address, refusing what it refuses."""
+    if type(host) is not str:
+        raise ValueError(_HOST)
+    if ":" in host:
+        _check_ipv6(host)
+        text = f"[{host}]"
+    else:
+        _check_host(host)
+        text = host
+    if type(port) is not int or not 0 < port <= 65535:
+        raise ValueError(_PORT)
+    return f"{text}:{port}"
+
+
+def _check_host(host: str) -> None:
+    """An IPv4 address or a lower-case LDH host name. WHATWG reads a name ending in a number as IPv4, and so do
+    resolvers (0x7f000001 reaches 127.0.0.1), so such a name must be a real IPv4 address."""
+    last = host.rpartition(".")[2]
+    if last and (_DIGITS.issuperset(last) or (last.startswith("0x") and _HEX_DIGITS.issuperset(last[2:]))):
+        try:
+            address = ipaddress.IPv4Address(host)  # four ASCII decimal octets; leading zeros refused
+        except ValueError:
+            address = None  # its message quotes the host, so the refusal is raised outside, chaining nothing
+        if address is None:
+            raise ValueError(_HOST)
+        if address.is_unspecified:
+            raise ValueError(_WILDCARD)
+        return
+    if len(host) > 253 or not all(_is_label(label) for label in host.split(".")):
+        raise ValueError(_HOST)
+
+
+def _is_label(label: str) -> bool:
+    return 0 < len(label) <= 63 and _LDH.issuperset(label) and label[0] != "-" and label[-1] != "-"
+
+
+def _check_ipv6(host: str) -> None:
+    """The one spelling ipaddress gives, so no upper case, zone ID (%) or dotted IPv4 tail. Python 3.10 and 3.11
+    spell an IPv4-mapped address differently, and a link-local one needs a zone, so both are refused."""
+    if not _IPV6_CHARACTERS.issuperset(host):
+        raise ValueError(_IPV6)
+    try:
+        address = ipaddress.IPv6Address(host)
+    except ValueError:
+        address = None  # as for IPv4: never chained to the refusal
+    if address is None or address.compressed != host or address.ipv4_mapped is not None or address.is_link_local:
+        raise ValueError(_IPV6)
+    if address.is_unspecified:
+        raise ValueError(_WILDCARD)
+
+
+def _port(text: str) -> int:
+    if not 0 < len(text) <= 5 or not _DIGITS.issuperset(text) or text[0] == "0" or int(text) > 65535:
+        raise ValueError(_PORT)
+    return int(text)

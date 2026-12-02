@@ -10,8 +10,14 @@ The proofs are covered from ProofVectorTests on; the code tests come first.
 - Every error is one of three fixed messages, so none can carry any part of the code.
 """
 import hmac
+import json
+import os
 import random
+import subprocess
+import sys
+import traceback
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from agent_huddle import pairing
@@ -339,6 +345,232 @@ class ProofInputTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as caught:
                     pairing.invite_key(code)
                 self.assertEqual(str(caught.exception), str(expected.exception))
+
+
+# Join lines, version 1: "ah1:" + host:port[,host:port...] + ":" + code [+ ":sha256=" + 64 lowercase hex].
+# Non-ASCII test characters are built with chr() so this file stays ASCII.
+TAILNET_LINE = ("ah1:100.101.102.103:8770,hub.example.ts.net:8770,[fd7a:115c:a1e0::1]:8770:" + SHOWN
+                + ":sha256=" + FP1)
+LINES = (  # line, addresses, pin
+    ("ah1:192.168.1.20:8770:" + SHOWN, (("192.168.1.20", 8770),), None),
+    ("ah1:127.0.0.1:8770:" + SHOWN, (("127.0.0.1", 8770),), None),
+    (TAILNET_LINE, (("100.101.102.103", 8770), ("hub.example.ts.net", 8770), ("fd7a:115c:a1e0::1", 8770)),
+     bytes.fromhex(FP1)),
+    ("ah1:[::1]:1,localhost:65535:" + SHOWN + ":sha256=" + FP1, (("::1", 1), ("localhost", 65535)), bytes.fromhex(FP1)),
+)
+LONGEST_NAME = ".".join(("a" * 63, "b" * 63, "c" * 63, "d" * 61))  # 253 characters, the most DNS allows
+HOSTS = ("1.2.3.4", "255.255.255.255", "127.0.0.1", "169.254.1.1",
+         "::1", "fd00::1", "2001:db8::1:0:0:1", "1::", "64:ff9b::102:304",
+         "2001:db8:1:2:3:4:5:6", "2001:db8:0:1:1:1:1:1",  # canonical with no "::": no zero run, or one zero alone
+         "hub", "localhost", "hub.local", "a-b.c-d.example", "xn--bcher-kva.example", "a1.b2", "x" * 63, LONGEST_NAME,
+         "0xhub")
+REFUSED_ADDRESSES = (
+    # the shape of host:port
+    "", "hub", "hub:", ":8770", "[fd00::1]", "[fd00::1]8770", "[fd00::1:8770", "fd00::1:8770", "hub:8770:1",
+    # ports
+    "hub:0", "hub:65536", "hub:99999", "hub:123456", "hub:08770", "hub:+8770", "hub:-1", "hub:8770 ", "hub: 8770",
+    "hub:8_770", "hub:1_0", "hub:" + chr(0x663), "hub:8770" + chr(0x663),
+    # IPv6: brackets, one spelling, no zone, not IPv4-mapped, not unspecified
+    "[]:8770", "[FD00::1]:8770", "[fd00:0:0::1]:8770", "[fd00::1%eth0]:8770", "[fe80::1%25en0]:8770",
+    "[::ffff:1.2.3.4]:8770", "[::ffff:102:304]:8770", "[1.2.3.4]:8770", "[hub]:8770", "[[fd00::1]]:8770",
+    "[fd00::1]]:8770", "[::]:8770", "[fe80::1]:8770", "[febf::1]:8770",
+    # IPv4, and names that a resolver reads as IPv4 (WHATWG: the last label is a number, decimal or 0x hex)
+    "0.0.0.0:8770", "010.1.1.1:8770", "1.2.3:8770", "256.1.1.1:8770", "1.2.3.4.5:8770", "hub.123:8770", "123:8770",
+    "1.2.3." + chr(0xff14) + ":8770", "127.1:8770", "2130706433:8770", "0x0:8770", "0x:8770", "0x7f000001:8770",
+    "0x7f.0x0.0x0.0x1:8770", "0177.0x1:8770", "hub.0x1:8770", "hub.0xcafe:8770",
+    # host names
+    "Hub.local:8770", "hub.local.:8770", "hub..local:8770", ".hub:8770", "-hub:8770", "hub-:8770", "h_b:8770",
+    "x" * 64 + ":8770", LONGEST_NAME + "e:8770", "user@hub:8770", "https://hub:8770", "hub/x:8770", "hub?x:8770",
+    "hub#x:8770", "hub x:8770", " hub:8770", "hub\t:8770", "h" + chr(0x131) + ":8770", chr(0xff48) + "ub:8770",
+)
+
+
+class JoinLineTests(unittest.TestCase):
+    """Every refusal is one of a few fixed messages: a misplaced field can put the code where an address belongs."""
+
+    @classmethod
+    def setUpClass(cls):
+        def message(call, *arguments):
+            try:
+                call(*arguments)
+            except ValueError as error:
+                return str(error)
+            raise AssertionError(f"{call.__name__} accepted {arguments!r}")
+        cls.messages = {
+            message(pairing.parse_join_line, "ah1:" + chr(0x131)),
+            message(pairing.parse_join_line, "ah2:"),
+            message(pairing.parse_join_line, "ah1:" + ",".join(f"h{i}:1" for i in range(9)) + ":" + SHOWN),
+            message(pairing.parse_join_line, "ah1:h:1,h:1:" + SHOWN),
+            message(pairing.parse_address, "h"),
+            message(pairing.parse_address, "h:0"),
+            message(pairing.parse_address, "H:1"),
+            message(pairing.parse_address, "[FD00::1]:1"),
+            message(pairing.parse_address, "0.0.0.0:1"),
+            message(pairing.from_hex, ""),
+            message(pairing.normalize, ""),
+            message(pairing.normalize, "#"),
+            message(pairing.normalize, chr(0x131)),
+            message(pairing.short_key, b""),
+            message(pairing.join_line, (("h", 1),), None),
+        }
+        assert len(cls.messages) == 15, cls.messages
+
+    def refused(self, call, *arguments):
+        with self.assertRaises(ValueError) as caught:
+            call(*arguments)
+        self.assertIn(str(caught.exception), self.messages)
+        # ipaddress quotes its input in its own errors, so none may travel with a refusal, even hidden by "from None"
+        self.assertIsNone(caught.exception.__context__)
+        self.assertIsNone(caught.exception.__cause__)
+
+    def test_lines_round_trip(self):
+        for line, addresses, pin in LINES:
+            with self.subTest(line=line):
+                parsed = pairing.parse_join_line(line)
+                self.assertEqual(parsed, pairing.JoinLine(addresses, CODE, pin))
+                self.assertEqual(pairing.join_line(addresses, CODE, pin), line)
+                self.assertEqual(pairing.join_line(parsed.addresses, parsed.code, parsed.pin), line)
+
+    def test_the_code_is_read_as_crockford_reads_it(self):
+        expected = pairing.parse_join_line("ah1:192.168.1.20:8770:" + SHOWN)
+        for code in ("d0xa-7k2m-q9tb-4wfh", "DOXA-7K2M-Q9TB-4WFH", CODE):
+            with self.subTest(code=code):
+                self.assertEqual(pairing.parse_join_line("ah1:192.168.1.20:8770:" + code), expected)
+
+    def test_address_order_is_kept(self):
+        addresses = (("hub.local", 8770), ("192.168.1.20", 8770), ("fd00::1", 8770))
+        for order in (addresses, addresses[::-1]):
+            line = "ah1:" + ",".join(pairing.format_address(*address) for address in order) + ":" + SHOWN
+            with self.subTest(first=order[0][0]):
+                self.assertEqual(pairing.parse_join_line(line).addresses, order)
+                self.assertEqual(pairing.join_line(order, CODE), line)
+
+    def test_one_to_eight_distinct_addresses(self):
+        eight = tuple((f"hub{i}", 8770) for i in range(8))
+        two_ports = (("hub", 8770), ("hub", 8771))
+        for addresses in (eight, two_ports):
+            self.assertEqual(pairing.parse_join_line(pairing.join_line(addresses, CODE)).addresses, addresses)
+        for addresses in ((), eight + (("hub8", 8770),), (("hub", 8770), ("hub", 8770)),
+                          (("fd00::1", 1), ("hub", 2), ("fd00::1", 1))):
+            line = "ah1:" + ",".join(pairing.format_address(*address) for address in addresses) + ":" + SHOWN
+            with self.subTest(addresses=addresses):
+                self.refused(pairing.parse_join_line, line)
+                self.refused(pairing.join_line, addresses, CODE)
+
+    def test_every_canonical_host_round_trips(self):
+        for host in HOSTS:
+            for port in (1, 80, 8770, 65535):
+                with self.subTest(host=host, port=port):
+                    text = pairing.format_address(host, port)
+                    self.assertEqual(text, f"[{host}]:{port}" if ":" in host else f"{host}:{port}")
+                    self.assertEqual(pairing.parse_address(text), (host, port))
+                    line = pairing.join_line(((host, port),), CODE)
+                    self.assertEqual(pairing.parse_join_line(line), pairing.JoinLine(((host, port),), CODE, None))
+
+    def test_refused_addresses(self):
+        for text in REFUSED_ADDRESSES:
+            with self.subTest(text=ascii(text)):
+                self.refused(pairing.parse_address, text)
+                self.refused(pairing.parse_join_line, "ah1:" + text + ":" + SHOWN)
+                self.refused(pairing.parse_join_line, "ah1:192.168.1.20:8770," + text + ":" + SHOWN)
+
+    def test_only_text_is_parsed(self):
+        # The pair reply's addresses come from network JSON, so a value of another type is refused, not crashed on.
+        for value in (None, 8770, b"hub:8770", bytearray(b"hub:8770"), ["hub:8770"]):
+            with self.subTest(value=ascii(value)):
+                self.refused(pairing.parse_address, value)
+                self.refused(pairing.parse_join_line, value)
+        self.refused(pairing.parse_join_line, ("ah1:hub:8770:" + SHOWN).encode("ascii"))
+
+    def test_join_line_takes_host_and_port_pairs(self):
+        for addresses in (("hub", 8770), "hub:8770", [["hub", 8770]], (["hub", 8770],), ({"hub": 0, 8770: 0},),
+                          (("hub", 8770, 1),), (("hub",),), None):
+            with self.subTest(addresses=ascii(addresses)):
+                self.refused(pairing.join_line, addresses, CODE)
+        for code in (None, CODE.encode("ascii"), 7, "", CODE[:15], CODE + "U"):
+            with self.subTest(code=ascii(code)):
+                self.refused(pairing.join_line, (("hub", 8770),), code)
+
+    def test_format_refuses_what_parse_refuses(self):
+        for host, port in (("Hub", 8770), ("[::1]", 8770), ("fd00::1%eth0", 8770), ("::ffff:102:304", 8770),
+                           ("FD00::1", 8770), ("::", 8770), ("0.0.0.0", 8770), ("hub.", 8770), ("", 8770),
+                           ("hub", 0), ("hub", 65536), ("hub", "8770"), ("hub", True), ("hub", 8770.0),
+                           (None, 8770), (b"hub", 8770)):
+            with self.subTest(host=ascii(host), port=ascii(port)):
+                self.refused(pairing.format_address, host, port)
+                self.refused(pairing.join_line, ((host, port),), CODE)
+
+    def test_the_pin_is_the_last_field(self):
+        line = "ah1:192.168.1.20:8770:" + SHOWN
+        self.assertEqual(pairing.parse_join_line(line + ":sha256=" + FP1).pin, bytes.fromhex(FP1))
+        for text in (line + ":sha256=" + FP1.upper(), line + ":sha256=" + FP1[:63], line + ":sha256=" + FP1 + "0",
+                     line + ":sha256=", line + ":SHA256=" + FP1, line + ":sha256:" + FP1, line + ":" + FP1,
+                     line + ":sha256=" + FP1 + ":sha256=" + FP1, "ah1:192.168.1.20:8770:sha256=" + FP1,
+                     "ah1:192.168.1.20:8770:sha256=" + FP1 + ":" + SHOWN):
+            with self.subTest(text=text):
+                self.refused(pairing.parse_join_line, text)
+        for pin in (bytes(31), bytes(33), FP1, bytearray(32), b"", False, 0, ""):  # only None means no pin
+            with self.subTest(pin=ascii(pin)):
+                self.refused(pairing.join_line, (("hub", 8770),), CODE, pin)
+
+    def test_whole_line_refusals(self):
+        line = "ah1:192.168.1.20:8770:" + SHOWN
+        for text in ("", "ah1", "ah1:", "AH1:" + line[4:], "ah2:" + line[4:], "ah1;" + line[4:], " " + line,
+                     line + " ", line + "\n", line + "\r\n", line + "\t", line + chr(0), line + chr(0x7f),
+                     line.replace("-", " "), line.replace("-", chr(0x2010)), line + chr(0xa0), line[:-1] + chr(0x131),
+                     "ah1:192.168.1.20:8770", "ah1:192.168.1.20:8770:", line + ":", line + ",", line[:-1] + "U",
+                     line[:-1], line + "X", "ah1:" + SHOWN, "ah1:[::1]:" + SHOWN, line + ":sha256=BAD"):
+            with self.subTest(text=ascii(text)):
+                self.refused(pairing.parse_join_line, text)
+
+    def test_no_refusal_repeats_any_part_of_the_line(self):
+        # Each of these puts a code where an address or a port belongs. The last two codes, which normalize reads,
+        # reach ipaddress as a host, so the whole traceback is checked, not only the message.
+        digits, hex_digits = "1234567890123456", "abcdef0123456789"
+        for line in ("ah1:" + SHOWN + ":192.168.1.20:8770", "ah1:" + SHOWN + ":8770:" + SHOWN,
+                     "ah1:192.168.1.20:" + SHOWN + ":8770", "ah1:[" + SHOWN + "]:8770:" + SHOWN,
+                     "ah1:" + digits + ":8770:" + SHOWN, "ah1:[" + hex_digits + "]:8770:" + SHOWN):
+            with self.subTest(line=line), self.assertRaises(ValueError) as caught:
+                pairing.parse_join_line(line)
+            self.assertIn(str(caught.exception), self.messages)
+            shown = "".join(traceback.format_exception(caught.exception))
+            for part in (SHOWN, CODE, "D0XA", "4WFH", "192.168", "8770", digits, "1234", "3456", hex_digits, "abcd",
+                         "6789"):
+                self.assertNotIn(part, shown)
+
+    def test_the_parsed_line_never_shows_the_code(self):
+        parsed = pairing.parse_join_line(TAILNET_LINE)
+        for text in (repr(parsed), str(parsed)):
+            for part in (CODE, SHOWN, *SHOWN.split("-")):
+                with self.subTest(part=part):
+                    self.assertNotIn(part, text)
+                    self.assertNotIn(part.lower(), text)
+
+    def test_parsing_and_formatting_never_touch_the_network(self):
+        # A child in which socket cannot be imported, so no resolver is reachable however it is named or bound.
+        child = """if True:
+            import json, sys
+            sys.modules["socket"] = sys.modules["_socket"] = None
+            from agent_huddle import pairing
+            cases = json.load(sys.stdin)
+            for line in cases["lines"]:
+                parsed = pairing.parse_join_line(line)
+                if pairing.join_line(parsed.addresses, parsed.code, parsed.pin) != line:
+                    sys.exit("a line did not round-trip")
+            for text in cases["refused"]:
+                try:
+                    pairing.parse_address(text)
+                except ValueError:
+                    continue
+                sys.exit("an address was accepted")
+        """
+        source = str(Path(pairing.__file__).resolve().parents[1])
+        cases = json.dumps({"lines": [line for line, _, _ in LINES], "refused": REFUSED_ADDRESSES})
+        env = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT") if name in os.environ}
+        env.update(PYTHONPATH=source, PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+        run = subprocess.run([sys.executable, "-c", child], cwd=source, input=cases, env=env, capture_output=True,
+                             text=True, timeout=60)
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
 
 
 if __name__ == "__main__":
