@@ -167,6 +167,8 @@ def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_projec
     if expected_project is not None and saved.record["project"] != expected_project:
         raise ValueError("Workspace project differs from the saved pairing. No credential sent.")
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload else b"{}"
+    if len(body) > MAX_FRAME:
+        raise ValueError("Request body exceeds 512 KiB. No credential sent.")
     context = tlspin.pinned_context(saved.peer_der)
     for address in saved.record["addresses"]:
         host, port = pairing.parse_address(address)
@@ -220,12 +222,13 @@ def _checked_join(response, record, *, role: str, key: str, channel: str | None,
         status = reply.get("status")
         selection = reply.get("selection")
         if (not isinstance(status, str) or status not in _JOIN_STATUSES
-                or not isinstance(selection, str) or selection not in _JOIN_SELECTIONS):
+                or not isinstance(selection, str) or selection not in _JOIN_SELECTIONS
+                or (status == "already_joined") != (selection == "existing")):
             raise ValueError
         if selection == "takeover":
             expected_keys = _JOIN_FIELDS | {"previous_holder_idle_seconds"}
             idle = reply.get("previous_holder_idle_seconds")
-            if status != "joined" or type(idle) is not int or idle < 0:
+            if type(idle) is not int or idle < 0:
                 raise ValueError
         else:
             expected_keys = _JOIN_FIELDS

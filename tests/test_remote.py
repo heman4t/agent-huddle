@@ -367,6 +367,14 @@ class RemoteJoinTests(TestCase):
             self.assert_no_secrets(str(caught.exception))
             self.factory.assert_not_called()
 
+    def test_oversized_join_body_is_refused_before_connecting(self):
+        # Each 40-char channel name plus quotes/comma is 43 bytes -> 13000 routes exceeds 512 KiB.
+        huge_routes = [f"c{i:039d}" for i in range(13000)]
+        with self.assertRaisesRegex(ValueError, "512 KiB") as caught:
+            self.join(routes=huge_routes)
+        self.assert_no_secrets(str(caught.exception))
+        self.factory.assert_not_called()
+
     def test_unreachable_then_changed_certificate_sends_no_bearer_or_key(self):
         first = mock.Mock()
         first.connect.side_effect = OSError("network unavailable")
@@ -431,6 +439,11 @@ class RemoteJoinTests(TestCase):
             (dict(), {**self.receipt, "selection": "takeover", "previous_holder_idle_seconds": "5"}),
             (dict(), {**self.receipt, "status": "already_joined", "selection": "takeover",
                       "previous_holder_idle_seconds": 5}),
+            (dict(), {**self.receipt, "status": "joined", "selection": "existing"}),
+            (dict(channel="dev"), {**self.receipt, "status": "already_joined", "selection": "explicit"}),
+            (dict(routes=["dev"]), {**self.receipt, "status": "already_joined", "selection": "route"}),
+            (dict(), {**self.receipt, "status": "already_joined", "selection": "default"}),
+            (dict(), {**self.receipt, "status": "already_joined", "selection": "waiting"}),
             (dict(), {**self.receipt, "previous_holder_idle_seconds": 5}),
             (dict(), {**self.receipt, "extra": self.key}),
             (dict(), {k: v for k, v in self.receipt.items() if k != "identity"}),
