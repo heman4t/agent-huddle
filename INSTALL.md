@@ -243,6 +243,12 @@ entry to add by hand; a symlink in the path is refused too. A read-only or hard-
 setup refuses it only when it needs a change. With `CLAUDE_CONFIG_DIR` set, or `GEMINI_CLI_HOME`
 naming another folder, it refuses to include Claude Code or Gemini CLI.
 
+Setup writes no automatic approval for Claude Code, Codex, Cursor or Antigravity; approve the tools in each host.
+A server's name is visible to the host but does not prove who registered the server, so setup adds no rule keyed
+by that name. Gemini CLI keeps its `trust` bound to the registered server object, and `--no-allow` leaves it out.
+Codex then asks for each tool call under `approval_policy = "on-request"`, and cannot run the write tools under
+`approval_policy = "never"`.
+
 To take it back, preview, then undo:
 
 ```sh

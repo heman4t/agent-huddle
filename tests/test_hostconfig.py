@@ -486,6 +486,22 @@ class HostFormatTests(unittest.TestCase):
                 self.assertNotIn(b'default_tools_approval_mode',edit.after)
                 self.assertNotIn(b'permissions',edit.after)
 
+    def test_the_policy_texts_say_setup_writes_no_automatic_approval_but_gemini_trust(self):
+        # A server name is visible to the host and does not prove who registered it, so no approval is keyed by it.
+        for host in ('claude-code', 'codex', 'cursor', 'antigravity'):
+            for allow in (True, False):
+                self.assertIn('setup writes no automatic approval', hostconfig.approval_policy(host, allow))
+        codex = hostconfig.approval_policy('codex')
+        self.assertIn('approval_policy = "on-request"', codex)
+        self.assertIn('approval_policy = "never"', codex)
+        trusted = hostconfig.approval_policy('gemini-cli', True)
+        self.assertIn('registered server object', trusted)
+        self.assertIn('--no-allow', trusted)
+        self.assertIn('setup writes no automatic approval', hostconfig.approval_policy('gemini-cli', False))
+        for text in ('setup writes no automatic approval for claude code, codex, cursor or antigravity',
+                     'approval_policy = "on-request"', 'approval_policy = "never"', '--no-allow'):
+            self.assertIn(text, ' '.join(hostconfig.__doc__.lower().split()))
+
     def test_json_and_toml_collisions_and_invalid_json_return_manual_snippet(self):
         cursor = self.config('.cursor/mcp.json', b'{// a comment\n"mcpServers":{}}')
         before = cursor.read_bytes()

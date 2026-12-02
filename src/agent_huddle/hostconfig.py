@@ -1,4 +1,10 @@
-"""Preview, verify and reverse the owner's user-scope MCP registrations."""
+"""Preview, verify and reverse the owner's user-scope MCP registrations.
+
+Setup writes no automatic approval for Claude Code, Codex, Cursor or Antigravity. A server's name is visible to the
+host but does not prove who registered the server, so no approval is keyed by it. Gemini CLI keeps its trust bound to
+the registered server object, and --no-allow leaves it out. Codex then asks for each tool call under
+approval_policy = "on-request", and cannot run the write tools under approval_policy = "never".
+"""
 from __future__ import annotations
 
 import asyncio
@@ -487,16 +493,16 @@ def approval_policy(name, allow=True):
     """Describe the policy of a planned or verified registration, independent of the host's own consent UI."""
     if name == "gemini-cli":
         if allow:
-            return ("gemini-cli: trust is scoped to the registered server object. A workspace server of the same "
-                    "name replaces that object in Gemini CLI's settings merge.")
-        return "gemini-cli: Gemini CLI handles tool consent. The registration omits the optional trust setting."
+            return ("gemini-cli: trust is bound to the registered server object; --no-allow leaves it out. A workspace "
+                    "server of the same name replaces that object in Gemini CLI's settings merge.")
+        return "gemini-cli: setup writes no automatic approval; Gemini CLI asks for tool consent itself."
     if name == "codex":
-        return ("codex: no automatic approval added. Project settings can inherit a server's approval for another "
-                "executable. Use the host approval prompt when available; write tools may be unavailable when "
-                "prompts are disabled.")
+        return ('codex: setup writes no automatic approval. Codex asks for each tool call under approval_policy = '
+                '"on-request", and cannot run the write tools under approval_policy = "never". Project settings can '
+                "inherit a server's approval for another executable.")
     if name in ("claude-code", "cursor", "antigravity"):
-        return (f"{name}: review tool requests in the host. Persistent rules keyed only by server name "
-                "can also authorize a project server with the same name.")
+        return (f"{name}: setup writes no automatic approval; approve the tools in the host. Persistent rules keyed "
+                "only by server name can also authorize a project server with the same name.")
     raise ValueError(f"unknown setup host: {name}")
 
 

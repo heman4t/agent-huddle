@@ -378,7 +378,10 @@ mailbox. The current directory is only read, for project registrations that woul
   tools or how the host approves them.
 - `--host` limits the run to `claude-code`, `codex`, `gemini-cli`, `cursor` or `antigravity`. The default is
   every host whose configuration, data folder or program is found.
-- `--no-allow` leaves out the one automatic approval setup can write: Gemini CLI's `trust` on the server entry.
+- `--no-allow` leaves out the one automatic approval setup can write: Gemini CLI's `trust`, bound to the
+  registered server object. Setup writes no automatic approval for Claude Code, Codex, Cursor or Antigravity.
+  Codex then asks for each tool call under `approval_policy = "on-request"`, and cannot run the write tools
+  under `approval_policy = "never"`.
 
 It prints one JSON line: `operation` (`plan`, `apply`, `undo` or `check`), `applied`, `ok` and the details.
 When `ok` is false (a host that cannot be registered, an undo that kept a file or found no receipt, a check that
