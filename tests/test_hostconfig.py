@@ -577,6 +577,20 @@ class SetupCheckTests(unittest.TestCase):
         self.assertEqual(result["shadows"], [])
         self.assertFalse(result["ok"])
 
+    def test_user_configs_are_not_project_shadows_when_the_walk_reaches_home(self):
+        (self.home / ".git").mkdir()  # A dotfiles repository makes the home directory the project root.
+        workspace = self.home / "notes"
+        workspace.mkdir()
+        cursor, codex = self.home / ".cursor/mcp.json", self.home / ".codex/config.toml"
+        for path in (cursor, codex):
+            path.parent.mkdir()
+        cursor.write_text(json.dumps({"mcpServers": {"agent-huddle": {"command": "registered"}}}))
+        codex.write_text('[mcp_servers."agent-huddle"]\ncommand="registered"\n')
+        names = ("cursor", "codex")
+        self.assertEqual(hostconfig.find_shadows(workspace, names, home=self.home, codex_home=codex.parent), [])
+        # Under another CODEX_HOME, ~/.codex/config.toml is a project file like any other.
+        self.assertEqual(hostconfig.find_shadows(workspace, names, home=self.home, codex_home=self.codex), [codex])
+
     def test_claude_local_scope_in_the_user_file_is_checked_for_shadows(self):
         # Claude Code keeps local-scope servers in ~/.claude.json under projects[<directory>]; they win.
         config = self.home / ".claude.json"

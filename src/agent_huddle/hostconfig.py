@@ -811,7 +811,7 @@ def _claude_local_scope(home, directories):
         return [], [f"{path} (Claude Code local scope)"]
 
 
-def _shadow_files(workspace, names, home):
+def _shadow_files(workspace, names, home, codex_home):
     workspace, cwd = workspace.resolve(strict=True), Path.cwd().resolve()
     start = cwd if cwd.is_relative_to(workspace) else workspace
     directories = [start, *start.parents]
@@ -821,6 +821,8 @@ def _shadow_files(workspace, names, home):
     if root is None:
         root = next((part for part in directories if (part / ".agent-huddle" / "team.json").is_file()), workspace)
     directories = directories[:directories.index(root) + 1]
+    user = {os.path.normcase(os.path.realpath(p)) for paths in _user_config_paths(home, codex_home).values()
+            for p in paths}
     shadowed, unexamined = [], []
     for directory in directories:
         for name in dict.fromkeys(names):
@@ -828,6 +830,8 @@ def _shadow_files(workspace, names, home):
             if not relative:
                 continue
             path = directory / relative
+            if os.path.normcase(os.path.realpath(path)) in user:
+                continue  # The walk reached the home directory, where this is the user's own config.
             try:
                 if path.parent != directory and path.parent.is_symlink():
                     raise ValueError("project config directory is a symlink")
@@ -842,10 +846,12 @@ def _shadow_files(workspace, names, home):
     return shadowed, unexamined
 
 
-def find_shadows(workspace: Path, names: tuple, *, home: Path | None = None) -> list:
+def find_shadows(workspace: Path, names: tuple, *, home: Path | None = None, codex_home: Path | None = None) -> list:
     """Project files and Claude Code local-scope entries with an agent-huddle registration. Fail closed when a
     file could not be inspected."""
-    found, uncertain = _shadow_files(workspace, names, Path.home() if home is None else Path(home))
+    home = Path.home() if home is None else Path(home)
+    codex_home = Path(codex_home or os.environ.get("CODEX_HOME") or home / ".codex")
+    found, uncertain = _shadow_files(workspace, names, home, codex_home)
     if uncertain:
         raise ValueError("cannot check project MCP configuration: " + ", ".join(map(str, uncertain)))
     return found
@@ -947,7 +953,7 @@ def _check_user_path(home, codex_home, name):
 
 def check_setup(home: Path, workspace: Path, python: Path, names: tuple, codex_home: Path) -> dict:
     """Read registrations and verify the actual huddle_info call through an exact owner-configured stdio command."""
-    found, uncertain = _shadow_files(workspace, names, home)
+    found, uncertain = _shadow_files(workspace, names, home, codex_home)
     rows = []
     for name in names:
         row = {"host": name, "verification_level": "none"}
@@ -1065,7 +1071,7 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
     files = read_receipt(state)["files"]
     found, elsewhere = _receipt_names(files, home, paths)
     owned = {target: files[name] for target, name in found.items()}
-    shadows, uncertain = _shadow_files(workspace, names, home)
+    shadows, uncertain = _shadow_files(workspace, names, home, codex_home)
     edits, notes = make_plan(home, python, names, codex_home, owned, allow=allow) if names else ([], [])
     notes.extend(map(_elsewhere_note, elsewhere))
     key_action, key_edit = _machine_key(key, owned.get(key), yes)
