@@ -51,6 +51,9 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
   holding a space (the workspace path, when a folder in it has one) and ends the launcher at once with status 0:
   the join failed, and the caller saw success and no receipt. Bind the workspace again to replace a 0.5.0
   launcher, as a rebind replaces the 0.3.0 and 0.4.0 ones; on other systems the launcher works as before.
+- Windows: a linked worktree whose `commondir` or `gitdir` back link spells `.git` another way, such as `.GIT`, is
+  refused as on other systems; git never writes that. Windows reports every name as the disk spells it, so the
+  check passed there.
 
 **Tests**
 

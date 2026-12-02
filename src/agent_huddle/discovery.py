@@ -147,13 +147,17 @@ def _follow(base: Path, raw: str) -> Path:
     return target
 
 
-def _names(path: Path, expected: Path) -> bool:
-    """Whether a followed pointer names expected: its last name exactly, in the same folder by identity.
+def _names(base: Path, raw: str, expected: Path) -> bool:
+    """Whether git's pointer raw, followed from base, names expected: its last name exactly, in the same folder by
+    identity.
 
     A case-insensitive disk opens one folder under many spellings, so the folder's text cannot say it; the last name
-    is what git writes (.git), and another spelling of it is no record git made."""
+    is what git writes (.git), and another spelling of it is no record git made. That name is read from the pointer,
+    as realpath() on Windows spells it as the disk does."""
+    path = _follow(base, raw)
     try:
-        return path.name == expected.name and os.path.samestat(os.stat(path.parent), os.stat(expected.parent))
+        return (Path(os.path.normpath(base / raw)).name == expected.name
+                and os.path.samestat(os.stat(path.parent), os.stat(expected.parent)))
     except (FileNotFoundError, NotADirectoryError):  # a folder that is not there is not expected's
         return False
 
@@ -224,10 +228,10 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
             raise ProtocolError(f"{entry} is not <main>/.git/worktrees/<name>, such as a submodule's")
         main = _owned(common.parent, "main checkout")
         _owned(entry, "worktree entry")
-        if not _names(_follow(entry, _line(entry / "commondir", "commondir")), common):
+        if not _names(entry, _line(entry / "commondir", "commondir"), common):
             raise ProtocolError(f"commondir does not name {common}")
         _not_bare(common)  # a bare repository stored at <dir>/.git has no main checkout at <dir>
-        if not _names(_follow(entry, _line(entry / "gitdir", "gitdir backlink")), git):
+        if not _names(entry, _line(entry / "gitdir", "gitdir backlink"), git):
             raise ProtocolError(f"gitdir backlink does not name {git}")
     except (OSError, ValueError) as error:
         raise ProtocolError(f"invalid linked worktree binding at {root}: {error}") from error
