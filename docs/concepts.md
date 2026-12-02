@@ -195,8 +195,9 @@ the recipient read it; once running, the work is the recipient's to finish or fa
 failed message cannot be withdrawn. Only the sender can withdraw, with its seat's session, and doing it again is
 harmless. A withdrawn message leaves the recipient's inbox, `notices`, `watch` and the `open` count of
 `channels`. `show` still reads it, with the state `withdrawn`. It can no longer be acknowledged, nor completed
-by a reply. A withdrawn reply completes nothing either: retried with `--complete`, it is refused while the
-message it answers is still open, since its recipient never sees it; send the answer under a new ID. The
+by a reply. A withdrawn reply completes nothing either: retried with `--complete`, it is refused, also once
+the message it answers is completed, since its recipient never sees it; while that message is open, send the
+answer under a new ID. The
 history records who withdrew it and when, beside the acknowledgements. When a reply completes another message,
 the mailbox records the reply's ID and refuses to withdraw that reply. Other pending replies can still be
 withdrawn.

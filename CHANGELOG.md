@@ -83,8 +83,8 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   `watch`, the `open` count of `channels` and the MCP `huddle_inbox` and `huddle_wait`; `show` and `huddle_read`
   report it as withdrawn, and `ack` and `send --reply-to ID --complete` refuse it. Its body is retired 24 hours
   after the withdrawal, and a retry of its send says it was withdrawn. A withdrawn reply completes nothing: a
-  retry of it with `--complete` is refused while the message it answers is still open, since the requester never
-  sees it. The reply that completed a message cannot be withdrawn (`cannot withdraw: this reply completed the
+  retry of it with `--complete` is refused, also once the message it answers is completed, since the requester
+  never sees it. The reply that completed a message cannot be withdrawn (`cannot withdraw: this reply completed the
   message it answers`), so a completed request keeps its answer.
   `capabilities` lists `withdraw` among the commands that need a seat's session.
 - The project skill and the user-level skill say how to send: `--kind note`, `request` or `handoff` (the

@@ -81,8 +81,9 @@ agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id I
   If the original is already completed or failed, or expired before it was started, the command is refused
   and nothing is sent. Expired work that was already running may still be completed, as with `ack`. A retry
   of the same reply with `--complete` returns the stored reply and completes the original if it is still
-  open; if it cannot, the error says the reply was already stored. A withdrawn reply never completes an open
-  original, as its recipient never sees it: send the answer under a new ID. A note goes straight to completed
+  open; if it cannot, the error says the reply was already stored. A withdrawn reply never completes the
+  original, as its recipient never sees it: a retry of it with `--complete` is refused, also once the original
+  is completed. While the original is open, send the answer under a new ID. A note goes straight to completed
   in one step, as `ack` allows, so its expiry does not stop it.
 - `--ttl SECONDS` is the lifetime, more than 0 and at most 86,400, the default.
 - `--kind` says what the recipient owes ([concepts.md](concepts.md#message-kinds)): a `note` asks nothing, a
