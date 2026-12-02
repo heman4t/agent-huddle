@@ -219,6 +219,33 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn("identity_problem", self.call(cursor, "huddle_info"))
         self.assertEqual(self.call(cursor, "huddle_join")["identity"], "cursor-build")
 
+    def test_a_chat_stays_with_the_first_project_it_looked_at_before_it_joins(self):
+        # Found by Codex: info and channels each used a throwaway pin, so a chat saw one project, then another.
+        other, unbound = self.top / "other-repo", self.top / "unbound"
+        other.mkdir()
+        unbound.mkdir()
+        create_configuration(self.top / "other-mail", "other", ["codex", "cursor"])
+        Mailbox(self.top / "other-mail", load_configuration(self.top / "other-mail")).close()
+        bind(other, self.top / "other-mail", "other", "build", {})
+        adapter = self.adapter(cwd="")  # the host names no folder, so the model's path counts
+        first, second = {"threadId": "thread-a"}, {"threadId": "thread-b"}
+        self.assertIn("problem", self.call(adapter, "huddle_info", {"workspace": str(unbound)}, first))  # pins nothing
+        self.assertEqual(self.call(adapter, "huddle_info", {"workspace": str(self.workspace)}, first)["project"], "demo")
+        moved = self.call(adapter, "huddle_info", {"workspace": str(other)}, first)
+        self.assertIsNone(moved["project"])
+        self.assertIn("stays with its first project, demo", moved["problem"])
+        self.assertIn("stays with its first project, demo",
+                      self.failure(adapter, "huddle_channels", {"workspace": str(other)}, first))
+        self.assertEqual(self.call(adapter, "huddle_channels", {"workspace": str(self.workspace)}, first)["project"],
+                         "demo")
+        self.assertEqual(self.call(adapter, "huddle_info", {"workspace": str(other)}, second)["project"], "other")
+        self.assertFalse(self.key_file.parent.exists(), "a look created the machine key")
+        self.assertIn("stays with its first project, demo",
+                      self.failure(adapter, "huddle_join", {"workspace": str(other)}, first))
+        self.assertEqual(self.call(adapter, "huddle_join", {"workspace": str(self.workspace)}, first)["project"], "demo")
+        self.assertIn("stays with its first project, other",
+                      self.failure(adapter, "huddle_join", {"workspace": str(self.workspace)}, second))
+
     def test_two_threads_in_one_adapter_hold_two_seats(self):
         adapter = self.adapter()
         self.assertEqual(self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})["identity"], "codex-build")

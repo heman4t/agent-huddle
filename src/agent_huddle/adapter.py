@@ -41,7 +41,7 @@ import time
 
 from . import __version__
 from .channels import ProtocolError, channel_seats, roster
-from .chatseat import ChatSeat, load_machine_key, machine_key_path
+from .chatseat import ChatKey, ChatSeat, load_machine_key, machine_key_path
 from .cli import RETENTION_SECONDS, TRANSITIONS, json_line, load_configuration, upgrade, validate_id
 from .diagnostics import _schema
 from .foundation import NOTICE, brief_directory, foundation, routed, team_foundation
@@ -144,7 +144,6 @@ class _Seat:
 
 @dataclass
 class _Chat:
-    pin: WorkspacePin
     seat: _Seat | None = None
 
 
@@ -162,7 +161,9 @@ class Adapter:
         self._lock = threading.Lock()  # guards the tables below; never held while waiting on the mailbox
         self._closing = threading.Event()
         self._keys: ChatSeat | None = None
+        self._lookup: ChatSeat | None = None  # names a chat for this process alone, with a key of its own
         self._chats: dict[str, _Chat] = {}
+        self._pins: dict[str, WorkspacePin] = {}  # by the chat's lookup key, so a look before the join counts too
         # lease file -> (the holding chat's key, its lease, or None while it waits for a quiet holder to free it)
         self._leases: dict[Path, tuple[str, Lease | None]] = {}
 
@@ -181,14 +182,28 @@ class Adapter:
                 self._keys = ChatSeat(host=self.host, machine_key=load_machine_key(path), environ=self._environ)
             return self._keys
 
+    def _lookup_key(self, meta: dict) -> ChatKey:
+        """The chat's key under a random key made with the process, never the machine key: a look creates nothing."""
+        with self._lock:
+            if self._lookup is None:
+                self._lookup = ChatSeat(host=self.host, machine_key=secrets.token_bytes(32), environ=self._environ)
+            lookup = self._lookup
+        return lookup.resolve(meta)
+
     def _known(self, meta: dict) -> tuple[str, _Chat | None]:
         """The chat's identity_source and its state, without writing anything."""
         keys = self._chat_keys(create=False)
-        if keys is None:  # no machine key, so no chat here has joined; any key tells where the chat's ID comes from
-            keys = ChatSeat(host=self.host, machine_key=secrets.token_bytes(32), environ=self._environ)
-            return keys.resolve(meta).source, None
+        if keys is None:  # no machine key, so no chat here has joined
+            return self._lookup_key(meta).source, None
         key = keys.resolve(meta)
         return key.source, self._chats.get(key.key)
+
+    def _pin(self, meta: dict) -> WorkspacePin:
+        """The chat's workspace pin for the life of the process. Its first look that finds a project pins it, whether
+        huddle_info, huddle_channels or huddle_join, so a chat sees one project before it joins and joins that one."""
+        key = self._lookup_key(meta).key
+        with self._lock:
+            return self._pins.setdefault(key, WorkspacePin())
 
     def _writing(self, meta: dict) -> None:
         """Refuse a write call that Codex sent without the chat's thread ID."""
@@ -300,8 +315,8 @@ class Adapter:
                   "peer_connection_verified": False}
         if self.host == "codex" and source != "thread_meta":
             result["identity_problem"] = UNTHREADED
-        try:  # a chat that has not joined gets a pin of its own for this look only
-            place = self._place(WorkspacePin() if chat is None else chat.pin, workspace)
+        try:
+            place = self._place(self._pin(meta), workspace)
             registration = place["registration"]
             result.update(project=place["project"], workspace=place["workspace"],
                           workspace_source=place["workspace_source"])
@@ -320,8 +335,8 @@ class Adapter:
         with self._lock:
             if self._closing.is_set():
                 raise ProtocolError("this adapter is shutting down")
-            chat = self._chats.setdefault(key.key, _Chat(WorkspacePin()))
-        place = self._place(chat.pin, given["workspace"])
+            chat = self._chats.setdefault(key.key, _Chat())
+        place = self._place(self._pin(meta), given["workspace"])
         registration = place["registration"]
         root = Path(os.path.realpath(registration["root"]))
 
@@ -511,7 +526,7 @@ class Adapter:
         workspace = _take(arguments, {"workspace": (str, None)})["workspace"]
         chat = self._known(meta)[1]
         seat = None if chat is None else self._active(chat)
-        place = self._place(WorkspacePin() if chat is None else chat.pin, workspace)
+        place = self._place(self._pin(meta), workspace)
         registration = place["registration"]
         root, project = Path(os.path.realpath(registration["root"])), registration["project"]
         routes = load_configuration(root)
