@@ -3,10 +3,13 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 import hashlib
+import hmac
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import stat
@@ -24,6 +27,21 @@ _BUSY_SECONDS = 1.0
 _MAX_INVITES = 64
 _ID_BYTES = 16
 _SECRET_BYTES = 32
+MACHINE_ID = re.compile(r"[0-9a-f]{32}")
+CREDENTIAL = re.compile(r"ah1_([0-9a-f]{32})_([0-9a-f]{64})")
+_AUTH_REFUSED = "machine authentication refused"
+
+
+def _peer_address(value):
+    if not isinstance(value, str):
+        raise ValueError("the transport peer must be a numeric IP address")
+    try:
+        peer = ipaddress.ip_address(value)
+    except ValueError:
+        raise ValueError("the transport peer must be a numeric IP address") from None
+    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped is not None:
+        return peer.ipv4_mapped
+    return peer
 
 
 def _private(path: Path, *, directory=False):
@@ -49,6 +67,8 @@ def _repo_id(value: str) -> str:
         raise ValueError("invalid repository id")
     if any(part in ("", ".", "..") for part in path.split("/")):
         raise ValueError("invalid repository id")
+    if "%" in authority:
+        raise ValueError("invalid repository id")
     if authority.count(":") > 1:
         # workspace.normal_origin strips URI brackets. Keep that identity verbatim, including any nondefault port.
         try:
@@ -56,7 +76,8 @@ def _repo_id(value: str) -> str:
         except ValueError:
             host, _, port = authority.rpartition(":")
             ipaddress.IPv6Address(host)
-            if not (port.isascii() and port.isdecimal() and len(port) <= 5 and 0 < int(port) <= 65535):
+            if not (port.isascii() and port.isdecimal() and not port.startswith("0") and len(port) <= 5
+                    and int(port) <= 65535):
                 raise ValueError("invalid repository id") from None
         if authority.lower() != authority:
             raise ValueError("invalid repository id")
@@ -139,15 +160,14 @@ class PairingStore:
             pass
         else:
             os.close(fd)
-        with self._connection(initializing=True) as db:
+        with self._connection(initializing=True, operator=True) as db:
             application_id, = db.execute("PRAGMA application_id").fetchone()
             if application_id == _APPLICATION_ID:
-                if db.execute("PRAGMA user_version").fetchone()[0] != 1:
-                    raise ValueError("unsupported pairing store version")
                 if db.execute("SELECT hub_id FROM hub WHERE singleton=1").fetchone() is None:
                     raise WireError(500, "pairing store failure")
-                db.execute("SELECT invite_key, expires, name, grant_json, from_cidr FROM invites LIMIT 0")
-                db.execute("SELECT machine_id, name, project, secret_hash, grant_json, from_cidr FROM machines LIMIT 0")
+                db.execute("SELECT invite_key, expires, name, grant_json, from_cidr, grant_expires_at FROM invites LIMIT 0")
+                db.execute("SELECT machine_id, name, project, secret_hash, grant_json, from_cidr, grant_expires_at "
+                           "FROM machines LIMIT 0")
                 return
             if (application_id or db.execute("PRAGMA user_version").fetchone()[0]
                     or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()):
@@ -155,14 +175,15 @@ class PairingStore:
             db.execute("CREATE TABLE hub(singleton INTEGER PRIMARY KEY CHECK(singleton=1), hub_id TEXT NOT NULL)")
             db.execute("INSERT INTO hub VALUES(1, ?)", (secrets.token_hex(_ID_BYTES),))
             db.execute("CREATE TABLE invites(invite_key BLOB PRIMARY KEY NOT NULL, expires REAL NOT NULL, "
-                       "name TEXT NOT NULL, grant_json TEXT NOT NULL, from_cidr TEXT)")
+                       "name TEXT NOT NULL, grant_json TEXT NOT NULL, from_cidr TEXT, grant_expires_at REAL)")
             db.execute("CREATE TABLE machines(machine_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, "
-                       "project TEXT NOT NULL, secret_hash BLOB NOT NULL, grant_json TEXT NOT NULL, from_cidr TEXT)")
+                       "project TEXT NOT NULL, secret_hash BLOB NOT NULL, grant_json TEXT NOT NULL, from_cidr TEXT, "
+                       "grant_expires_at REAL)")
             db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
-            db.execute("PRAGMA user_version=1")
+            db.execute("PRAGMA user_version=2")
 
     @contextmanager
-    def _connection(self, *, initializing=False, read_only=False):
+    def _connection(self, *, initializing=False, read_only=False, operator=False):
         try:
             self._files()
             mode = "ro" if read_only else "rw"
@@ -174,8 +195,16 @@ class PairingStore:
                     db.execute("PRAGMA synchronous=FULL")
                 with db:
                     db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
-                    if not initializing and (db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID
-                                             or db.execute("PRAGMA user_version").fetchone()[0] != 1):
+                    if db.execute("PRAGMA application_id").fetchone()[0] == _APPLICATION_ID:
+                        version, = db.execute("PRAGMA user_version").fetchone()
+                        if version not in (1, 2):
+                            raise ValueError("unsupported pairing store version")
+                        if version == 1 and not read_only:
+                            # Existing grants have no expiry. Migrate both tables under the same write lock.
+                            db.execute("ALTER TABLE invites ADD COLUMN grant_expires_at REAL")
+                            db.execute("ALTER TABLE machines ADD COLUMN grant_expires_at REAL")
+                            db.execute("PRAGMA user_version=2")
+                    elif not initializing:
                         raise ValueError("unrecognized pairing store")
                     yield db
         except WireError:
@@ -187,10 +216,12 @@ class PairingStore:
                 raise WireError(503, "pairing store busy") from None
             raise WireError(500, "pairing store failure") from None
         except (OSError, ValueError):
+            if operator:
+                raise
             raise WireError(500, "pairing store failure") from None
 
     def create_invite(self, *, name, project, roles, channels, aliases, default_channel, repo_ids,
-                      send_allowed, addresses, from_cidr=None, ttl=600) -> str:
+                      send_allowed, addresses, from_cidr=None, ttl=600, grant_expires_at=None) -> str:
         """Return a single-use code for the grant. ttl limits redemption of the invite, not the paired machine."""
         if not isinstance(name, str) or not ID_PATTERN.fullmatch(name):
             raise ValueError("invalid machine name")
@@ -207,6 +238,15 @@ class PairingStore:
                 raise ValueError("from_cidr must be an IP network") from None
         if type(ttl) not in (int, float) or not 0 < ttl <= 600:
             raise ValueError("an invite lasts more than zero and at most 600 seconds")
+        if grant_expires_at is not None:
+            if type(grant_expires_at) not in (int, float):
+                raise ValueError("grant_expires_at must be a finite future timestamp")
+            try:
+                grant_expires_at = float(grant_expires_at)
+            except OverflowError:
+                raise ValueError("grant_expires_at must be a finite future timestamp") from None
+            if not math.isfinite(grant_expires_at):
+                raise ValueError("grant_expires_at must be a finite future timestamp")
         # These four values have fixed ASCII widths; reject an invite whose complete 200 reply a client cannot read.
         mid = "0" * (2 * _ID_BYTES)
         sample = dict(fields, hub_id=mid, machine_id=mid, credential=f"ah1_{mid}_" + "0" * (2 * _SECRET_BYTES),
@@ -214,43 +254,44 @@ class PairingStore:
         if len(json.dumps(sample, separators=(",", ":"))) > MAX_FRAME:
             raise ValueError("pairing reply exceeds 512 KiB")
         grant = json.dumps(fields, separators=(",", ":"))
-        with self._connection() as db:
+        with self._connection(operator=True) as db:
             now = time.time()
-            db.execute("DELETE FROM invites WHERE expires <= ?", (now,))
+            db.execute("DELETE FROM invites WHERE expires <= ? OR grant_expires_at <= ?", (now, now))
+            if grant_expires_at is not None and grant_expires_at <= now:
+                raise ValueError("grant_expires_at must be a finite future timestamp")
             if db.execute("SELECT count(*) FROM invites").fetchone()[0] < _MAX_INVITES:
                 code = pairing.new_code()
-                db.execute("INSERT INTO invites VALUES(?, ?, ?, ?, ?)",
-                           (pairing.invite_key(code), now + ttl, name, grant, from_cidr))
+                expires = now + ttl
+                db.execute("INSERT INTO invites VALUES(?, ?, ?, ?, ?, ?)",
+                           (pairing.invite_key(code), expires, name, grant, from_cidr, grant_expires_at))
                 return pairing.grouped(code)
         raise ValueError("the hub already has 64 live invites")
 
     def redeem(self, *, peer_ip: str, fingerprint: bytes, nonce: bytes, proof: bytes) -> dict:
         """Redeem exactly one matching live invite for the peer observed on the pairing connection."""
-        if not isinstance(peer_ip, str):
-            raise ValueError("the transport peer must be a numeric IP address")
-        try:
-            peer = ipaddress.ip_address(peer_ip)
-        except ValueError:
-            raise ValueError("the transport peer must be a numeric IP address") from None
+        peer = _peer_address(peer_ip)
+        if any(type(value) is not bytes or len(value) != pairing.SIZE for value in (fingerprint, nonce, proof)):
+            raise ValueError("pairing requires a 32-byte fingerprint, nonce and proof")
         with self._connection() as db:
             now = time.time()  # expiry is decided after acquiring the write lock
-            db.execute("DELETE FROM invites WHERE expires <= ?", (now,))
+            db.execute("DELETE FROM invites WHERE expires <= ? OR grant_expires_at <= ?", (now, now))
             matches = []
-            for key, name, grant, cidr in db.execute("SELECT invite_key, name, grant_json, from_cidr FROM invites"):
+            for key, name, grant, cidr, expiry in db.execute(
+                    "SELECT invite_key, name, grant_json, from_cidr, grant_expires_at FROM invites"):
                 expected = pairing.client_proof(key, fingerprint, nonce)
                 if pairing.proof_matches(expected, proof) and (cidr is None or peer in ipaddress.ip_network(cidr)):
-                    matches.append((key, name, grant, cidr))
+                    matches.append((key, name, grant, cidr, expiry))
             if len(matches) == 1:
-                key, name, grant, cidr = matches[0]
+                key, name, grant, cidr, expiry = matches[0]
                 if db.execute("DELETE FROM invites WHERE invite_key=?", (key,)).rowcount != 1:
                     raise WireError(500, "pairing store failure")
                 machine = secrets.token_hex(_ID_BYTES)
                 secret = secrets.token_hex(_SECRET_BYTES)
                 credential = f"ah1_{machine}_{secret}"
                 fields = json.loads(grant)
-                db.execute("INSERT INTO machines VALUES(?,?,?,?,?,?)",
+                db.execute("INSERT INTO machines VALUES(?,?,?,?,?,?,?)",
                            (machine, name, fields["project"], hashlib.sha256(secret.encode("ascii")).digest(),
-                            grant, cidr))
+                            grant, cidr, expiry))
                 hub = db.execute("SELECT hub_id FROM hub WHERE singleton=1").fetchone()
                 if hub is None:
                     raise WireError(500, "pairing store failure")
@@ -258,6 +299,53 @@ class PairingStore:
                         "server_proof": pairing.server_proof(key, fingerprint, nonce, credential).hex()}
         # Ordinary refusals must commit the purge before they leave the transaction.
         raise WireError(401, "pairing refused")
+
+    def authenticate(self, credential, *, peer_ip) -> dict:
+        """Read the current grant in a single snapshot; subsequent operations must check authorization themselves."""
+        match = CREDENTIAL.fullmatch(credential) if isinstance(credential, str) else None
+        if match is None:
+            raise WireError(401, _AUTH_REFUSED)
+        try:
+            peer = _peer_address(peer_ip)
+        except ValueError:
+            raise WireError(401, _AUTH_REFUSED) from None
+        machine, secret = match.groups()
+        digest = hashlib.sha256(secret.encode("ascii")).digest()
+        with self._connection(read_only=True) as db:
+            # A reader of a v1 file must leave its bytes alone. Its grants always had unlimited lifetime.
+            expiry_column = "NULL" if db.execute("PRAGMA user_version").fetchone()[0] == 1 else "grant_expires_at"
+            row = db.execute(f"SELECT project, secret_hash, grant_json, from_cidr, {expiry_column} "
+                             "FROM machines WHERE machine_id=?", (machine,)).fetchone()
+            stored_hash = row[1] if row else bytes(32)
+            if not isinstance(stored_hash, bytes) or len(stored_hash) != len(digest):
+                raise WireError(500, "pairing store failure")
+            if not hmac.compare_digest(digest, stored_hash) or row is None:
+                raise WireError(401, _AUTH_REFUSED)
+            project, _, grant, cidr, expiry = row
+            if expiry is not None and (not isinstance(expiry, (int, float)) or not math.isfinite(expiry)):
+                raise WireError(500, "pairing store failure")
+            if ((cidr is not None and peer not in ipaddress.ip_network(cidr))
+                    or (expiry is not None and time.time() >= expiry)):
+                raise WireError(401, _AUTH_REFUSED)
+            try:
+                fields = grant_fields(**json.loads(grant))
+            except (TypeError, ValueError):
+                raise WireError(500, "pairing store failure") from None
+            hub = db.execute("SELECT hub_id FROM hub WHERE singleton=1").fetchone()
+            if (fields["project"] != project or hub is None or not isinstance(hub[0], str)
+                    or not MACHINE_ID.fullmatch(hub[0])):
+                raise WireError(500, "pairing store failure")
+            return {"hub_id": hub[0], "machine_id": machine, **fields}
+
+    def revoke(self, machine_id, *, project) -> dict:
+        """Remove only this project's machine. A repeated or unrelated request reports revoked=False."""
+        if not isinstance(project, str) or not ID_PATTERN.fullmatch(project):
+            raise ValueError("invalid project")
+        if not isinstance(machine_id, str) or not MACHINE_ID.fullmatch(machine_id):
+            raise ValueError("invalid machine id")
+        with self._connection(operator=True) as db:
+            changed = db.execute("DELETE FROM machines WHERE project=? AND machine_id=?", (project, machine_id)).rowcount
+        return {"project": project, "machine_id": machine_id, "revoked": changed == 1}
 
     def list_machines(self, *, project) -> list[dict]:
         """List this project's paired machines, without creating the store or selecting credential hashes."""
@@ -267,7 +355,7 @@ class PairingStore:
             self.path.lstat()
         except FileNotFoundError:
             return []
-        with self._connection(read_only=True) as db:
+        with self._connection(read_only=True, operator=True) as db:
             rows = db.execute("SELECT machine_id, name, project FROM machines WHERE project=? "
                               "ORDER BY name, machine_id", (project,))
             return [{"machine_id": mid, "name": name, "project": owner} for mid, name, owner in rows]

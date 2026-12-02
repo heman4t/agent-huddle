@@ -2,12 +2,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -226,3 +228,170 @@ class PairingStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.initialize()
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_authenticate_returns_only_the_persisted_public_grant_in_a_read_transaction(self):
+        reply, _ = self.redeem(self.invite(from_cidr="192.0.2.0/24"))
+        expected = {key: value for key, value in reply.items() if key not in ("credential", "server_proof")}
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            before = self.path.read_bytes()
+            principal = self.store.authenticate(reply["credential"], peer_ip="192.0.2.9")
+            self.assertEqual(principal, expected)
+            self.assertEqual(self.path.read_bytes(), before)
+        self.assertNotIn(reply["credential"], repr(principal))
+
+    def auth_refused(self, token, peer_ip="192.0.2.8"):
+        with self.assertRaises(WireError) as caught:
+            self.store.authenticate(token, peer_ip=peer_ip)
+        self.assertEqual(caught.exception.status, 401)
+        return str(caught.exception)
+
+    def test_wrong_secret_machine_source_and_revocation_give_the_same_public_error(self):
+        reply, _ = self.redeem(self.invite(from_cidr="192.0.2.0/24"))
+        token, mid = reply["credential"], reply["machine_id"]
+        unknown = "1" * 32 if mid != "1" * 32 else "2" * 32
+        other_secret = token[:-1] + ("1" if token[-1] != "1" else "2")
+        errors = [self.auth_refused(v) for v in (None, "", token + "\n", token.upper(), other_secret,
+                                                   token.replace(mid, unknown))]
+        errors.append(self.auth_refused(token, peer_ip="198.51.100.8"))
+        self.store.revoke(mid, project="demo")
+        errors.append(self.auth_refused(token))
+        self.assertEqual(len(set(errors)), 1)
+        self.assertNotIn(mid, errors[0])
+        self.assertNotIn(token, errors[0])
+
+    def test_revocation_is_project_scoped_repeatable_and_preserves_other_grants(self):
+        first, _ = self.redeem(self.invite())
+        second, _ = self.redeem(self.invite(project="other"))
+        mid = first["machine_id"]
+        wrong = self.store.revoke(mid, project="other")
+        self.assertEqual(wrong, {"project": "other", "machine_id": mid, "revoked": False})
+        self.assertEqual(self.store.authenticate(first["credential"], peer_ip="192.0.2.8")["project"], "demo")
+        for expected in (True, False):
+            self.assertEqual(self.store.revoke(mid, project="demo"),
+                             {"project": "demo", "machine_id": mid, "revoked": expected})
+        self.assertEqual(self.store.list_machines(project="demo"), [])
+        self.assertEqual(self.store.authenticate(second["credential"], peer_ip="192.0.2.8")["project"], "other")
+
+    def test_grant_expiry_and_invite_lifetime_are_independent(self):
+        with patch("agent_huddle.grants.time.time", return_value=100):
+            first, _ = self.redeem(self.invite(ttl=1, grant_expires_at=200))
+            short = self.invite(ttl=600, grant_expires_at=150)
+            with closing(sqlite3.connect(self.path)) as db:
+                self.assertEqual(db.execute("SELECT expires, grant_expires_at FROM invites WHERE invite_key=?",
+                                            (pairing.invite_key(short),)).fetchone(), (700, 150))
+            unlimited, _ = self.redeem(self.invite(ttl=1))
+        with patch("agent_huddle.grants.time.time", return_value=150):
+            self.assertEqual(self.store.authenticate(first["credential"], peer_ip="192.0.2.8")["project"], "demo")
+            self.refused(short)
+        with patch("agent_huddle.grants.time.time", return_value=200):
+            expired = self.auth_refused(first["credential"])
+            self.assertEqual(expired, self.auth_refused("wrong"))
+            self.assertEqual(self.store.authenticate(unlimited["credential"], peer_ip="192.0.2.8")["project"], "demo")
+            for bad in (True, 0, 200, float("inf"), float("nan"), 10**1000):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    self.invite(grant_expires_at=bad)
+
+    def test_authentication_fails_closed_if_the_persisted_project_and_grant_disagree(self):
+        reply, _ = self.redeem(self.invite())
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE machines SET project='other'")
+        with self.assertRaises(WireError) as caught:
+            self.store.authenticate(reply["credential"], peer_ip="192.0.2.8")
+        self.assertEqual(caught.exception.status, 500)
+        self.assertNotIn(reply["credential"], str(caught.exception))
+
+    def test_authentication_reports_corrupt_stored_values_without_echoing_them(self):
+        reply, _ = self.redeem(self.invite())
+        with closing(sqlite3.connect(self.path)) as db:
+            original_hash, = db.execute("SELECT secret_hash FROM machines").fetchone()
+        for invalid in ("UPDATE hub SET hub_id='fixture-corruption'",
+                        "UPDATE machines SET grant_expires_at='fixture-corruption'",
+                        "UPDATE machines SET secret_hash='fixture-corruption'"):
+            with self.subTest(invalid=invalid):
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute("UPDATE hub SET hub_id=?", (reply["hub_id"],))
+                    db.execute("UPDATE machines SET grant_expires_at=NULL, secret_hash=?", (original_hash,))
+                    db.execute(invalid)
+                with self.assertRaises(WireError) as caught:
+                    self.store.authenticate(reply["credential"], peer_ip="192.0.2.8")
+                self.assertEqual((caught.exception.status, str(caught.exception)), (500, "pairing store failure"))
+
+    def test_migrate_a_version_one_store_with_a_paired_machine_and_a_live_invite(self):
+        # Create the previous released file layout independently of the current initializer.
+        legacy = self.path.with_name("version1.sqlite3")
+        legacy.touch(mode=0o600)
+        hub, machine, secret = "a" * 32, "b" * 32, "c" * 64
+        credential = f"ah1_{machine}_{secret}"
+        code, grant = pairing.new_code(), json.dumps(self.grant)
+        with closing(sqlite3.connect(legacy)) as db, db:
+            db.executescript("""
+                CREATE TABLE hub(singleton INTEGER PRIMARY KEY CHECK(singleton=1), hub_id TEXT NOT NULL);
+                CREATE TABLE invites(invite_key BLOB PRIMARY KEY NOT NULL, expires REAL NOT NULL, name TEXT NOT NULL,
+                                     grant_json TEXT NOT NULL, from_cidr TEXT);
+                CREATE TABLE machines(machine_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, project TEXT NOT NULL,
+                                      secret_hash BLOB NOT NULL, grant_json TEXT NOT NULL, from_cidr TEXT);
+                PRAGMA user_version=1;
+            """)
+            db.execute("PRAGMA application_id=0x41484E31")
+            db.execute("INSERT INTO hub VALUES(1,?)", (hub,))
+            db.execute("INSERT INTO invites VALUES(?,?,?,?,?)",
+                       (pairing.invite_key(code), time.time() + 600, "next", grant, None))
+            db.execute("INSERT INTO machines VALUES(?,?,?,?,?,?)",
+                       (machine, "existing", "demo", hashlib.sha256(secret.encode()).digest(), grant, None))
+        self.store = PairingStore(legacy)
+        before = legacy.read_bytes()
+        self.assertEqual(self.store.authenticate(credential, peer_ip="192.0.2.8"), {**self.grant, "machine_id": machine,
+                                                                                   "hub_id": hub})
+        self.assertEqual(legacy.read_bytes(), before)  # A read never migrates or writes the hub.
+        self.store.initialize()
+        self.store.initialize()
+        self.assertEqual(self.store.authenticate(credential, peer_ip="192.0.2.8")["machine_id"], machine)
+        next_reply, _ = self.redeem(code)
+        self.assertEqual(next_reply["hub_id"], hub)
+        with closing(sqlite3.connect(legacy)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT count(*) FROM machines").fetchone(), (2,))
+
+    def test_operator_can_diagnose_bad_files_but_wire_reads_only_report_store_failure(self):
+        reply, _ = self.redeem(self.invite())
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA user_version=99")
+        with self.assertRaisesRegex(ValueError, "^unsupported pairing store version$"):
+            self.store.initialize()
+        with self.assertRaisesRegex(ValueError, "^unsupported pairing store version$"):
+            self.store.list_machines(project="demo")
+        with self.assertRaises(WireError) as wire:
+            self.store.authenticate(reply["credential"], peer_ip="192.0.2.8")
+        self.assertEqual((wire.exception.status, str(wire.exception)), (500, "pairing store failure"))
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA application_id=42")
+        with self.assertRaisesRegex(ValueError, "^expected an empty file or an existing pairing store$"):
+            self.store.initialize()
+        with self.assertRaisesRegex(ValueError, "^unrecognized pairing store$"):
+            self.store.list_machines(project="demo")
+        if os.name != "nt":
+            self.path.chmod(0o644)
+            message = "^the pairing store requires a private directory and private regular files$"
+            with self.assertRaisesRegex(ValueError, message):
+                self.store.list_machines(project="demo")
+
+    def test_repository_ids_refuse_scoped_ipv6_and_noncanonical_unambiguous_ports(self):
+        from agent_huddle.grants import grant_fields
+        for value in ("fd00::1%en0/Team/Repo", "fd00::1:00080/Team/Repo"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                grant_fields(**{**self.grant, "repo_ids": [value]})
+        literal = "fd00:0000:0000:0000:0000:0000:0000:0001/Team/Repo"
+        self.assertEqual(grant_fields(**{**self.grant, "repo_ids": [literal]})["repo_ids"], [literal])
+
+    def test_redeem_checks_all_trusted_proof_inputs_before_entering_the_database(self):
+        base = dict(peer_ip="192.0.2.8", fingerprint=self.fp, nonce=bytes(32), proof=bytes(32))
+        with patch.object(self.store, "_connection", side_effect=AssertionError("opened store")):
+            for field in ("fingerprint", "nonce", "proof"):
+                for value in (b"x" * 31, b"x" * 33, "x" * 32):
+                    with self.subTest(field=field, value_type=type(value)), self.assertRaises(ValueError):
+                        self.store.redeem(**{**base, field: value})
+
+    def test_ipv4_mapped_transport_uses_the_ipv4_grant_for_pairing_and_authentication(self):
+        reply, _ = self.redeem(self.invite(from_cidr="192.0.2.0/24"), "::ffff:192.0.2.8")
+        self.assertEqual(self.store.authenticate(reply["credential"], peer_ip="::ffff:192.0.2.8")["project"], "demo")
