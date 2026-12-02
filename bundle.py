@@ -17,7 +17,7 @@ examples/provider-mcp.json pyproject.toml bootstrap.py huddle.py bundle.py examp
 src/agent_huddle/__init__.py src/agent_huddle/__main__.py src/agent_huddle/cli.py src/agent_huddle/mcp_server.py src/agent_huddle/channels.py src/agent_huddle/discovery.py src/agent_huddle/team.py src/agent_huddle/diagnostics.py src/agent_huddle/snapshot.py src/agent_huddle/foundation.py src/agent_huddle/hosts.py src/agent_huddle/notice_state.py
 src/agent_huddle/mcp_stdio.py src/agent_huddle/hostconfig.py
 tests/test_bootstrap.py tests/test_huddle.py tests/test_configuration.py tests/test_channels.py tests/test_discovery.py tests/test_mcp_server.py tests/test_team.py tests/test_doctor.py tests/test_snapshot.py tests/test_foundation.py tests/test_hosts.py tests/test_notice_state.py tests/test_session_privacy.py tests/test_docs.py
-tests/test_mcp_stdio.py tests/test_hostconfig.py""".split()
+tests/test_mcp_stdio.py tests/test_hostconfig.py tests/test_setup_command.py""".split()
 
 
 def build(output: Path) -> None:

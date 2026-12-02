@@ -37,7 +37,7 @@ agent-huddle [--root ROOT] COMMAND ...
 
 `--root ROOT` is the mailbox directory, default `~/.agent-huddle`. It goes before the command.
 `team-info` and `team-join` refuse it (the binding names the mailbox), `team-bind` requires it, and
-`hosts` and `capabilities` open no mailbox. A mailbox root inside a symlink loop is one JSON error with
+`hosts`, `setup` and `capabilities` open no mailbox. A mailbox root inside a symlink loop is one JSON error with
 exit 2 on every Python.
 
 ### `agent-huddle init`
@@ -322,6 +322,43 @@ Installs the user-level skill where each agent host looks. `plan` (the default) 
 `claude-code`, `codex`, `gemini-cli`, `cursor`, `copilot-cli` or `antigravity`. It opens no mailbox and never
 touches settings or MCP files. Locations and rules:
 [hosts.md](hosts.md#the-skill-in-every-project-agent-huddle-hosts).
+
+### `agent-huddle setup`
+
+```text
+agent-huddle setup [--host NAME]... [--no-allow] [--yes]
+agent-huddle setup --undo [--yes]
+agent-huddle setup --check [--host NAME]...
+```
+
+Registers this installation's MCP adapter, `PYTHON -I -m agent_huddle mcp --host HOST`, in each agent host's
+user-level MCP configuration, once per machine. `PYTHON` is the interpreter that runs `setup`. It opens no
+mailbox. The current directory is only read, for project registrations that would override the user one.
+
+- Without `--yes` it prints the preview and writes nothing: for each host the file, the exact entry, the host
+  program's own registration command where one is used, and the file's SHA-256 before and after; then `notes`,
+  each host's approval `policy`, `shadows` (project files that also register `agent-huddle`), and the paths of
+  the machine key and the receipt.
+- `--yes` makes the same plan again and applies it. For Claude Code and Gemini CLI the host program's own
+  `mcp add` first runs in an empty scratch home, and its entry must equal the preview. Each existing file is
+  backed up byte for byte, and the receipt (SHA-256 hashes) is saved before any host file changes. It also
+  creates the private machine key if there is none. Running it again changes nothing.
+- `--undo` previews the reverse of the receipt; `--undo --yes` carries it out. A file still as setup left it
+  is restored from its backup, or removed if setup created it. From a file edited since, only the
+  `agent-huddle` entry is removed, and only while it is exactly the one setup wrote; otherwise the file is
+  kept and listed under `kept`. `--undo` takes no `--host`.
+- `--check` writes nothing. For each host it reads the user registration and, when it is this installation's
+  command, starts it and calls the read-only `huddle_info` tool once. It does not show that the host loads the
+  tools or how the host approves them.
+- `--host` limits the run to `claude-code`, `codex`, `gemini-cli`, `cursor` or `antigravity`. The default is
+  every host whose configuration, data folder or program is found.
+- `--no-allow` leaves out the one automatic approval setup can write: Gemini CLI's `trust` on the server entry.
+
+It prints one JSON line: `operation` (`plan`, `apply`, `undo` or `check`), `applied`, `ok` and the details.
+When `ok` is false (a host that cannot be registered, an undo that kept a changed file, a check that did not
+verify every host or found a project registration), the report is followed by an error line and exit 2. A
+refused combination or configuration is an error line and exit 2, with nothing written. Which files it may
+write, and which it never writes: [INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat).
 
 ### `bootstrap.py`
 

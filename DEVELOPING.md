@@ -18,6 +18,8 @@ built distributions.
 | `src/agent_huddle/hosts.py` | `hosts plan|install|uninstall` and the user-level skill text (`SKILL`). |
 | `src/agent_huddle/diagnostics.py`, `snapshot.py` | `doctor` and `backup`. |
 | `src/agent_huddle/mcp_server.py` | The optional MCP adapter. |
+| `src/agent_huddle/mcp_stdio.py` | MCP over stdio with the standard library only: the JSON-RPC wire, version negotiation and shutdown. The caller passes the tool table. |
+| `src/agent_huddle/hostconfig.py` | `setup`: the preview, apply, undo and check of the user-level MCP registrations, with the receipt, backups and machine key. |
 | `bootstrap.py` | Verified install, the workspace launcher (`LAUNCHER`) and the project skill (`BOUND_SKILL`). |
 
 The SQLite indexes are still named `bridge_*`, from the project's first name. Renaming them would change the
