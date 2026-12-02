@@ -436,9 +436,10 @@ Sources: [skills](https://cursor.com/docs/context/skills), [plugins](https://cur
   skills of one name is not documented.
 - **Plugin.** Copy `"$BUNDLE/plugins/agent-huddle"` to `~/.cursor/plugins/local/agent-huddle` and reload the
   window (not run here).
-- **MCP.** `agent-huddle setup` registers the adapter ([cursor.md](hosts/cursor.md)). For an operator's fixed
-  identity instead ([PROVIDERS.md](../PROVIDERS.md)), not beside it: no add command is documented, so add the
-  `agent-huddle` entry of `examples/provider-mcp.json` to `~/.cursor/mcp.json` yourself.
+- **MCP.** `agent-huddle setup` registers the adapter for the IDE ([cursor.md](hosts/cursor.md)). If you
+  choose a fixed operator identity instead, add the `agent-huddle` entry from `examples/provider-mcp.json`
+  to `~/.cursor/mcp.json`. The documented `grok mcp add` command configures the Grok Build Terminal UI.
+  [Fixed-identity setup](../PROVIDERS.md)
 - **Hook.** No recipe yet: Cursor's hooks page has not been checked.
 
 ### Copilot CLI

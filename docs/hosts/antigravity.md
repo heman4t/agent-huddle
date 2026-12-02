@@ -27,9 +27,10 @@ Read it, then apply it and check it:
 command `PYTHON -I -m agent_huddle mcp --host antigravity`, where `PYTHON` is the interpreter that ran `setup`.
 It backs up the file byte for byte and records a SHA-256 receipt, so `setup --undo --yes` takes it back.
 
-- Google's pages name two places for that file, `~/.gemini/config/mcp_config.json` and
-  `~/.gemini/antigravity/mcp_config.json`. Setup writes only when exactly one of them exists. Otherwise its
-  `notes` say the path is unknown: find it in Antigravity's MCP manager and add the entry there yourself.
+- Google documents `~/.gemini/config/mcp_config.json` as the global file. Huddle also checks
+  `~/.gemini/antigravity/mcp_config.json` for compatibility. Setup uses the file it finds when exactly one
+  exists. If both or neither exist, setup reports the unknown path in `notes`. Use Antigravity's MCP manager
+  to identify the active file and add the entry there. [Antigravity MCP](https://antigravity.google/docs/mcp)
 - It writes no approval, no Antigravity app setting and no Antigravity CLI permission list. Existing rules
   that name the server are reported in `notes`.
 - The preview lists under `shadows` a workspace `.agents/mcp_config.json` that also registers `agent-huddle`.
