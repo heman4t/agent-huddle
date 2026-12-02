@@ -483,3 +483,318 @@ class RemoteJoinTests(TestCase):
             self.join()
         self.assert_no_secrets(str(caught.exception))
         offline.request.assert_not_called()
+
+
+class RemoteMailTests(TestCase):
+    def setUp(self):
+        from agent_huddle import clientconf, tlspin
+        self.der = tlspin.certificate(bytes(range(32)))
+        self.hub = "a" * 32
+        self.machine = "b" * 32
+        self.other_machine = "c" * 32
+        self.credential = f"ah1_{self.machine}_" + "2" * 64
+        self.key = "m1-" + "A2B3C4D5E6F7G2H3I4J5K6L7M2"
+        self.send_receipt = {
+            "message_id": "msg-01",
+            "state": "queued",
+            "kind": "handoff",
+            "recipient": "reviewer-dev",
+            "recipient_seat": "held",
+            "created_at": 1000.0,
+            "updated_at": 1000.0,
+            "expires_at": 87400.0,
+        }
+        self.inbox_item = {
+            "message_id": "msg-01",
+            "sender": "builder-dev",
+            "state": "queued",
+            "kind": "request",
+            "created_at": 1000.0,
+            "expires_at": 87400.0,
+            "from_machine": self.other_machine,
+        }
+        self.inbox_reply = {"messages": [self.inbox_item], "has_more": False}
+        self.show_reply = {
+            "project": "demo",
+            "message_id": "msg-01",
+            "sender": "builder-dev",
+            "recipient": "reviewer-dev",
+            "reply_to": None,
+            "body": "hello from machine b",
+            "created_at": 1000.0,
+            "expires_at": 87400.0,
+            "state": "queued",
+            "updated_at": 1000.0,
+            "kind": "request",
+            "expired": False,
+            "from_machine": self.other_machine,
+        }
+        record = dict(hub_id=self.hub, machine_id=self.machine, project="demo", credential=self.credential,
+                      roles=["builder", "reviewer"], channels=None, aliases={}, default_channel=None,
+                      send_allowed=True, addresses=["one.example:8770", "two.example:8770"], repo_ids=[])
+        load = mock.patch.object(clientconf, "load_saved_pairing",
+                                 return_value=clientconf.SavedPairing(record=record, peer_der=self.der))
+        self.load = load.start()
+        self.addCleanup(load.stop)
+        self.conn = mock.Mock()
+        self.conn.sock.getpeercert.return_value = self.der
+        factory = mock.patch.object(remote, "HTTPSConnection", return_value=self.conn)
+        self.factory = factory.start()
+        self.addCleanup(factory.stop)
+
+    def assert_no_secrets(self, text):
+        self.assertNotIn(self.credential, text)
+        self.assertNotIn(self.key, text)
+
+    def send(self, **kwargs):
+        params = dict(key=self.key, sender="builder-dev", recipient="reviewer-dev",
+                      message_id="msg-01", body="hello", home="disposable unused home")
+        params.update(kwargs)
+        return remote.remote_send(self.hub, **params)
+
+    def inbox(self, **kwargs):
+        params = dict(key=self.key, agent="reviewer-dev", home="disposable unused home")
+        params.update(kwargs)
+        return remote.remote_inbox(self.hub, **params)
+
+    def show(self, **kwargs):
+        params = dict(key=self.key, agent="reviewer-dev", message_id="msg-01", home="disposable unused home")
+        params.update(kwargs)
+        return remote.remote_show(self.hub, **params)
+
+    def test_send_inbox_and_show_send_seat_key_header_only_after_pin_check(self):
+        # 1. remote_send minimal defaults (omits unset optional fields, sends "id" wire field)
+        def check_send(method, path, *, body, headers):
+            self.conn.connect.assert_called_once_with()
+            self.conn.sock.getpeercert.assert_called_once_with(binary_form=True)
+            self.assertEqual((method, path), ("POST", "/v1/send"))
+            self.assertEqual(json.loads(body), {"sender": "builder-dev", "recipient": "reviewer-dev",
+                                                "id": "msg-01", "body": "hello"})
+            self.assertEqual(headers["Authorization"], "Bearer " + self.credential)
+            self.assertEqual(headers["X-Huddle-Seat-Key"], self.key)
+            self.assertEqual(headers["X-Huddle-Protocol"], "1")
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertEqual(headers["Connection"], "close")
+
+        self.conn.request.side_effect = check_send
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(self.send_receipt).encode())
+        got_send = self.send()
+        self.assertEqual(got_send, self.send_receipt)
+        self.assert_no_secrets(repr(got_send))
+        self.assertEqual(self.conn.auto_open, 0)
+        self.assertEqual(self.factory.call_args.kwargs["context"].verify_mode, ssl.CERT_REQUIRED)
+        self.assertEqual(self.factory.call_args.kwargs["context"].minimum_version, ssl.TLSVersion.TLSv1_3)
+
+        # 2. remote_send with optional fields (reply_to, ttl, kind, complete)
+        self.conn.connect.reset_mock()
+        self.conn.sock.getpeercert.reset_mock()
+        self.conn.request.side_effect = None
+        note_receipt = {**self.send_receipt, "kind": "note"}
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(note_receipt).encode())
+        got_opt = self.send(reply_to="req-01", ttl=3600, kind="note", complete=True)
+        self.assertEqual(got_opt, note_receipt)
+        self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]), {
+            "sender": "builder-dev", "recipient": "reviewer-dev", "id": "msg-01", "body": "hello",
+            "reply_to": "req-01", "ttl": 3600, "kind": "note", "complete": True,
+        })
+
+        # 3. remote_inbox default and paged, with both remote and hub-local (None) from_machine
+        local_item = {**self.inbox_item, "message_id": "msg-02", "from_machine": None}
+        paged = {"messages": [self.inbox_item, local_item], "has_more": True}
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(paged).encode())
+        got_inbox = self.inbox()
+        self.assertEqual(got_inbox, paged)
+        self.assertEqual(self.conn.request.call_args.args, ("POST", "/v1/inbox"))
+        self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]), {"agent": "reviewer-dev"})
+        self.assertEqual(self.conn.request.call_args.kwargs["headers"]["X-Huddle-Seat-Key"], self.key)
+        self.assert_no_secrets(repr(got_inbox))
+
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(self.inbox_reply).encode())
+        self.inbox(limit=50, offset=1000000)
+        self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]),
+                         {"agent": "reviewer-dev", "limit": 50, "offset": 1000000})
+
+        # 4. remote_show with both remote machine ID and hub-local null from_machine
+        for origin in (self.other_machine, None):
+            reply = {**self.show_reply, "from_machine": origin}
+            self.conn.getresponse.side_effect = lambda r=reply: Reply(json.dumps(r).encode())
+            got_show = self.show()
+            self.assertEqual(got_show, reply)
+            self.assertEqual(self.conn.request.call_args.args, ("POST", "/v1/show"))
+            self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]),
+                             {"agent": "reviewer-dev", "id": "msg-01"})
+            self.assertEqual(self.conn.request.call_args.kwargs["headers"]["X-Huddle-Seat-Key"], self.key)
+            self.assert_no_secrets(repr(got_show))
+
+    def test_invalid_mail_inputs_send_nothing(self):
+        bad_sends = [
+            dict(key="bad"),
+            dict(sender=""),
+            dict(recipient="../x"),
+            dict(message_id=""),
+            dict(message_id=None),
+            dict(body="   "),
+            dict(body="a" * 65537),
+            dict(body=123),
+            dict(reply_to="../bad"),
+            dict(ttl=0),
+            dict(ttl=-1),
+            dict(ttl=86401),
+            dict(ttl=True),
+            dict(ttl=float("nan")),
+            dict(ttl=float("inf")),
+            dict(kind="bogus"),
+            dict(complete="yes"),
+            dict(complete=True),  # missing reply_to
+            dict(expected_project="other"),
+        ]
+        for kwargs in bad_sends:
+            with self.subTest(send=kwargs), self.assertRaises(ValueError) as caught:
+                self.send(**kwargs)
+            self.assert_no_secrets(str(caught.exception))
+            self.factory.assert_not_called()
+
+        bad_inboxes = [
+            dict(key="m1-short"),
+            dict(agent=""),
+            dict(limit=0),
+            dict(limit=51),
+            dict(limit=True),
+            dict(limit="20"),
+            dict(offset=-1),
+            dict(offset=1_000_001),
+            dict(offset=False),
+            dict(expected_project="other"),
+        ]
+        for kwargs in bad_inboxes:
+            with self.subTest(inbox=kwargs), self.assertRaises(ValueError) as caught:
+                self.inbox(**kwargs)
+            self.assert_no_secrets(str(caught.exception))
+            self.factory.assert_not_called()
+
+        bad_shows = [
+            dict(key="m1-" + "a" * 26),
+            dict(agent=""),
+            dict(message_id=""),
+            dict(message_id="../x"),
+            dict(expected_project="other"),
+        ]
+        for kwargs in bad_shows:
+            with self.subTest(show=kwargs), self.assertRaises(ValueError) as caught:
+                self.show(**kwargs)
+            self.assert_no_secrets(str(caught.exception))
+            self.factory.assert_not_called()
+
+    def test_mail_never_sends_before_pin_and_never_auto_retries_after_submit(self):
+        # Pin mismatch on second address after first fails connect -> no request sent
+        for name, call in (("send", self.send), ("inbox", self.inbox), ("show", self.show)):
+            first = mock.Mock()
+            first.connect.side_effect = OSError("down")
+            second = mock.Mock()
+            second.sock.getpeercert.return_value = b"wrong der"
+            self.factory.reset_mock()
+            self.factory.side_effect = [first, second]
+            with self.subTest(pin=name), self.assertRaisesRegex(ValueError, "certificate") as caught:
+                call()
+            first.request.assert_not_called()
+            second.request.assert_not_called()
+            self.assert_no_secrets(str(caught.exception))
+
+        # Post-submission transport failure -> no retry to second address, no secret in error or __context__
+        secret_err = f"{self.credential} {self.key}"
+        for name, call in (("send", self.send), ("inbox", self.inbox), ("show", self.show)):
+            first = mock.Mock()
+            first.sock.getpeercert.return_value = self.der
+            first.getresponse.side_effect = OSError(secret_err)
+            second = mock.Mock()
+            self.factory.reset_mock()
+            self.factory.side_effect = [first, second]
+            with self.subTest(no_retry=name), self.assertRaises(ValueError) as caught:
+                call()
+            self.assertEqual(self.factory.call_count, 1)
+            second.connect.assert_not_called()
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertIsNone(caught.exception.__context__)
+            self.assert_no_secrets(str(caught.exception))
+
+    def test_mail_http_errors_never_read_body_retry_or_leak_secrets(self):
+        secret_body = f"{self.credential} {self.key}".encode()
+        cases = [
+            ("send", self.send, (301, 400, 401, 403, 409, 413, 503)),
+            ("inbox", self.inbox, (301, 400, 401, 403, 503)),
+            ("show", self.show, (301, 400, 401, 403, 404, 503)),
+        ]
+        for name, call, codes in cases:
+            for code in codes:
+                response = Reply(secret_body, code)
+                self.factory.reset_mock()
+                self.conn.getresponse.side_effect = lambda r=response: r
+                with self.subTest(op=name, status=code), self.assertRaisesRegex(ValueError, str(code)) as caught:
+                    call()
+                response.read.assert_not_called()
+                self.assertEqual(self.factory.call_count, 1)
+                self.assert_no_secrets(str(caught.exception))
+
+    def test_malformed_or_mismatched_mail_replies_are_refused(self):
+        bad_send_replies = [
+            {**self.send_receipt, "message_id": "other"},
+            {**self.send_receipt, "recipient": "other-dev"},
+            {**self.send_receipt, "state": "bogus"},
+            {**self.send_receipt, "kind": "note"},  # default send expected handoff
+            {**self.send_receipt, "recipient_seat": "unknown"},
+            {**self.send_receipt, "created_at": True},
+            {**self.send_receipt, "expires_at": 500.0},
+            {**self.send_receipt, "updated_at": 500.0},
+            {**self.send_receipt, "extra": self.key},
+            {k: v for k, v in self.send_receipt.items() if k != "kind"},
+            ["not-a-dict"],
+        ]
+        for payload in bad_send_replies:
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            with self.subTest(send_reply=payload), self.assertRaises(ValueError) as caught:
+                self.send()
+            self.assert_no_secrets(str(caught.exception))
+
+        bad_inbox_replies = [
+            {"messages": [], "has_more": 0},
+            {"messages": "bad", "has_more": False},
+            {"messages": [{**self.inbox_item, "from_machine": "A" * 32}], "has_more": False},
+            {"messages": [{**self.inbox_item, "from_machine": "short"}], "has_more": False},
+            {"messages": [{**self.inbox_item, "state": "bogus"}], "has_more": False},
+            {"messages": [{**self.inbox_item, "kind": "bogus"}], "has_more": False},
+            {"messages": [{**self.inbox_item, "expires_at": 500.0}], "has_more": False},
+            {"messages": [{**self.inbox_item, "extra": 1}], "has_more": False},
+            {"messages": [self.inbox_item, self.inbox_item], "has_more": False},  # checked below with limit=1
+            {"messages": [], "has_more": False, "extra": self.credential},
+        ]
+        for i, payload in enumerate(bad_inbox_replies):
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            kwargs = {"limit": 1} if i == 8 else {}
+            with self.subTest(inbox_reply=i), self.assertRaises(ValueError) as caught:
+                self.inbox(**kwargs)
+            self.assert_no_secrets(str(caught.exception))
+
+        bad_show_replies = [
+            {**self.show_reply, "project": "other"},
+            {**self.show_reply, "message_id": "other"},
+            {**self.show_reply, "recipient": "other-dev"},
+            {**self.show_reply, "sender": "../bad"},
+            {**self.show_reply, "reply_to": "../bad"},
+            {**self.show_reply, "body": 123},
+            {**self.show_reply, "body": f"leaked {self.key}"},
+            {**self.show_reply, "body": f"leaked {self.credential}"},
+            {**self.show_reply, "expired": "false"},
+            {**self.show_reply, "from_machine": "Z" * 32},
+            {**self.show_reply, "from_machine": 123},
+            {**self.show_reply, "state": "bogus"},
+            {**self.show_reply, "kind": "bogus"},
+            {**self.show_reply, "expires_at": 500.0},
+            {**self.show_reply, "updated_at": 500.0},
+            {**self.show_reply, "extra": 1},
+            {k: v for k, v in self.show_reply.items() if k != "from_machine"},
+        ]
+        for payload in bad_show_replies:
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            with self.subTest(show_reply=payload), self.assertRaises(ValueError) as caught:
+                self.show()
+            self.assert_no_secrets(str(caught.exception))
