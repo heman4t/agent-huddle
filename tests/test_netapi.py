@@ -51,7 +51,9 @@ class WireSendTests(unittest.TestCase):
         receipt = self.send("sent-once")
         self.assertEqual(self.send("sent-once", ttl=86400), receipt)
         self.assertEqual(receipt, {"message_id": "sent-once", "state": "queued", "kind": "handoff",
-                                   "recipient": "reviewer-work", "recipient_seat": "held"})
+                                   "recipient": "reviewer-work", "recipient_seat": "held",
+                                   "created_at": first.created_at, "updated_at": first.updated_at,
+                                   "expires_at": first.expires_at})
         with _mail(self.seats["builder"], read_only=True) as box:
             self.assertEqual(box.get("demo", "sent-once"), first)
             self.assertEqual(box.db.execute("SELECT count(*) FROM messages").fetchone(), (1,))
@@ -138,6 +140,39 @@ class WireSendTests(unittest.TestCase):
             send_v1(raw, authorized_mail=failed_commit())
         with _mail(self.seats["builder"], read_only=True) as box:
             self.assertEqual(box.db.execute("SELECT count(*) FROM messages").fetchone(), (0,))
+
+    def test_retired_withdrawn_send_reports_its_outcome_only_for_matching_attributes(self):
+        self.send("retired", kind="request", ttl=60)
+        with self.authorized("builder") as (box, seat):
+            box.withdraw(seat.project, seat.identity, "retired", seat.session)
+            box.db.execute("UPDATE messages SET updated_at=updated_at-86401 WHERE message_id='retired'")
+            self.assertEqual(box.retire_finished(project=seat.project).retired_messages, 1)
+
+        same = self.refused(400, "retired", kind="request", ttl=60)
+        self.assertIn("withdrawn by its sender", same)
+        for changed in ({"kind": "note", "ttl": 60}, {"kind": "request", "ttl": 61}):
+            with self.subTest(changed=changed):
+                error = self.refused(400, "retired", **changed)
+                self.assertIn("id cannot be reused", error)
+                self.assertNotIn("withdrawn", error)
+        with _mail(self.seats["builder"], read_only=True) as box:
+            retired = box.get("demo", "retired")
+            self.assertEqual((retired.state, retired.body), ("withdrawn", ""))
+
+    def test_failed_completion_retry_reports_that_the_reply_was_already_stored(self):
+        self.send("ask", kind="request")
+        answer = {"role": "reviewer", "to": "builder", "reply_to": "ask"}
+        self.send("answer", **answer)
+        with self.authorized("reviewer") as (box, seat):
+            stored = box.get(seat.project, "answer")
+            box.ack(seat.project, seat.identity, "ask", "failed", seat.session)
+
+        error = self.refused(400, "answer", complete=True, **answer)
+        self.assertIn("already failed", error)
+        self.assertIn("already stored and is unchanged", error)
+        with _mail(self.seats["builder"], read_only=True) as box:
+            self.assertEqual(box.get("demo", "answer"), stored)
+            self.assertEqual(box.get("demo", "ask").state, "failed")
 
     def test_unavailable_reply_targets_are_indistinguishable(self):
         self.send("third-party", role="reader", to="reviewer", body="another seat's private text")

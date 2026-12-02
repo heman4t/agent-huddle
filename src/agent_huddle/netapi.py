@@ -88,4 +88,5 @@ def send_v1(raw_bytes: bytes, *, authorized_mail) -> dict:
                 raise WireError(409, "seat is no longer held") from None
             raise WireError(400, tool_text(error)) from None
     return {"message_id": message.message_id, "state": message.state, "kind": message.kind,
-            "recipient": message.recipient, "recipient_seat": holding}
+            "recipient": message.recipient, "recipient_seat": holding, "created_at": message.created_at,
+            "updated_at": message.updated_at, "expires_at": message.expires_at}

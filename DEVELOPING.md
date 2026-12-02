@@ -44,7 +44,9 @@ yields 413. If the mailbox finds the seat is no longer held, the call yields 409
 
 The caller supplies `authorized_mail`, a context manager that yields the mailbox and trusted seat in one
 write transaction. After commit, the receipt contains `message_id`, `state`, `kind`, `recipient` and
-`recipient_seat`. If the response is lost, delivery is unknown. Retry the same message with the same ID.
+`recipient_seat`, plus the stored `created_at`, `updated_at` and `expires_at` timestamps. A client can
+show the original expiry after a retry. If the response is lost, delivery is unknown. Retry the same
+message with the same ID.
 To compare lifetimes on retry, the mailbox checks `created_at + ttl` against the expiry stored in SQLite.
 Very close fractional lifetimes can round to the same timestamp.
 This library entry point installs no listener. Header negotiation, authentication, grants, immutable message
