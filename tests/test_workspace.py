@@ -152,6 +152,36 @@ class WorkspaceSelectionTests(WorkspaceFixtures):
                 self.assertEqual(pin.resolve(cwd=first)["project"], "first")
         self.assertEqual(self.pin().resolve(cwd=second)["project"], "second")
 
+    def bound(self, folder, mail):
+        checkout = self.checkout(folder)
+        bind(checkout, mail, "alpha", None, {})
+        return checkout
+
+    def test_two_mailboxes_with_one_project_name_are_two_places(self):
+        first = self.local("alpha")
+        other = self.base / "elsewhere"
+        other.mkdir(mode=0o700)
+        mail = other / "mail-alpha"
+        mail.mkdir(mode=0o700)
+        projects = {"alpha": ["codex", "claude"]}
+        (mail / "config.json").write_text(json.dumps({"version": 1, "projects": projects}), encoding="utf-8")
+        Mailbox(mail, {"alpha": frozenset(projects["alpha"])}).close()
+        pin = self.pin()
+        self.assertEqual(pin.resolve(cwd=first)["project"], "alpha")
+        with self.assertRaisesRegex(ValueError, "another project or mailbox"):
+            pin.resolve(cwd=self.bound("twin checkout", mail))
+
+    def test_one_mailbox_spelled_in_another_letter_case_is_the_same_place(self):
+        first = self.local("alpha")
+        spelled = self.base / "MAIL-ALPHA"
+        if not spelled.exists():
+            self.skipTest("one folder spelled two ways needs a case-insensitive file system")
+        again = self.bound("again checkout", spelled)
+        self.assertNotEqual(discover(again)["root"], discover(first)["root"])
+        pin = self.pin()
+        self.assertEqual(pin.resolve(cwd=first)["project"], "alpha")
+        self.assertEqual(pin.resolve(cwd=again)["project"], "alpha")
+
 
 class GitOriginTests(WorkspaceFixtures):
     def test_origin_is_read_from_the_common_config_without_running_git(self):
@@ -186,9 +216,17 @@ class GitOriginTests(WorkspaceFixtures):
     def test_remote_url_forms_of_one_repository_match(self):
         workspace = importlib.import_module("agent_huddle.workspace")
         same = ("https://git.example.invalid/team/alpha", "https://user@GIT.example.invalid/team/alpha.git/",
-                "ssh://git@git.example.invalid:2222/team/alpha.git", "git@git.example.invalid:team/alpha.git",
+                "https://git.example.invalid:443/team/alpha", "http://git.example.invalid:80/team/alpha",
+                "ssh://git@git.example.invalid:22/team/alpha.git", "ssh://git@git.example.invalid/team/alpha.git",
+                "git://git.example.invalid:9418/team/alpha", "git@git.example.invalid:team/alpha.git",
                 "git.example.invalid:team/alpha")
         self.assertEqual({workspace.normal_origin(url) for url in same}, {"git.example.invalid/team/alpha"})
+        # Another port is another server, which may hold another repository of the same path.
+        for url, port in (("ssh://git@git.example.invalid:2222/team/alpha.git", "2222"),
+                          ("https://GIT.example.invalid:8443/team/alpha", "8443"),
+                          ("ssh://git@git.example.invalid:443/team/alpha", "443")):
+            with self.subTest(url=url):
+                self.assertEqual(workspace.normal_origin(url), f"git.example.invalid:{port}/team/alpha")
         for local in ("/srv/git/alpha.git", "file:///srv/git/alpha.git", "../alpha", "C:/git/alpha", ""):
             with self.subTest(url=local):
                 self.assertIsNone(workspace.normal_origin(local))
