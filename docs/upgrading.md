@@ -31,7 +31,11 @@ a mailbox while they switch:
 
 1. Back up the mailbox, as [above](#before-any-upgrade).
 2. Take the steps of [0.4 to 0.5](#04-to-05) with the 0.6 ZIP, for every chat of the mailbox before any of them
-   uses it again. A chat still on 0.5 gets the error above until it switches.
+   uses it again. A chat still on 0.5 gets the error above until it switches. The bind replaces the launcher,
+   the project skill and its Claude Code copy that 0.5.0 wrote; the skill now says how to send each kind of
+   message. An edited project skill stops the run with `workspace binding collision`, and an edited Claude Code
+   copy is left as it is, with a `claude_skill_note`. If you installed the user-level skill, run `hosts install
+   --yes` again to update it.
 
 To go back, switch to the backup you made before upgrading ([rolling back](#rolling-back)); 0.5 cannot use the
 upgraded mailbox, and messages sent since the backup are not in it.
