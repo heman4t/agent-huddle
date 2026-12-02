@@ -43,10 +43,10 @@ It backs up the file byte for byte and records a SHA-256 receipt, so `setup --un
   ([Antigravity 1.22.2, macOS](https://discuss.ai.google.dev/t/bug-all-mcp-server-processes-are-orphaned-after-conversation-ends-accumulate-indefinitely-causing-system-memory-exhaustion/139866)),
   another that they start per workspace
   ([the IDE, Windows](https://discuss.ai.google.dev/t/bug-mcp-servers-spawn-per-workspace-causes-process-explosion-and-10-gb-idle-ram/129054)).
-- The documentation names no chat ID for MCP servers: it gives a server only its configured environment and
-  folder.
-  So the adapter makes a random seat key that lasts as long as the process, and `huddle_info` reports
-  `identity_source: random`.
+- Google documents `conversationId` in hook input. Its stdio MCP configuration describes the server command,
+  arguments, environment and working directory. A per-chat ID supplied to an MCP server is **UNVERIFIED**.
+  Huddle uses a random key for each Antigravity adapter process and reports `identity_source: random`.
+  [Antigravity hooks](https://antigravity.google/docs/hooks/) · [Antigravity MCP](https://antigravity.google/docs/mcp/)
 - If one adapter process serves several conversations, they share that key and so one seat (UNVERIFIED that
   this happens).
 - When the adapter process ends, or its stdin closes, the seat's lock is free, and the next Antigravity chat of
