@@ -176,7 +176,8 @@ class ChannelTests(unittest.TestCase):
     def test_offline_prompt_and_capabilities_do_not_open_the_mailbox(self):
         result = self.cli("prompt", "--project", "demo", "--channel", "relay", "--agent", "reviewer")
         self.assertIn("reviewer", result["prompt"])
-        self.assertIn(str(self.root), result["prompt"])
+        # The resolved root, as JSON writes it: Windows expands a short temp name, and JSON doubles each backslash.
+        self.assertIn(json.dumps(str(self.root.resolve())), result["prompt"])
         self.assertIn("session", result["prompt"])
         join = result["commands"]["reviewer"]["join"]
         self.assertEqual(join, [sys.executable, "-I", "-m", "agent_huddle", "--root", str(self.root.resolve()),

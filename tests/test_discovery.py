@@ -937,7 +937,8 @@ class DiscoveryTests(unittest.TestCase):
             (checkout / '.agents' / 'huddle' / 'brief.json').write_text(json.dumps({'version': 1, 'purpose': channel,
                 'channels': [{'name': channel, 'purpose': channel, 'paths': ['src']}]}))
         self.assertEqual(brief_directory({**self.discover(main), 'via_worktree': str(lane)}), lane)
-        self.assertEqual(self.discover(other / 'src'), {**result, 'via_worktree': str(other)})
+        # The worktree as realpath() spells it: as typed here, and as the disk spells it on Windows.
+        self.assertEqual(self.discover(other / 'src'), {**result, 'via_worktree': str(Path(os.path.realpath(other)))})
         for role, workspace, place in (('codex', main, lane), ('reviewer', self.project, other)):
             with self.subTest(workspace=workspace, place=place):
                 joined = team_join(workspace, role, role + '-spelled', None, path=place / 'src')

@@ -1791,7 +1791,8 @@ class BootstrapTests(unittest.TestCase):
                             patch.multiple(Path, stat=failing(Path.stat, broken), lstat=failing(Path.lstat, broken)), \
                             pathlib or patch.dict({}):
                         note = bootstrap.publish_claude_skill(repo, skill, claude_skill)
-                    self.assertEqual(note, f"not written: [Errno 5] simulated I/O error: '{broken}'; "
+                    # The error as OSError words it, the path in repr(): Windows' backslashes doubled.
+                    self.assertEqual(note, f"not written: {OSError(errno.EIO, 'simulated I/O error', str(broken))}; "
                                            f"nothing was changed under {repo / '.claude'}")
                     self.assertEqual((repo / claude_skill).read_bytes(), b"# my own skill of the same name\n")
 
