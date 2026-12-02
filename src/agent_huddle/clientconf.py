@@ -86,7 +86,7 @@ def preflight_pairing(*, home=None, workspace=None) -> None:
         raise ValueError("workspace already has a remote binding")
 
 
-def _existing(path, *, private):
+def _existing(path, *, private, recover=False):
     data, mode, links = _read_config(path, private=private)
     if data is None:
         return None
@@ -96,18 +96,18 @@ def _existing(path, *, private):
     if links > 1:
         # A publisher killed between its link and unlink can leave its own staging file as the second name.
         row = {"previous": None, "before": None, "after": _file_hash(data)}
-        data, _ = _config_bytes(path, private=private, row=row, recover=True)
+        data, _ = _config_bytes(path, private=private, row=row, recover=recover)
     return data
 
 
 def _publish(path, data, *, private):
-    current = _existing(path, private=private)
+    current = _existing(path, private=private, recover=True)
     if current is None:
         try:
             _setup_write(path, data, missing=True)
             return
         except FileExistsError:
-            current = _existing(path, private=private)
+            current = _existing(path, private=private, recover=True)
     if current != data:
         raise ValueError("refusing to replace a different pairing file")
     _sync_dir(path.parent)  # Also finishes a retry after a previous directory sync failed.
@@ -186,8 +186,8 @@ def bind_saved_pairing(hub_id, *, workspace, home=None) -> dict:
     return _bind_record(saved.record, _hub_file(_hubs(home), hub_id), workspace)
 
 
-def bound_hub_id(workspace) -> str:
-    """Resolve only the public workspace marker. A local team or an unbound workspace selects no hub."""
+def bound_hub_project(workspace) -> tuple[str, str]:
+    """Read the hub ID and project together from the checked public workspace marker."""
     try:
         discover(Path(workspace), store=False)
     except RemoteBinding as remote:
@@ -213,7 +213,12 @@ def bound_hub_id(workspace) -> str:
             raise ValueError
     except (TypeError, ValueError, RecursionError):
         raise ValueError("invalid public remote workspace descriptor") from None
-    return obj["hub_id"]
+    return obj["hub_id"], obj["project"]
+
+
+def bound_hub_id(workspace) -> str:
+    """Resolve only the public workspace marker. A local team or an unbound workspace selects no hub."""
+    return bound_hub_project(workspace)[0]
 
 
 def save_pairing(paired: PairedRemote, *, home=None, workspace=None) -> dict:

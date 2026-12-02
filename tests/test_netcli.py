@@ -42,6 +42,30 @@ class HubCommandTests(unittest.TestCase):
         self.assertNotIn(secret, str(error))
         self.assertIn("--code-stdin", str(error))
 
+    def test_workspace_project_mismatch_refuses_status_before_connecting(self):
+        from agent_huddle import clientconf, remote, tlspin
+        workspace = self.top / "remote checkout"
+        workspace.mkdir()
+        config = self.top / "client config"
+        hub, machine = "a" * 32, "b" * 32
+        credential = f"ah1_{machine}_" + "c" * 64
+        reply = dict(hub_id=hub, machine_id=machine, credential=credential, project="paired-project",
+                     roles=["builder"], channels=None, aliases={}, default_channel=None, send_allowed=True,
+                     addresses=["hub.example:8770"], repo_ids=[], server_proof="d" * 64)
+        paired = remote.PairedRemote(reply, tlspin.certificate(bytes(range(32))))
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config), "LOCALAPPDATA": str(config)}):
+            receipt = clientconf.save_pairing(paired, workspace=workspace)
+            marker = Path(receipt["binding"])
+            public = json.loads(marker.read_bytes())
+            public["project"] = "workspace-project"
+            marker.write_text(json.dumps(public), encoding="utf-8")
+            os.chdir(workspace)
+            with mock.patch.object(remote, "HTTPSConnection", side_effect=AssertionError("unexpected connection")) as connection:
+                error = self.run_cli("remote", "status", ok=False)
+            connection.assert_not_called()
+            self.assertIn("project", error["error"])
+            self.assertNotIn(credential, str(error))
+
     def test_prompt_stops_when_terminal_cannot_disable_echo(self):
         from agent_huddle import clientconf, netcli, remote
         def echo_fallback(prompt):

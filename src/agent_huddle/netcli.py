@@ -174,8 +174,10 @@ def _client_action(args):
     if args.root is not None:
         raise ValueError("client pairing uses the private user configuration; omit --root")
     if args.action == "status":
-        hub_id = args.hub_id if args.hub_id is not None else clientconf.bound_hub_id(Path.cwd())
-        emit(remote.remote_status(hub_id))
+        hub_id, expected_project = args.hub_id, None
+        if hub_id is None:
+            hub_id, expected_project = clientconf.bound_hub_project(Path.cwd())
+        emit(remote.remote_status(hub_id, expected_project=expected_project))
         return
     if args.action == "bind":
         emit(clientconf.bind_saved_pairing(args.hub_id, workspace=args.workspace))

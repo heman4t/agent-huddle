@@ -140,10 +140,12 @@ def _checked_status(response, record):
     return hello
 
 
-def remote_status(hub_id, *, home=None) -> dict:
+def remote_status(hub_id, *, home=None, expected_project=None) -> dict:
     """Read current hub status. Every address must pass TLS verification and exact DER comparison before HTTP."""
     from .clientconf import load_saved_pairing
     saved = load_saved_pairing(hub_id, home=home)
+    if expected_project is not None and saved.record["project"] != expected_project:
+        raise ValueError("Workspace project differs from the saved pairing. No credential sent.")
     context = tlspin.pinned_context(saved.peer_der)
     for address in saved.record["addresses"]:
         host, port = pairing.parse_address(address)

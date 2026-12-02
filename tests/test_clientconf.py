@@ -94,6 +94,10 @@ class ClientConfigTests(TestCase):
         path = Path(result["hub_file"])
         twin = path.with_name(_STAGED + "interrupted")
         os.link(path, twin)
+        saved = clientconf.load_saved_pairing(self.hub, home=self.home)
+        self.assertEqual(saved.record["machine_id"], self.machine)
+        self.assertTrue(twin.exists())
+        self.assertEqual(path.stat().st_nlink, 2)
         self.assertEqual(self.save(), result)
         self.assertFalse(twin.exists())
         self.assertEqual(path.stat().st_nlink, 1)
@@ -212,6 +216,7 @@ class ClientConfigTests(TestCase):
         nested.mkdir()
         self.assertEqual(clientconf.bound_hub_id(nested), self.hub)
         Path(result["hub_file"]).unlink()
+        self.assertEqual(clientconf.bound_hub_project(nested), (self.hub, "demo"))
         self.assertEqual(clientconf.bound_hub_id(nested), self.hub)  # no need to open the private file to choose it
         with self.assertRaises(ValueError):
             clientconf.load_saved_pairing(self.hub, home=self.home)
