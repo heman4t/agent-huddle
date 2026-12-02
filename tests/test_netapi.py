@@ -1,15 +1,19 @@
-"""Exercise the v1 send contract at the transaction boundary, using disposable local seats."""
+"""Exercise v1 send transactions and pairing admission using disposable local fixtures."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 from agent_huddle.cli import Mailbox, create_configuration, load_configuration
 from agent_huddle.discovery import bind
 from agent_huddle.mailbox_ops import _mail
+from agent_huddle import netapi
 from agent_huddle.netapi import WireError, send_v1
 from agent_huddle.team import team_join_registration
 
@@ -223,3 +227,121 @@ class WireInputTests(unittest.TestCase):
         with self.assertRaises(WireError) as refusal:
             send_v1(raw_bytes=b" " * (512 * 1024 + 1), authorized_mail=self.unexpected_mailbox())
         self.assertEqual(refusal.exception.status, 413)
+
+
+class WirePairTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.limiter = netapi.PairRateLimiter(clock=lambda: self.now)
+        self.store = Mock()
+        self.peer = "192.0.2.10"
+        self.fp = bytes(range(32))
+        self.fields = {"nonce": "01" * 32, "proof": "ab" * 32}
+        self.raw = json.dumps(self.fields).encode()
+
+    def pair(self, raw, peer=None):
+        return netapi.pair_v1(raw, peer_ip=peer or self.peer, fingerprint=self.fp, store=self.store,
+                              limiter=self.limiter)
+
+    def test_exact_fields_decoded_before_redeem(self):
+        self.assertIs(self.pair(self.raw), self.store.redeem.return_value)
+        self.store.redeem.assert_called_once_with(
+            peer_ip=self.peer, fingerprint=self.fp, nonce=bytes.fromhex(self.fields["nonce"]),
+            proof=bytes.fromhex(self.fields["proof"]))
+
+    def test_only_a_numeric_transport_address_is_used_for_admission_and_storage(self):
+        reader = Mock(return_value=self.raw)
+        with self.assertRaises(WireError) as caught:
+            self.pair(reader, peer="example.invalid")
+        self.assertEqual((caught.exception.status, str(caught.exception)), (400, "invalid transport peer address"))
+        reader.assert_not_called()
+        for _ in range(4):
+            self.pair(self.raw)
+        self.pair(self.raw, peer="::ffff:192.0.2.10")
+        self.assertEqual(self.store.redeem.call_args.kwargs["peer_ip"], self.peer)
+        with self.assertRaises(WireError) as caught:
+            self.pair(self.raw)
+        self.assertEqual(caught.exception.status, 429)
+
+    def test_fixed_field_errors_and_no_storage_on_malformed_input(self):
+        cases = [(b'\xff', "invalid JSON request"), (b'{"nonce":0,"nonce":1}', "invalid JSON request"),
+                 (b'[]', "pair requires exactly nonce and proof"), (b'{"nonce":0}', "pair requires exactly nonce and proof"),
+                 (json.dumps({**self.fields, "extra": 1}).encode(), "pair requires exactly nonce and proof")]
+        for key in self.fields:
+            for invalid in (None, 42, "ab" * 31, "ab" * 33, "AB" * 32, "g" * 64, "ab" * 32 + "\n"):
+                cases.append((json.dumps({**self.fields, key: invalid}).encode(),
+                              f"{key} must be 64 lowercase hexadecimal characters"))
+        for index, (raw, expected) in enumerate(cases):
+            with self.subTest(index=index), self.assertRaises(WireError) as caught:
+                self.pair(raw, peer=f"192.0.2.{index + 1}")
+            self.assertEqual((caught.exception.status, str(caught.exception)), (400, expected))
+        self.store.redeem.assert_not_called()
+
+    def test_rolling_admission_charges_malformed_and_store_refusals_per_peer(self):
+        self.store.redeem.side_effect = WireError(401, "pairing refused")
+        for tick in (0, 10, 20, 30, 40):
+            self.now = tick
+            with self.assertRaises(WireError) as caught:
+                self.pair(b"{}" if tick < 40 else self.raw, peer="2001:db8::1")
+            self.assertEqual(caught.exception.status, 400 if tick < 40 else 401)
+        self.store.redeem.side_effect = None
+        self.now = 59.999
+        with self.assertRaises(WireError) as caught:
+            self.pair(b"{}", peer="2001:0db8:0:0:0:0:0:1")
+        self.assertEqual((caught.exception.status, str(caught.exception)), (429, "too many pairing attempts"))
+        self.pair(self.raw)
+        self.now = 60
+        self.pair(self.raw, peer="2001:db8::1")
+        with self.assertRaises(WireError) as caught:
+            self.pair(self.raw, peer="2001:db8::1")
+        self.assertEqual(caught.exception.status, 429)
+
+    def test_size_and_admission_checked_before_read(self):
+        limit = 512 * 1024
+        padded = self.raw.ljust(limit, b" ")
+        reader = Mock(return_value=padded)
+        self.pair(reader)
+        reader.assert_called_once_with()
+        # A transport reader owns HTTP framing and can reject its headers without reading any bytes.
+        bad_length = Mock(side_effect=WireError(413, "request exceeds 512 KiB"))
+        bad_headers = Mock(side_effect=WireError(400, "invalid request headers"))
+        for raw, status in ((bad_length, 413), (padded + b" ", 413),
+                            (lambda: padded + b" ", 413), (bad_headers, 400)):
+            with self.assertRaises(WireError) as caught:
+                self.pair(raw)
+            self.assertEqual(caught.exception.status, status)
+        reader.reset_mock()
+        with self.assertRaises(WireError) as caught:
+            self.pair(reader)
+        self.assertEqual(caught.exception.status, 429)
+        reader.assert_not_called()
+        self.assertEqual(self.store.redeem.call_count, 1)
+
+    def test_active_sources_survive_capacity_and_expired_sources_make_room(self):
+        self.limiter = netapi.PairRateLimiter(clock=lambda: self.now, max_sources=2)
+        for _ in range(5):
+            self.pair(self.raw)
+        self.now = 1
+        self.pair(self.raw, peer="192.0.2.11")
+        for peer in ("192.0.2.12", self.peer):
+            with self.assertRaises(WireError) as caught:
+                self.pair(self.raw, peer=peer)
+            self.assertEqual(caught.exception.status, 429)
+        self.now = 60
+        self.pair(self.raw, peer="192.0.2.12")
+        self.pair(self.raw, peer="192.0.2.11")
+
+    def test_concurrent_requests_admit_exactly_five(self):
+        barrier = threading.Barrier(12)
+
+        def attempt(_):
+            barrier.wait(timeout=5)
+            try:
+                self.pair(self.raw)
+            except WireError as error:
+                return error.status
+            return 200
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            statuses = list(pool.map(attempt, range(12)))
+        self.assertEqual(sorted(statuses), [200] * 5 + [429] * 7)

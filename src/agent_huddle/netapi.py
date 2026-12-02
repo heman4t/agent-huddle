@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict, deque
+from collections.abc import Callable
+import ipaddress
 import json
 import math
+import threading
+import time
 
+from . import pairing
 from .channels import ProtocolError
 from .mailbox_ops import tool_text
 
@@ -31,13 +37,17 @@ def _unique_fields(pairs):
     return result
 
 
-def _send_fields(raw: bytes) -> dict:
+def _json_request(raw: bytes):
     if len(raw) > MAX_FRAME:
         raise WireError(413, "request exceeds 512 KiB")
     try:
-        fields = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
     except (UnicodeError, ValueError, RecursionError):
         raise WireError(400, "invalid JSON request") from None
+
+
+def _send_fields(raw: bytes) -> dict:
+    fields = _json_request(raw)
     if not isinstance(fields, dict) or not _SEND_REQUIRED <= fields.keys():
         raise WireError(400, "send requires sender, recipient, id and body")
     if fields.keys() - (_SEND_TEXT | {"ttl", "complete"}):
@@ -90,3 +100,67 @@ def send_v1(raw_bytes: bytes, *, authorized_mail) -> dict:
     return {"message_id": message.message_id, "state": message.state, "kind": message.kind,
             "recipient": message.recipient, "recipient_seat": holding, "created_at": message.created_at,
             "updated_at": message.updated_at, "expires_at": message.expires_at}
+
+
+class PairRateLimiter:
+    """Allow five attempts per numeric transport peer in a rolling minute, shared across request threads."""
+
+    def __init__(self, *, clock=time.monotonic, max_sources: int = 4096):
+        if max_sources < 1:
+            raise ValueError("max_sources must be positive")
+        self._clock = clock
+        self._max_sources = max_sources
+        self._lock = threading.Lock()
+        self._attempts: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def admit(self, peer_ip: str) -> str:
+        """Charge one attempt and return the canonical address used for the grant's source check."""
+        try:
+            if not isinstance(peer_ip, str):
+                raise ValueError
+            address = ipaddress.ip_address(peer_ip)
+        except ValueError:
+            raise WireError(400, "invalid transport peer address") from None
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        peer = str(address)
+
+        with self._lock:
+            now = self._clock()
+            cutoff = now - 60
+            # Peers are ordered by last admission. One expired eviction per call makes room for one new peer.
+            if self._attempts:
+                oldest = next(iter(self._attempts.values()))
+                if oldest[-1] <= cutoff:
+                    self._attempts.popitem(last=False)
+            times = self._attempts.get(peer)
+            if times is None:
+                if len(self._attempts) >= self._max_sources:
+                    raise WireError(429, "too many pairing attempts")
+                times = self._attempts[peer] = deque()
+            while times and times[0] <= cutoff:
+                times.popleft()
+            if len(times) >= 5:
+                raise WireError(429, "too many pairing attempts")
+            times.append(now)
+            self._attempts.move_to_end(peer)
+        return peer
+
+
+def pair_v1(raw_bytes: bytes | Callable[[], bytes], *, peer_ip: str, fingerprint: bytes, store, limiter) -> dict:
+    """Apply POST /v1/pair. peer_ip and fingerprint come from the transport.
+
+    An HTTP caller passes a zero-argument body reader. It validates framing and rejects a length over
+    MAX_FRAME before reading. A rate-limited request never invokes the reader or enters storage.
+    """
+    peer = limiter.admit(peer_ip)
+    fields = _json_request(raw_bytes() if callable(raw_bytes) else raw_bytes)
+    if not isinstance(fields, dict) or fields.keys() != {"nonce", "proof"}:
+        raise WireError(400, "pair requires exactly nonce and proof")
+    decoded = {}
+    for field in ("nonce", "proof"):
+        try:
+            decoded[field] = pairing.from_hex(fields[field])
+        except ValueError:
+            raise WireError(400, f"{field} must be 64 lowercase hexadecimal characters") from None
+    return store.redeem(peer_ip=peer, fingerprint=fingerprint, nonce=decoded["nonce"], proof=decoded["proof"])
