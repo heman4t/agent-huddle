@@ -84,7 +84,8 @@ class Lease:
         _owned(path.parent, "the seat lease directory")
         _refuse(path, directory=False)
         # O_NOFOLLOW refuses a symlink swapped in after the check; O_NONBLOCK never waits on a FIFO; the descriptor
-        # is not inherited (PEP 446), so a child process never keeps the lease alive.
+        # is not inherited (PEP 446), so a program started by exec or spawn never keeps the lease alive. A child
+        # made by fork alone, with no exec, shares the open file description, and so holds the lock until it exits.
         fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                      | getattr(os, "O_BINARY", 0), 0o600)
         try:
