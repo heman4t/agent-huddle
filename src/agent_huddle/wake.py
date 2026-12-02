@@ -155,4 +155,10 @@ def _invalid(identity: object, channel: object, message_id: object) -> str | Non
 
 
 def _note(text: str) -> None:
-    print(f"agent-huddle: wake notice {text}", file=sys.stderr, flush=True)
+    stream = sys.stderr
+    if stream is None:  # no stderr (pythonw): print(file=None) would write to stdout, the adapter's MCP wire
+        return
+    try:
+        print(f"agent-huddle: wake notice {text}", file=stream, flush=True)
+    except (OSError, ValueError):  # a closed or broken stderr; the note is not worth failing the caller for
+        pass

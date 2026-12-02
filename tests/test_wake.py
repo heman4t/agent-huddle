@@ -4,13 +4,14 @@ The inbox is a fake: an AF_UNIX listener in a fresh, short temporary directory. 
 after the post returns, since the kernel completes a connect and keeps a small write without anyone accepting.
 Nothing here connects to a real Claude Code socket; the environment is always a dict the test builds.
 """
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -199,6 +200,21 @@ class SilentTests(unittest.TestCase):
                 with self.subTest(env=sorted(env)):
                     self.assertEqual(notify(wake.Waker(env), *SEAT), (False, ""))
         self.assertFalse(Path(path).exists())
+
+
+class NoteTests(unittest.TestCase):
+    def test_a_missing_or_broken_stderr_neither_raises_nor_writes_to_stdout(self):
+        # stdout is the adapter's MCP wire, and print(file=None) would write there.
+        class Broken(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError
+        path = os.path.join(short_directory(self), "missing.sock")  # fails on every platform, so a note is due
+        for stream in (None, Broken()):
+            with self.subTest(stderr=type(stream).__name__):
+                out = io.StringIO()
+                with mock.patch.object(sys, "stderr", stream), redirect_stdout(out):
+                    self.assertFalse(wake.Waker(environ(path)).maybe_notify(*SEAT))
+                self.assertEqual(out.getvalue(), "")
 
 
 @unittest.skipUnless(hasattr(os, "mkfifo"), "a FIFO stands in for the Windows named pipe on POSIX")
