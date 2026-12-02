@@ -1428,6 +1428,35 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
                 self.assertEqual(json.loads(path.read_bytes()), {"theme": "solarized"})
                 path.unlink()
 
+    def test_resume_does_not_replace_an_already_published_config_with_another_link(self):
+        path = self.home / ".cursor/mcp.json"
+        other = self.home / "owner-copy"
+        save = hostconfig._save_setup_receipt
+
+        def stop_before_finishing(state, receipt):
+            if "previous" not in receipt["files"][str(path)]:
+                raise OSError("interrupted after publication")
+            save(state, receipt)
+
+        for host_rewrite in (False, True):
+            with self.subTest(host_rewrite=host_rewrite):
+                with mock.patch.object(hostconfig, "_save_setup_receipt", side_effect=stop_before_finishing), \
+                        self.assertRaisesRegex(OSError, "after publication"):
+                    self.setup_command(yes=True)
+                if host_rewrite:
+                    path.write_bytes(path.read_bytes().replace(b"{", b'{"theme":"owner",', 1))
+                os.link(path, other)
+                data, previous_mtime = path.read_bytes(), path.stat().st_mtime_ns
+                resumed = self.setup_command(yes=True)
+                self.assertTrue(resumed["ok"], resumed)
+                self.assertIn(str(path), resumed["result"]["unchanged"])
+                self.assertEqual((other.read_bytes(), path.stat().st_mtime_ns), (data, previous_mtime))
+                self.assertTrue(other.samefile(path))
+                other.unlink()
+                self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+                if path.exists():
+                    path.unlink()
+
     def test_legacy_first_install_receipt_remembers_absence_on_the_next_interruption(self):
         path = self.home / ".cursor/mcp.json"
         path.parent.mkdir()

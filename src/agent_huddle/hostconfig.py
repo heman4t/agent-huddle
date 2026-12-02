@@ -349,11 +349,19 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
             key = names.get(target, str(target))
             planned_names[target] = key
             row = rows.get(key)
-            current, mode = _config_bytes(path, row=row, recover=True)
+            current, mode, links = _read_config(path, row=row, recover=True)
             old, new = _file_hash(current), _file_hash(edit.after)
-            if current == edit.after and (row["after"] == new if row else current == edit.before):
-                report["unchanged"].append(str(path))
-                continue
+            if current == edit.after:
+                published = row["after"] == new if row else current == edit.before
+                if not published and row and "previous" in row and current == edit.before:
+                    # The host may have saved other settings after publication but before we cleared the journal.
+                    published = _entry_matches(row, edit.host, current, allow_previous=False)
+                if published:
+                    if edit.host not in _HOST_CLIENTS:
+                        _one_link(path, links)
+                    report["unchanged"].append(str(path))
+                    continue
+            _one_link(path, links)
             # A newly generated key is intentionally never stored in the journal. A new process can
             # generate fresh bytes only while both the original and pending key names are still unused.
             fresh_key = (row and edit.host == row["host"] == "machine" and path.name == "machine.key"
@@ -588,12 +596,12 @@ def _codex_fingerprint(block):
     return _file_hash((text if text.endswith("\n") else text + "\n").encode())
 
 
-def _entry_matches(row, host, data):
+def _entry_matches(row, host, data, *, allow_previous=True):
     """Other bytes changed, but our own entry is exactly as setup recorded it."""
     if row is None or host not in _HOST_CLIENTS or "entry_sha256" not in row:
         return False
     accepted = {row["entry_sha256"]}
-    if "previous" in row and "previous_entry_sha256" in row:
+    if allow_previous and "previous" in row and "previous_entry_sha256" in row:
         # An interrupted apply leaves the entry recorded before it: none (null) when it was the first install.
         accepted.add(row["previous_entry_sha256"])
     try:
