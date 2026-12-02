@@ -6,6 +6,10 @@
   Claude Code and Gemini CLI can join, and the upgrade guide covers existing fixed-identity seats.
 - The agent skills explain how to wait for mail while an owner-requested task is active and when to
   stop waiting. Workspace binding recognizes managed skill copies from 0.6.0 during an update.
+- The installed skills show the MCP tools for completing a request with a reply and withdrawing a message.
+- Retrying a withdrawn reply with `--complete` reports that the reply was withdrawn, even after
+  another answer completed the request. The acknowledgement history stays intact.
+- A Windows wake worker that fails to write to its named pipe reports the failure to its caller.
 
 ## 0.6.0 (2026-12-02)
 

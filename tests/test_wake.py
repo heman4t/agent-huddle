@@ -4,7 +4,7 @@ The inbox is a fake: an AF_UNIX listener in a fresh, short temporary directory. 
 after the post returns, since the kernel completes a connect and keeps a small write without anyone accepting.
 Nothing here connects to a real Claude Code socket; the environment is always a dict the test builds.
 """
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -232,6 +232,20 @@ class FailureTests(unittest.TestCase):
         with mock.patch.object(wake, "_post_pipe", side_effect=LookupError("MARKER")):
             sent, err = notify(waker, "builder-release", "release", "msg-002")
         self.assertEqual((sent, err), (False, "agent-huddle: wake notice not sent (LookupError)\n"))
+
+    def test_no_error_inside_the_windows_pipe_thread_reaches_the_caller_or_stderr_as_a_traceback(self):
+        # The pipe is opened and written in a thread. What that thread raises, not only OSError, is the same
+        # short note and False: never True with a traceback from threading.excepthook on stderr. A NUL byte in
+        # the path is a ValueError before anything opens; the patched os.open stands for any other error.
+        for kind, path, context in (
+                ("ValueError", PIPE_NAME + "\x00MARKER", nullcontext()),
+                ("LookupError", PIPE_NAME, mock.patch.object(wake.os, "open", side_effect=LookupError("MARKER")))):
+            with self.subTest(kind=kind):
+                with mock.patch.object(wake, "_WINDOWS", True):
+                    waker = wake.Waker(environ(path), cooldown=0)
+                with context:
+                    sent, err = notify(waker, *SEAT)
+                self.assertEqual((sent, err), (False, f"agent-huddle: wake notice not sent ({kind})\n"))
 
 
 class WindowsTests(unittest.TestCase):

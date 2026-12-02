@@ -63,8 +63,9 @@ def _post_socket(path: str, data: bytes, timeout: float) -> None:
 
 def _post_pipe(path: str, data: bytes, timeout: float) -> None:
     """Windows: the pipe is opened and written in a thread given `timeout` seconds, since neither call has a
-    timeout of its own. A thread still blocked then is left behind as a daemon, and the post counts as failed."""
-    failed: list[OSError] = []
+    timeout of its own. A thread still blocked then is left behind as a daemon, and the post counts as failed.
+    Whatever the thread raised is raised again here, so it never ends as a traceback printed by the thread."""
+    failed: list[Exception] = []
 
     def post() -> None:
         try:
@@ -75,7 +76,7 @@ def _post_pipe(path: str, data: bytes, timeout: float) -> None:
                     view = view[os.write(fd, view):]
             finally:
                 os.close(fd)
-        except OSError as error:
+        except Exception as error:  # OSError; ValueError, a path with a NUL byte; anything else the post raised
             failed.append(error)
 
     worker = threading.Thread(target=post, name="agent-huddle-wake", daemon=True)

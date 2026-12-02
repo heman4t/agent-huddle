@@ -437,17 +437,18 @@ class Mailbox(ChannelStore):
         message only, and an expired one only if no step left is receiving or starting it, which an expired message
         cannot take. A note closes in one step, as ack allows; other kinds take every step. A new reply never completes
         a message twice; a retry of the reply that completed it is harmless. A withdrawn reply, never seen by its
-        recipient, completes nothing that is still open, and the reply that completed a message, named in each step's
-        history, cannot be withdrawn. This is how a request is completed.
+        recipient, completes nothing, and a retry of it is refused even once the message is completed; the reply that
+        completed a message, named in each step's history, cannot be withdrawn. This is how a request is completed.
         """
         original = self.get(reply.project, reply.reply_to)
         problem = None
         if original.state in ("failed", "withdrawn") or (new and original.state == "completed"):
             problem = f"it is already {original.state}"
-        elif reply.state == "withdrawn" and original.state != "completed":
-            # A withdrawn reply never reaches its recipient, so it cannot be the answer that completes the message.
-            raise ProtocolError("cannot complete the reply-to message: the reply under this id was withdrawn; "
-                                "send the answer under a new id")
+        elif reply.state == "withdrawn":
+            # A withdrawn reply never reaches its recipient, so it is never the answer that completes the message, not
+            # even one another answer completed. Only an open message still takes an answer under a new id.
+            hint = "" if original.state == "completed" else "; send the answer under a new id"
+            raise ProtocolError(f"cannot complete the reply-to message: the reply under this id was withdrawn{hint}")
         else:
             steps = ("queued", "received", "running", "completed")
             path = ("completed",) if original.kind == "note" else steps[steps.index(original.state) + 1:]
