@@ -350,8 +350,12 @@ def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: Bina
     The process's stdin and stdout are used through their file descriptors: a thread blocked in sys.stdin's or
     sys.stdout's own buffered stream holds that stream's lock, and interpreter shutdown waits for the lock, then
     aborts, before it can exit. Nothing else may write to stdout while serving. A given `stdin` and `stdout`
-    (buffered binary streams, as in tests) are used with read1, write and flush."""
-    read = partial(os.read, sys.stdin.fileno()) if stdin is None else stdin.read1
+    (binary streams, as in tests) are used with read1 (read for an unbuffered stdin, which has no read1), write
+    and flush."""
+    if stdin is None:
+        read = partial(os.read, sys.stdin.fileno())
+    else:  # Both return what is there, up to the size, waiting only while nothing is.
+        read = getattr(stdin, "read1", stdin.read)
     if stdout is None:
         send = partial(_write_all, sys.stdout.fileno())
     else:

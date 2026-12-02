@@ -441,6 +441,31 @@ class CancellationTests(unittest.TestCase):
         self.assertFalse(server.is_alive())
 
 
+class GivenStreamTests(unittest.TestCase):
+    """The stdin and stdout a caller hands to serve(), buffered or not."""
+
+    def test_an_unbuffered_stdin_is_read_with_read_as_it_has_no_read1(self):
+        r_in, w_in = os.pipe()
+        os.write(w_in, b"".join(json.dumps(m).encode() + b"\n" for m in (initialize("2025-11-25"), request(2, "ping"))))
+        os.close(w_in)
+        out, raised = io.BytesIO(), []
+
+        def run(stdin):
+            try:
+                serve(TOOLS, stdin=stdin, stdout=out)
+            except BaseException as error:
+                raised.append(error)
+
+        with open(r_in, "rb", buffering=0) as stdin:  # io.FileIO, as from open(fd, "rb", buffering=0)
+            self.assertFalse(hasattr(stdin, "read1"))
+            server = threading.Thread(target=run, args=(stdin,), daemon=True)
+            server.start()
+            server.join(5.0)
+            self.assertFalse(server.is_alive())
+        self.assertEqual(raised, [])
+        self.assertEqual([json.loads(line)["id"] for line in out.getvalue().splitlines()], [1, 2])
+
+
 class ShutdownTests(unittest.TestCase):
     """A host ends a stdio server by closing its stdin, then by SIGTERM; Codex never sends SIGKILL. Each must end the
     process within a second even while a tool call runs or the host has stopped reading stdout, so an orphaned adapter
