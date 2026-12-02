@@ -54,19 +54,19 @@ origin, wait, the hub and the client are pending.
 ## Pairing contract for `POST /v1/pair` (version 1)
 
 `pairing.py` computes every value and proof below; the hub and the client follow the rules. The five vectors in
-`tests/test_pairing.py` are the reference for the bytes. A change to any value, label or encoding is a new version
-(`ah-pair-v2`), never an edit.
+`tests/test_pairing.py` are the reference for the bytes. A change to any value, label or encoding is a new
+version (`ah-pair-v2`), never an edit.
 
 Values:
 
 - `code` is `normalize(typed)`: 16 Crockford characters, whatever case or separators were typed.
-- `K = HMAC-SHA256(key=code, message=b"agent-huddle pairing v1")`, the raw 32 bytes and never their hex. The hub
-  stores K with each invite and never stores the code.
+- `K = HMAC-SHA256(key=code, message=b"agent-huddle pairing v1")`, the raw 32 bytes and never their hex. The
+  hub stores K with each invite and never stores the code.
 - `fp` is the SHA-256 of the DER certificate the hub presents on the pairing connection. A full-pin join line's
   `sha256=` value is the same quantity.
 - `nonce` is 32 bytes from `secrets`, new for every attempt.
-- Outside an HMAC key, every 32-byte value is written as exactly 64 lowercase hex characters: in the proof messages,
-  in JSON and in the join line. Nothing normalises hex, and `from_hex` refuses every other form.
+- Outside an HMAC key, every 32-byte value is written as exactly 64 lowercase hex characters: in the proof
+  messages, in JSON and in the join line. Nothing normalises hex, and `from_hex` refuses every other form.
 
 ```
 client_proof = HMAC-SHA256(K, "ah-pair-v1|client|" + hex(fp) + "|" + hex(nonce))           147-byte message
@@ -86,37 +86,39 @@ The hub:
 
 1. Counts every attempt, malformed ones included, against 5 per minute per transport source before it takes the
    write lock. An attempt over the limit gets 429.
-2. Refuses a malformed request with 400, with a fixed message that names the field and never its value, or with 413.
-3. Starts every write transaction that creates an invite or answers a pair attempt by deleting every expired invite,
-   so no expired K waits for startup: a hub can run for weeks.
-4. Under `BEGIN IMMEDIATE`, after that purge, computes the expected client proof of every live invite with its own
-   certificate's `fp`, honouring each invite's `--from` for the actual peer, and requires exactly one match.
+2. Refuses a malformed request with 400, with a fixed message that names the field and never its value, or with
+   413.
+3. Starts every write transaction that creates an invite or answers a pair attempt by deleting every expired
+   invite, so no expired K waits for startup: a hub can run for weeks.
+4. Under `BEGIN IMMEDIATE`, after that purge, computes the expected client proof of every live invite with its
+   own certificate's `fp`, honouring each invite's `--from` for the actual peer, and requires exactly one
+   match.
 5. Deletes that invite, K included, checks that exactly one row changed, creates the machine, its grant and its
    credential hash, commits, and replies 200.
-6. When no live invite matches, commits only the purge and answers one generic 401 that carries no server proof, so a
-   mistyped, expired and used code look the same. The rate debit stands on every refusal.
-7. Treats a failed consume, mint or commit as a storage failure, not a refusal: it rolls back and is never reported as
-   a pairing. Store contention gets 503.
+6. When no live invite matches, commits only the purge and answers one generic 401 that carries no server
+   proof, so a mistyped, expired and used code look the same. The rate debit stands on every refusal.
+7. Treats a failed consume, mint or commit as a storage failure, not a refusal: it rolls back and is never
+   reported as a pairing. Store contention gets 503.
 8. Keeps at most 64 live invites. A new invite at the cap is refused, and a live invite is never evicted.
 
 The client:
 
-1. Opens one TLS 1.3 connection that never reconnects by itself, and reads `fp` from that socket's certificate. A
-   certificate seen on any other connection never counts.
-2. With a full-pin line, compares the pin with `fp` after the handshake and before it sends any HTTP byte, and on a
-   mismatch closes the connection and reports a certificate mismatch. With a short line, it prints `short_key(fp)`
-   for the owner to compare with the hub's.
-3. Sends a new nonce and its client proof on that connection. A retry, a reconnect or another address starts again
-   at step 1.
-4. Reads at most 512 KiB of the reply, never follows a redirect, and parses it with the unique-field rule. A missing,
-   duplicate or malformed `server_proof`, or a `credential` that is missing, empty or not ASCII text, is a failed
-   check. It checks `server_proof` against the received credential before it reads any other field. On any failure it
-   discards the reply and pins and stores nothing.
+1. Opens one TLS 1.3 connection that never reconnects by itself, and reads `fp` from that socket's certificate.
+   A certificate seen on any other connection never counts.
+2. With a full-pin line, compares the pin with `fp` after the handshake and before it sends any HTTP byte, and
+   on a mismatch closes the connection and reports a certificate mismatch. With a short line, it prints
+   `short_key(fp)` for the owner to compare with the hub's.
+3. Sends a new nonce and its client proof on that connection. A retry, a reconnect or another address starts
+   again at step 1.
+4. Reads at most 512 KiB of the reply, never follows a redirect, and parses it with the unique-field rule. A
+   missing, duplicate or malformed `server_proof`, or a `credential` that is missing, empty or not ASCII text,
+   is a failed check. It checks `server_proof` against the received credential before it reads any other field.
+   On any failure it discards the reply and pins and stores nothing.
 5. Validates the whole reply and the credential's machine id, then stores that connection's DER and its SHA-256
    together in private client state.
-6. Treats a response lost after sending, or a 200 it cannot use, as an unknown outcome: the hub may have paired this
-   machine. It tells the owner to check the hub's machine list and revoke what they don't recognise. A retry needs a
-   new invite.
+6. Treats a response lost after sending, or a 200 it cannot use, as an unknown outcome: the hub may have paired
+   this machine. It tells the owner to check the hub's machine list and revoke what they don't recognise. A
+   retry needs a new invite.
 
 ## Build and test
 
