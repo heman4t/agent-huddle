@@ -140,9 +140,10 @@ What `setup` does, in full:
 - It writes nothing without `--yes`, and only at user level: one `agent-huddle` entry in each host's file, the
   machine key, and its receipt and backups. Other servers and settings in a host file keep their bytes.
 - It refuses an `agent-huddle` entry it did not write and a file it cannot parse (JSON with comments, for
-  example), and the error shows the entry to add by hand. It also refuses a symlink on the path and a
-  hard-linked or read-only file. With `CLAUDE_CONFIG_DIR` set, or `GEMINI_CLI_HOME` naming another folder, it
-  refuses to include that host.
+  example), and the error shows the entry to add by hand. It also refuses a symlink on the path. It never
+  replaces a hard-linked or read-only file: setup and undo refuse one only when they need to change it, and
+  leave one that needs no change as it is. With `CLAUDE_CONFIG_DIR` set, or `GEMINI_CLI_HOME` naming another
+  folder, it refuses to include that host.
 - It never writes sandbox, approval-policy, permission-mode or network settings, Claude Code's
   `~/.claude/settings.json` or any other permission or allow list, Cursor's `permissions.json`, hooks, managed
   or enterprise files, Gemini CLI's `trustedFolders.json`, Antigravity's app settings, project files (it only
