@@ -12,6 +12,9 @@ jobs:
   test:
     name: ${{ matrix.os }} / py${{ matrix.python }}${{ matrix.mcp && ' + mcp' || ' core-only' }}
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -22,6 +25,7 @@ jobs:
           - { os: ubuntu-latest, python: "3.13", mcp: true }
           - { os: ubuntu-latest, python: "3.14", mcp: true }
           - { os: macos-latest, python: "3.12", mcp: true }
+          - { os: windows-latest, python: "3.12", mcp: true }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

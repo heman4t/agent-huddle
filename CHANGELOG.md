@@ -16,6 +16,8 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
   still be completed. When a retry of a reply that was already stored cannot complete the original, the error
   says the reply is stored.
 
+- CI also runs the tests on Windows with Python 3.12 and the MCP extra.
+
 **Changed**
 
 - Retention keeps a retired message's acknowledgements. It still clears the body 24 hours after the message
