@@ -12,14 +12,16 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   adapter finds the project from the folders the host's MCP client lists as its roots (asked for once the client
   has started, and again when it says they changed; never taken from a tool call), else from the host's
   workspace folder; the role from `--host` or the team's alias for it; and the chat's seat key from the host's
-  chat ID (Codex `_meta.threadId`, Claude Code `CLAUDE_CODE_SESSION_ID`) or else a random key. The key is an HMAC under a machine secret that the first join
-  creates (`machine.key` in `~/.config/agent-huddle/`, `%LOCALAPPDATA%\agent-huddle\` on Windows); adapters that
-  start together, or after one that died while creating it, use one key, and no tool shows it. While the chat
-  runs, a lock file in the mailbox's `leases/` folder holds its seat. In the same
-  transaction as the seat, the adapter records which chat holds it: the chat's key, its role and host, a
-  fingerprint of this machine (an HMAC under the machine key, never the key) and when it last made a call; every
-  tool call by the chat renews that time. Another chat takes a held seat only when that record exists and names
-  its own machine, role, project and seat, and either the holder's process has ended (the seat moves at once) or
+  chat ID (Codex `_meta.threadId`, Claude Code `CLAUDE_CODE_SESSION_ID`) or else a random key. The key is an
+  HMAC under a machine secret that the first join creates (`machine.key` in `~/.config/agent-huddle/`,
+  `%LOCALAPPDATA%\agent-huddle\` on Windows); adapters that start together, or after one that died while
+  creating it, use one key, and no tool shows it. While the chat runs, a lock file in the mailbox's `leases/`
+  folder holds its seat; the adapter lets it go and exits when stdin closes, on SIGTERM, and on SIGINT, which
+  Claude Code sends before it kills the adapter 500 ms later. In the same transaction as the seat, the adapter
+  records which chat holds it: the chat's key, its role and host, a fingerprint of this machine (an HMAC under
+  the machine key, never the key) and when it last made a call; every tool call by the chat renews that time.
+  Another chat takes a held seat only when that record exists and names its own machine, role, project and seat,
+  and either the holder's process has ended (the seat moves at once) or
   the holder has made no call for 10 minutes, as Codex keeps the process of a closed thread running. In the second
   case the new holder takes the lock once the old process lets it go, and `huddle_info` shows `"lease":
   "waiting"` until then. A `huddle_join` without a channel counts such a seat as vacant when it picks one. A seat

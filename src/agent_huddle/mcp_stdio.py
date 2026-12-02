@@ -4,10 +4,10 @@ The caller passes the tool table; this module owns only the wire. It is dual-era
 page allows: a legacy client opens with `initialize` (2025-06-18 or 2025-11-25) and the process keeps the negotiated
 version; a modern client (2026-07-28) names the version in every request's `_meta`, may ask `server/discover` first,
 and is served request by request with no handshake. Bad input gets a JSON-RPC error and the next line is served.
-Each tool call runs on its own thread and one thread writes stdout, so the process ends within a second of stdin EOF or
-SIGTERM even mid-call, and even when the host has stopped reading stdout. While more than MAX_UNSENT answers wait for a
-host that is not reading them, no further request is read: an EOF behind those unread requests is then seen only once
-the host reads again, and SIGTERM, the next step of a host's shutdown, still ends it at once.
+Each tool call runs on its own thread and one thread writes stdout, so the process ends within a second of stdin EOF,
+SIGTERM or SIGINT even mid-call, and even when the host has stopped reading stdout. While more than MAX_UNSENT answers
+wait for a host that is not reading them, no further request is read: an EOF behind those unread requests is then
+seen only once the host reads again, and SIGTERM or SIGINT, the next step of a host's shutdown, still ends it at once.
 Given a Roots object, the server asks a legacy client that declared the roots capability for its roots (roots/list)
 once it sends notifications/initialized, and again on notifications/roots/list_changed (see Roots). A message with a
 result or an error and no method is a response: it is matched to that request by id and never answered.
@@ -85,7 +85,8 @@ class RpcError(Exception):
 
 
 class _Terminated(BaseException):
-    """Raised in the main thread by the SIGTERM handler; serve() returns on it. A BaseException, like SystemExit."""
+    """Raised in the main thread by the SIGTERM or SIGINT handler; serve() returns on it. A BaseException, like
+    SystemExit."""
 
 
 @dataclass(frozen=True)
@@ -440,10 +441,16 @@ def _next(lines: queue.Queue) -> bytes | None | object:
             pass  # Only the main thread runs signal handlers, and only between waits like this one.
 
 
+# The signals that end a stdio server: SIGTERM after stdin EOF (the MCP stdio page), and SIGINT, which Claude Code
+# sends first, with SIGKILL 500 ms later. Python's own SIGINT handler would raise KeyboardInterrupt wherever the main
+# thread was, so the caller's cleanup could be skipped.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
 @contextmanager
-def _sigterm_returns() -> Iterator[None]:
-    """While serving, SIGTERM makes serve() return as EOF does, so the caller's cleanup runs. Only the main thread can
-    set a handler; elsewhere (a test embedding serve) SIGTERM keeps its disposition."""
+def _stop_signals_return() -> Iterator[None]:
+    """While serving, SIGTERM or SIGINT makes serve() return as EOF does, so the caller's cleanup runs. Only the main
+    thread can set a handler; elsewhere (a test embedding serve) they keep their disposition."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -451,16 +458,17 @@ def _sigterm_returns() -> Iterator[None]:
     def terminate(signum: int, frame: Any) -> None:
         raise _Terminated
 
-    previous = signal.signal(signal.SIGTERM, terminate)
+    previous = {signum: signal.signal(signum, terminate) for signum in STOP_SIGNALS}
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+        for signum, handler in previous.items():
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
 
 
 def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: BinaryIO | None = None,
           stdout: BinaryIO | None = None, roots: Roots | None = None) -> None:
-    """Answer MCP requests from stdin on stdout, then return within a second of stdin EOF or SIGTERM. After EOF,
+    """Answer MCP requests from stdin on stdout, then return within a second of stdin EOF, SIGTERM or SIGINT. After EOF,
     running tool calls get a short grace to answer and the writer another to send what is queued; a call still
     running, or a line still queued, after that is abandoned. While more than MAX_UNSENT answers wait unsent, no
     further request is read (see the module docstring for what that means for EOF). With roots, the client's roots
@@ -487,7 +495,7 @@ def serve(tools: Sequence[Tool], *, instructions: str | None = None, stdin: Bina
     writer = threading.Thread(target=server.drain, name="mcp-stdout", daemon=True)
     writer.start()
     try:
-        with _sigterm_returns():
+        with _stop_signals_return():
             while True:
                 server.wait_for_room()
                 if (line := _next(lines)) is _EOF:

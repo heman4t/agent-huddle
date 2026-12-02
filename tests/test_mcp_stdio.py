@@ -773,6 +773,14 @@ class ShutdownTests(unittest.TestCase):
         proc.send_signal(signal.SIGTERM)
         self.assert_ends_within_a_second(proc)
 
+    @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host closes stdin, then ends the process")
+    def test_sigint_ends_the_server_as_sigterm_does_while_a_call_runs(self):
+        # Claude Code sends SIGINT, then SIGKILL 500 ms later. Unhandled, it would raise KeyboardInterrupt, and serve()
+        # would not return to the caller's cleanup.
+        proc = self.start()
+        proc.send_signal(signal.SIGINT)
+        self.assert_ends_within_a_second(proc)
+
     def test_stdin_eof_ends_the_server_within_a_second_while_stdout_is_not_read(self):
         for answer, message in self.UNREAD.items():
             with self.subTest(answer=answer):
@@ -788,7 +796,7 @@ class ShutdownTests(unittest.TestCase):
         self.assertEqual([json.loads(line)["id"] for line in out.getvalue().splitlines()], [1])
 
     @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host ends a process with TerminateProcess")
-    def test_serve_puts_back_the_sigterm_handler_it_found(self):
+    def test_serve_puts_back_the_sigterm_and_sigint_handlers_it_found(self):
         def previous(signum, frame):
             pass
 
@@ -796,11 +804,13 @@ class ShutdownTests(unittest.TestCase):
             raise AssertionError("serve() was still running 5 s after its stdin ended")
 
         self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, previous))
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, previous))
         self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, overdue))
         self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
         signal.setitimer(signal.ITIMER_REAL, 5.0)  # serve() runs on the main thread here, so no join can time it out
         serve(TOOLS, stdin=io.BytesIO(b""), stdout=io.BytesIO())  # the main thread is where it sets its own handler
         self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+        self.assertIs(signal.getsignal(signal.SIGINT), previous)
 
     @unittest.skipIf(os.name == "nt", "POSIX signals: a Windows host ends a process with TerminateProcess")
     def test_sigterm_ends_the_server_within_a_second_while_stdout_is_not_read(self):

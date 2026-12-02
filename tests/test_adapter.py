@@ -845,9 +845,17 @@ class EndToEndTests(unittest.TestCase):
         self.assert_nothing_private_was_printed()
 
 
-@unittest.skipIf(os.name == "nt", "SIGTERM is POSIX")
+@unittest.skipIf(os.name == "nt", "SIGTERM and SIGINT are POSIX; a Windows host closes stdin and ends the process")
 class SignalTests(unittest.TestCase):
     def test_sigterm_ends_the_adapter_cleanly_and_frees_its_seat(self):
+        self.check(signal.SIGTERM, 1.5)
+
+    def test_sigint_frees_the_seat_and_ends_the_adapter_within_half_a_second(self):
+        # Claude Code ends a stdio server with SIGINT and kills it 500 ms later; Python's default would raise
+        # KeyboardInterrupt wherever the main thread happened to be.
+        self.check(signal.SIGINT, 0.5)
+
+    def check(self, signum, seconds):
         with tempfile.TemporaryDirectory() as temp:
             top = Path(temp).resolve()
             workspace, root, home = top / "repo", top / "mail", top / "home"
@@ -875,9 +883,9 @@ class SignalTests(unittest.TestCase):
                     path = lease_path(root, "demo", "codex-build")
                     self.assertIsNone(Lease.try_acquire(path))
                     started = time.monotonic()
-                    child.send_signal(signal.SIGTERM)
+                    child.send_signal(signum)
                     self.assertEqual(child.wait(timeout=5), 0)
-                    self.assertLess(time.monotonic() - started, 1.5)
+                    self.assertLess(time.monotonic() - started, seconds)
                     self.assertEqual(child.stderr.read(), "")
                 finally:
                     guard.cancel()

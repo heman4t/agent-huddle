@@ -7,10 +7,10 @@ at most a channel and, when the host names no usable folder, a workspace. For ea
 - its role: the --host name, or the team's alias for that name;
 - its seat: the team's channel order (team.py: existing, named, path route, default, single vacant), under a lease
   (leases.py) that this process holds while the chat holds the seat.
-The lease ends with huddle_leave, at stdin EOF or SIGTERM (serve() returns, then every lease is closed), or with the
-process, however it ends. With the seat row, the join records in the same transaction which adapter chat holds the
-seat (the adapter_seats table): its session, role, host, this machine's fingerprint (chatseat.py), when the chat last
-made a call (every tool call by a chat that holds a seat renews it) and whether it holds the seat's lease.
+The lease ends with huddle_leave, at stdin EOF, SIGTERM or SIGINT (serve() returns, then every lease is closed), or
+with the process, however it ends. With the seat row, the join records in the same transaction which adapter chat
+holds the seat (the adapter_seats table): its session, role, host, this machine's fingerprint (chatseat.py), when the
+chat last made a call (every tool call by a chat that holds a seat renews it) and whether it holds the seat's lease.
 
 Another chat takes a held seat over only when that record exists and names this machine and this chat's role,
 project and seat, and either
@@ -145,8 +145,9 @@ class _Chat:
 
 
 class Adapter:
-    """The tools of one adapter process for one host. tools() is the table; serve() answers on stdio until EOF or
-    SIGTERM and then releases every lease. cwd and workspace are the host's signals (workspace: --workspace)."""
+    """The tools of one adapter process for one host. tools() is the table; serve() answers on stdio until EOF,
+    SIGTERM or SIGINT and then releases every lease. cwd and workspace are the host's signals (workspace:
+    --workspace)."""
 
     def __init__(self, host: str, *, workspace: str | None = None, cwd: str | None = None, environ=None):
         self.host = host
@@ -563,7 +564,8 @@ class Adapter:
 
 
 def main(host: str, workspace: str | None) -> int:
-    """Serve one host's chats until stdin ends or SIGTERM; 0 then. Nothing is written to stdout but MCP answers."""
+    """Serve one host's chats until stdin ends, SIGTERM or SIGINT; 0 then. Nothing is written to stdout but MCP
+    answers."""
     try:
         cwd = os.getcwd()
     except OSError:  # the folder the host started us in is gone: no place from it
