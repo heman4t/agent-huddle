@@ -577,6 +577,28 @@ class SetupCheckTests(unittest.TestCase):
         self.assertEqual(result["shadows"], [])
         self.assertFalse(result["ok"])
 
+    def test_claude_local_scope_in_the_user_file_is_checked_for_shadows(self):
+        # Claude Code keeps local-scope servers in ~/.claude.json under projects[<directory>]; they win.
+        config = self.home / ".claude.json"
+        entry = {"type": "stdio", "command": str(self.program), "args": self.args, "env": {}}
+        local = {"type": "stdio", "command": "another-program", "args": [], "env": {}}
+        for projects, outcome in (({str(self.repo): {"mcpServers": {"agent-huddle": local}}}, "shadow"),
+                                  ({str(self.task): {"mcpServers": {"other": local}}}, "clear"),
+                                  ({str(self.home): {"mcpServers": {"agent-huddle": local}}}, "clear"),
+                                  ({str(self.task): {"mcpServers": []}}, "unexamined"),
+                                  ([], "unexamined")):
+            with self.subTest(projects=projects):
+                config.write_text(json.dumps({"mcpServers": {"agent-huddle": entry}, "projects": projects}))
+                with mock.patch.object(hostconfig, "_check_stdio", new_callable=mock.AsyncMock, return_value="0.6"):
+                    result = self.check()
+                self.assertEqual(result["hosts"][0]["status"], "verified")
+                self.assertEqual(result["ok"], outcome == "clear")
+                self.assertEqual(len(result["shadows"]), outcome == "shadow")
+                self.assertEqual(len(result["unexamined"]), outcome == "unexamined")
+                if outcome == "shadow":
+                    self.assertIn(str(config), result["shadows"][0])
+                    self.assertIn(str(self.repo), result["shadows"][0])
+
     def test_foreign_and_old_registrations_are_never_started(self):
         for entry, state in (({}, "unconfigured"), ({"command": "some-other-program"}, "foreign_registration"),
                              ({"command": str(self.program), "args": ["-I", "-m", "agent_huddle.mcp_server"]},

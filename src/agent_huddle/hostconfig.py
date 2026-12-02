@@ -764,7 +764,36 @@ def _check_entry(path, *, project=False):
     return servers.get("agent-huddle")
 
 
-def _shadow_files(workspace, names):
+def _claude_local_scope(home, directories):
+    """Claude Code keeps local-scope servers in ~/.claude.json under projects[<directory>]. They win over user
+    and project scope. An unreadable file cannot prove the name is absent."""
+    path = home / ".claude.json"
+    try:
+        _setup_path(path)
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError("configuration is not a regular file")
+        except FileNotFoundError:
+            return [], []
+        projects = _formats_json(path.read_bytes()).get("projects", {})
+        if not isinstance(projects, dict):
+            raise ValueError("invalid projects object")
+        found = []
+        for directory in directories:
+            # Claude Code on Windows may spell the key with forward slashes.
+            for key in dict.fromkeys((str(directory), directory.as_posix())):
+                scope = projects.get(key, {})
+                servers = scope.get("mcpServers", {}) if isinstance(scope, dict) else None
+                if not isinstance(servers, dict) or not isinstance(servers.get("agent-huddle", {}), dict):
+                    raise ValueError("invalid local-scope server table")
+                if "agent-huddle" in servers:
+                    found.append(f"{path} (Claude Code local scope for {key})")
+        return found, []
+    except (OSError, ValueError, RecursionError):
+        return [], [f"{path} (Claude Code local scope)"]
+
+
+def _shadow_files(workspace, names, home):
     workspace, cwd = workspace.resolve(strict=True), Path.cwd().resolve()
     start = cwd if cwd.is_relative_to(workspace) else workspace
     directories = [start, *start.parents]
@@ -773,6 +802,7 @@ def _shadow_files(workspace, names):
     root = next((part for part in directories if (part / ".git").exists()), None)
     if root is None:
         root = next((part for part in directories if (part / ".agent-huddle" / "team.json").is_file()), workspace)
+    directories = directories[:directories.index(root) + 1]
     shadowed, unexamined = [], []
     for directory in directories:
         for name in dict.fromkeys(names):
@@ -787,14 +817,17 @@ def _shadow_files(workspace, names):
                     shadowed.append(path)
             except (OSError, ValueError, RecursionError):
                 unexamined.append(path)
-        if directory == root:
-            break
+    if "claude-code" in names:
+        local, uncertain = _claude_local_scope(home, directories)
+        shadowed.extend(local)
+        unexamined.extend(uncertain)
     return shadowed, unexamined
 
 
-def find_shadows(workspace: Path, names: tuple) -> list[Path]:
-    """Project files with an agent-huddle registration. Fail closed when a file could not be inspected."""
-    found, uncertain = _shadow_files(workspace, names)
+def find_shadows(workspace: Path, names: tuple, *, home: Path | None = None) -> list:
+    """Project files and Claude Code local-scope entries with an agent-huddle registration. Fail closed when a
+    file could not be inspected."""
+    found, uncertain = _shadow_files(workspace, names, Path.home() if home is None else Path(home))
     if uncertain:
         raise ValueError("cannot check project MCP configuration: " + ", ".join(map(str, uncertain)))
     return found
@@ -896,7 +929,7 @@ def _check_user_path(home, codex_home, name):
 
 def check_setup(home: Path, workspace: Path, python: Path, names: tuple, codex_home: Path) -> dict:
     """Read registrations and verify the actual huddle_info call through an exact owner-configured stdio command."""
-    found, uncertain = _shadow_files(workspace, names)
+    found, uncertain = _shadow_files(workspace, names, home)
     rows = []
     for name in names:
         row = {"host": name, "verification_level": "none"}
@@ -1014,7 +1047,7 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
     files = read_receipt(state)["files"]
     found, elsewhere = _receipt_names(files, home, paths)
     owned = {target: files[name] for target, name in found.items()}
-    shadows, uncertain = _shadow_files(workspace, names)
+    shadows, uncertain = _shadow_files(workspace, names, home)
     edits, notes = make_plan(home, python, names, codex_home, owned, allow=allow) if names else ([], [])
     notes.extend(map(_elsewhere_note, elsewhere))
     key_action, key_edit = _machine_key(key, owned.get(key), yes)
