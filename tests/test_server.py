@@ -1,4 +1,5 @@
 """Pair an invited machine over TLS using an isolated hub and its actual grant store."""
+import errno
 import http.client
 import json
 import os
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import MagicMock
 
 from agent_huddle import pairing, tlspin
 from agent_huddle.grants import PairingStore
@@ -17,6 +19,16 @@ from agent_huddle.server import HubLimits, PairingServer, bind_address
 
 
 class ListenerTests(unittest.TestCase):
+    def test_peer_disconnect_during_write_shutdown_is_quiet(self):
+        server = MagicMock()
+        connection = server.tls.wrap_socket.return_value.__enter__.return_value
+        connection.shutdown.side_effect = OSError(errno.ENOTCONN, "peer disconnected")
+        PairingServer.finish_request(server, MagicMock(), ("127.0.0.1", 12345))
+        connection.shutdown.assert_called_once()
+        connection.shutdown.side_effect = OSError(errno.EBADF, "unexpected socket failure")
+        with self.assertRaises(OSError):
+            PairingServer.finish_request(server, MagicMock(), ("127.0.0.1", 12345))
+
     def test_only_numeric_loopback_and_private_listener_addresses_are_allowed(self):
         for host in ("127.0.0.1", "::1", "192.168.1.3", "100.100.0.10", "fd00::1"):
             self.assertEqual(bind_address(host), host)

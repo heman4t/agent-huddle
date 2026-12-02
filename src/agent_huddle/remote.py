@@ -48,8 +48,10 @@ def _response_bytes(response: HTTPResponse) -> bytes:
         raise ValueError("Unrecognized protocol or content type in the hub response")
     if length is not None and length > MAX_FRAME:
         raise ValueError("Hub response exceeds 512 KiB")
-    raw = response.read(MAX_FRAME if length is None else length)
-    if (length is not None and len(raw) != length) or (length is None and len(raw) == MAX_FRAME):
+    raw = response.read(MAX_FRAME + 1 if length is None else length)
+    if len(raw) > MAX_FRAME:
+        raise ValueError("Hub response exceeds 512 KiB")
+    if length is not None and len(raw) != length:
         raise ValueError("Could not establish the complete hub response size")
     return raw
 

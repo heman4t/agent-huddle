@@ -134,19 +134,23 @@ class RemotePairTests(TestCase):
     def test_bounded_body_and_exact_frame_limit(self):
         cap = 512 * 1024
 
-        def at_limit():
+        def at_limit(declared=True):
             response = Reply(self.reply().stream.getvalue().ljust(cap, b" "))
-            self.addCleanup(response.read.assert_called_once_with, cap)
+            if not declared:
+                response.length = None
+            self.addCleanup(response.read.assert_called_once_with, cap if declared else cap + 1)
             return response
 
         self.conn.getresponse.side_effect = at_limit
+        self.assertEqual(remote.pair_remote(self.line).reply["project"], "demo")
+        self.conn.getresponse.side_effect = lambda: at_limit(declared=False)
         self.assertEqual(remote.pair_remote(self.line).reply["project"], "demo")
         response = Reply(b" " * (cap + 1))
         response.length = None
         self.conn.getresponse.side_effect = lambda: response
         with self.assertRaises(remote.PairingOutcomeUnknown):
             remote.pair_remote(self.line)
-        response.read.assert_called_once_with(cap)
+        response.read.assert_called_once_with(cap + 1)
 
     def test_bad_proof_is_refused_before_reading_grant_fields(self):
         self.conn.getresponse.side_effect = lambda: self.reply(server_proof="0" * 64, roles=None)

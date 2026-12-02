@@ -115,8 +115,9 @@ The client:
    `short_key(fp)` for the owner to compare with the hub's.
 3. Sends a new nonce and its client proof on that connection. A retry, a reconnect or another address starts
    again at step 1.
-4. Reads at most 512 KiB of the reply, never follows a redirect, and parses it with the unique-field rule. A
-   missing, duplicate or malformed `server_proof`, or a `credential` that is missing, empty or not ASCII text,
+4. Accepts replies up to 512 KiB, never follows a redirect, and parses the reply with the unique-field rule.
+   If the hub omits the length, a one-byte probe distinguishes an exact-size frame from an oversized one.
+   A missing, duplicate or malformed `server_proof`, or a `credential` that is missing, empty or not ASCII text,
    is a failed check. It checks `server_proof` against the received credential before it reads any other field.
    On any failure it discards the reply and pins and stores nothing.
 5. Validates the whole reply and the credential's machine id, then stores that connection's DER and its SHA-256

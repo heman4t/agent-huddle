@@ -1,6 +1,7 @@
 """The v1 pairing and authenticated hello endpoints for one fixed hub address."""
 from __future__ import annotations
 
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -99,7 +100,11 @@ class PairingServer(ThreadingHTTPServer):
             with self.tls.wrap_socket(request, server_side=True) as connection:
                 self.RequestHandlerClass(connection, client_address, self)
                 # Complete the write side before closing a request with unread body bytes.
-                connection.shutdown(socket.SHUT_WR)
+                try:
+                    connection.shutdown(socket.SHUT_WR)
+                except OSError as error:
+                    if error.errno != errno.ENOTCONN:
+                        raise
         except (ssl.SSLError, TimeoutError, ConnectionError):
             return  # An incomplete handshake or disconnected client has no HTTP response.
 
