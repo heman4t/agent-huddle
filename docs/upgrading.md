@@ -32,6 +32,15 @@ a mailbox while they switch:
 1. Back up the mailbox, as [above](#before-any-upgrade).
 2. Take the steps of [0.4 to 0.5](#04-to-05) with the 0.6 ZIP, for every chat of the mailbox before any of them
    uses it again. A chat still on 0.5 gets the error above until it switches.
+3. Optional, once per machine: to give every chat the MCP tools, preview `agent-huddle setup` with the 0.6
+   runtime, then run `setup --yes` ([INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat)).
+4. Then remove the MCP registrations you wrote by hand for 0.5. Setup never overwrites an `agent-huddle` entry it
+   did not write: it refuses that host, and the error shows the entry it would add. That happens, for example,
+   when Codex's `config.toml` already has an `[mcp_servers.agent-huddle]` table from `codex mcp add`, or
+   `~/.gemini/settings.json` or `~/.cursor/mcp.json` has an `agent-huddle` entry. Delete that entry, or rename
+   it to keep the operator's server ([PROVIDERS.md](../PROVIDERS.md)), and run setup again. A Claude Code entry
+   made with `claude mcp add --scope local`, or a project `.mcp.json` entry, named `agent-huddle` is not refused,
+   but it overrides setup's user entry: the preview lists it under `shadows`. Remove it too.
 
 To go back, switch to the backup you made before upgrading ([rolling back](#rolling-back)); 0.5 cannot use the
 upgraded mailbox, and messages sent since the backup are not in it.
@@ -127,7 +136,9 @@ old bridge.
 
 From 0.6 to 0.5, the mailbox cannot come back with you: 0.5 refuses a mailbox that 0.6 has upgraded. Stop every
 chat, switch to the snapshot you made before upgrading, as [`backup`](commands.md#agent-huddle-backup)
-describes, and take the steps below with the 0.5 runtime. Messages sent since that snapshot are lost.
+describes, and take the steps below with the 0.5 runtime. Messages sent since that snapshot are lost. If you ran
+`setup --yes`, first run `setup --undo --yes` with the 0.6 runtime: its entries start `agent-huddle mcp`, which
+0.5 does not have.
 
 To go back from 0.5 to 0.4:
 
