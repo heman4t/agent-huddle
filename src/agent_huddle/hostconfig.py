@@ -110,6 +110,12 @@ def _one_link(path, links):
                          "add the entry by hand or make it a plain file.")
 
 
+def _writable(path, mode):
+    """Its owner made a read-only config so on purpose, and Windows cannot replace one."""
+    if mode is not None and not mode & stat.S_IWUSR:
+        raise ValueError(f"setup refuses a read-only file: {path}. Make it writable first, or add the entry by hand.")
+
+
 def _config_bytes(path, *, private=False):
     """Read one ordinary file and its mode, or return (None, None) at an unused name."""
     (_private_state_entry if private else _setup_path)(path)
@@ -315,6 +321,7 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
                 raise ValueError(f"config changed since setup was planned or applied: {path}")
             if mode is not None and mode & ~0o777:
                 raise ValueError(f"setup refuses special permission bits on {path}")
+            _writable(path, mode)
             todo.append((edit, key, old, mode, exact))
         backups = None
         for edit, key, old, mode, exact in todo:
@@ -399,6 +406,8 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
             else:
                 operation = "removed" if original is None else "restored"
                 report[operation].append(name)
+            if operation in ("removed", "restored", "unregistered"):
+                _writable(path, mode)
             todo.append((path, operation, original, mode if operation == "unregistered" else row["mode"], digest))
         if yes:
             for path, operation, original, mode, digest in todo:
@@ -721,7 +730,9 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
         root = codex_home if host == "codex" else home
         before = _formats_read(path, root)
         if before is not None:
-            _one_link(path, path.lstat().st_nlink)
+            info = path.lstat()
+            _one_link(path, info.st_nlink)
+            _writable(path, stat.S_IMODE(info.st_mode))
         recorded = owned.get(path)
         digest = hashlib.sha256(before).hexdigest() if before is not None else None
         pending = recorded is not None and "previous" in recorded

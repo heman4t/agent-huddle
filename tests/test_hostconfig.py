@@ -246,6 +246,26 @@ class SetupReceiptTests(unittest.TestCase):
         self.assertEqual(other.read_bytes(), self.edits[0].after)
         self.assertEqual(self.existing.stat().st_nlink, 2)
 
+    def test_a_read_only_config_is_refused_before_anything_is_written(self):
+        # Windows cannot replace a read-only file, and its owner made it read-only on purpose.
+        self.existing.chmod(0o444)
+        self.addCleanup(self.existing.chmod, 0o644)
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            self.apply()
+        self.assertEqual(hostconfig.read_receipt(self.state)["files"], {})
+        self.assertEqual(self.existing.read_bytes(), self.original)
+        self.assertFalse(self.new.exists())
+        self.existing.chmod(0o644)
+        self.apply()
+        self.existing.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            self.undo()
+        self.assertEqual(self.existing.read_bytes(), self.edits[0].after)
+        self.assertTrue(self.new.exists())
+        self.existing.chmod(0o644)
+        self.undo()
+        self.assertEqual(self.existing.read_bytes(), self.original)
+
     def test_only_supplied_host_policy_changes_on_repeat_apply(self):
         hostconfig.apply_edits(self.state, self.edits, policy={"first": "written"}, **self.args)
         hostconfig.apply_edits(self.state, [], policy={"second": "omitted: shared"}, **self.args)
@@ -915,6 +935,16 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertFalse(self.setup_command(yes=True)["ok"])
         self.assertEqual(path.stat().st_nlink, 2)
         self.assertEqual(dotfile.read_bytes(), b'{"theme": "dot"}\n')
+
+    def test_a_read_only_host_config_is_reported_in_the_plan(self):
+        (self.home / ".cursor").mkdir()
+        path = self.home / ".cursor" / "mcp.json"
+        path.write_bytes(b'{"theme": "managed"}\n')
+        path.chmod(0o444)
+        self.addCleanup(path.chmod, 0o644)
+        plan = self.setup_command()
+        self.assertEqual(plan["unconfigured"], ["cursor"])
+        self.assertTrue(any(str(path) in note and "read-only" in note for note in plan["notes"]))
 
     def test_one_refused_host_does_not_stop_the_others(self):
         gemini = self.home / ".gemini" / "settings.json"
