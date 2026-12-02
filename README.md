@@ -93,8 +93,8 @@ Run them with the command prefix from the context or a join receipt, shown here 
 
 ## Platforms
 
-CI runs the tests on Linux with Python 3.10, 3.12 and 3.13, and on macOS with Python 3.12. Windows is
-handled in the code but not tested.
+CI runs the tests on Linux with Python 3.10 (without the MCP extra), 3.12, 3.13 and 3.14, and on macOS with
+Python 3.12. Windows is handled in the code but not tested.
 
 ## Licence
 

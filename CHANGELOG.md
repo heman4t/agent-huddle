@@ -38,6 +38,9 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
   another recipient, reply link or lifetime, still gets only `message retired after retention; id cannot be
   reused`.
 
+- [docs/ALTERNATIVES.md](docs/ALTERNATIVES.md) adds a re-check of the rival tools on 2026-12-02 and status notes
+  for 0.5.0. The README lists Python 3.14 among the CI platforms.
+
 **Tests**
 
 - Regression tests for failure modes other agent mailboxes have hit ([ALTERNATIVES.md](docs/ALTERNATIVES.md)): no

@@ -126,6 +126,23 @@ class DocumentTests(unittest.TestCase):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertEqual(re.search(r"(?m)^## \[?([0-9][^\]\s]*)", changelog)[1], __version__)
 
+    @unittest.skipUnless((ROOT / ".github" / "workflows" / "tests.yml").exists(), "an sdist or release bundle has no CI")
+    def test_the_readme_names_the_platforms_ci_tests(self):
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        jobs = re.findall(r'- \{ os: ([a-z]+)-[\w.]+, python: "(3\.\d+)", mcp: (true|false)', workflow)
+        self.assertEqual(len(jobs), workflow.count("- { os: "))
+        names = {"ubuntu": "Linux", "macos": "macOS", "windows": "Windows"}
+        tested = {}
+        for system, version, _ in jobs:
+            tested.setdefault(names[system], set()).add(version)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        platforms = " ".join(re.search(r"(?ms)^## Platforms\n(.*?)(?=^## )", readme)[1].split())
+        shown = dict(re.findall(r"on (Linux|macOS|Windows) with Python (.*?)(?=, and on |\. )", platforms))
+        self.assertEqual({name: set(re.findall(r"3\.\d+", versions)) for name, versions in shown.items()}, tested)
+        for system, version, mcp in jobs:
+            if mcp == "false":
+                self.assertIn(f"{version} (without the MCP extra)", shown[names[system]])
+
     def test_every_relative_link_in_a_document_names_an_existing_file(self):
         documents = sorted([*ROOT.glob("*.md"), *(ROOT / "docs").glob("*.md")])
         self.assertIn(ROOT / "docs" / "tutorial.md", documents)
