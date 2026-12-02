@@ -59,17 +59,26 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
 - `send --kind` (MCP: `huddle_send` with `kind`) says what the recipient owes. A `note` asks nothing: one
   `ack --state completed` may close it from queued or received. A `request` needs an answer: `ack --state
   completed` is refused with a hint to answer with `send --reply-to ID --complete` (over MCP, `huddle_send` with
-  `reply_to` and `complete=true`), which completes it; `ack --state failed` stays allowed. A `handoff` is
-  acknowledged step by step. A send without `--kind` is a `handoff`, so it behaves as before. `inbox`, `show`,
-  `notices`, the MCP `huddle_inbox`, `huddle_wait` and `huddle_read`, and every JSON message show the kind. The
-  kind is part of the payload: a retry must repeat it.
+  `reply_to` and `complete=true`), which completes it; `ack --state failed` stays allowed. The MCP `huddle_ack`
+  description and the `prompt` hand-off text say so too. A `handoff` is acknowledged step by step. A send without
+  `--kind` is a `handoff`, so it behaves as before. `inbox`, `show`, `notices`, `watch`, the MCP `huddle_inbox`,
+  `huddle_wait` and `huddle_read`, and every JSON message show the kind. The kind is part of the payload: a retry
+  must repeat it.
 - `withdraw --id ID` (MCP: `huddle_withdraw`, offered with `huddle_send`, and by `agent-huddle mcp` always) lets
   a sender take back its message before work starts: a queued or received message becomes `withdrawn`, a new
   final state. Only the sender can, with its seat's session; a running, completed or failed message, or another
   seat's, is refused, and a repeat is harmless. A withdrawn message leaves the recipient's inbox, `notices`,
   `watch`, the `open` count of `channels` and the MCP `huddle_inbox` and `huddle_wait`; `show` and `huddle_read`
-  report it as withdrawn, and `ack` and `send --reply-to ID --complete` refuse it. Its body is retired 24 hours after the withdrawal, and a retry of its send says it was withdrawn.
+  report it as withdrawn, and `ack` and `send --reply-to ID --complete` refuse it. A withdrawn reply completes
+  nothing: a retry of it with `--complete` is refused while the message it answers is still open, since the
+  requester never sees it. Its body is retired 24 hours after the withdrawal, and a retry of its send says it was
+  withdrawn.
   `capabilities` lists `withdraw` among the commands that need a seat's session.
+- The project skill and the user-level skill say how to send: `--kind note`, `request` or `handoff` (the
+  default), a request answered with a reply that completes it, and a sender's withdraw of a queued or received
+  message. Binding again replaces the 0.5.0 project skill and its Claude Code copy, as it replaces the 0.5.0
+  launcher; an edited project skill is a collision and an edited copy is left alone with a note. `hosts install
+  --yes` updates the user-level skill.
 
 **Changed**
 
@@ -98,9 +107,9 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
 - A sender's retry of a message whose body was retired now says how that message ended, for example
   `message finished (completed) and its body was retired after 24-hour retention; this id cannot be reused`,
   so a lost reply to a send is not taken for a failed send. Only a send that matches that message's sender,
-  recipient, reply link and lifetime gets this; any other send reusing the ID, from another sender or with
-  another recipient, reply link or lifetime, still gets only `message retired after retention; id cannot be
-  reused`.
+  recipient, reply link, lifetime and kind gets this; any other send reusing the ID, from another sender or with
+  another recipient, reply link, lifetime or kind, still gets only `message retired after retention; id cannot
+  be reused`.
 
 - [docs/ALTERNATIVES.md](docs/ALTERNATIVES.md) adds a re-check of the rival tools on 2026-12-02 and status notes
   for 0.5.0. The README lists Python 3.14 among the CI platforms.

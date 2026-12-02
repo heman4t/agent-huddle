@@ -179,6 +179,8 @@ class ChannelTests(unittest.TestCase):
         # The resolved root, as JSON writes it: Windows expands a short temp name, and JSON doubles each backslash.
         self.assertIn(json.dumps(str(self.root.resolve())), result["prompt"])
         self.assertIn("session", result["prompt"])
+        # A request refuses ack completed, so the prompt says how one is answered instead.
+        self.assertIn("answer a request with send --reply-to ID --complete", result["prompt"].split("\n", 1)[0])
         join = result["commands"]["reviewer"]["join"]
         self.assertEqual(join, [sys.executable, "-I", "-m", "agent_huddle", "--root", str(self.root.resolve()),
                                 "join", "--project", "demo", "--agent", "reviewer", "--channel", "relay",

@@ -81,8 +81,9 @@ agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id I
   If the original is already completed or failed, or expired before it was started, the command is refused
   and nothing is sent. Expired work that was already running may still be completed, as with `ack`. A retry
   of the same reply with `--complete` returns the stored reply and completes the original if it is still
-  open; if it cannot, the error says the reply was already stored. A note goes straight to completed in one
-  step, as `ack` allows, so its expiry does not stop it.
+  open; if it cannot, the error says the reply was already stored. A withdrawn reply never completes an open
+  original, as its recipient never sees it: send the answer under a new ID. A note goes straight to completed
+  in one step, as `ack` allows, so its expiry does not stop it.
 - `--ttl SECONDS` is the lifetime, more than 0 and at most 86,400, the default.
 - `--kind` says what the recipient owes ([concepts.md](concepts.md#message-kinds)): a `note` asks nothing, a
   `request` needs an answer sent with `--reply-to ID --complete`, and a `handoff`, the default, is acknowledged
@@ -99,7 +100,8 @@ moment of the send or retry, never the holder's session.
 agent-huddle --root ROOT inbox --project P --agent SEAT
 ```
 
-The seat's open messages (not completed, failed or retired), oldest first, with their bodies and kinds.
+The seat's open messages (not completed, failed, withdrawn or retired), oldest first, with their bodies and
+kinds.
 Reading needs no session and changes nothing. A base name reads the base mailbox, which is empty for a channel
 workflow: use the seat (`codex-release`).
 
@@ -145,8 +147,9 @@ refuse it. Its body is retired 24 hours after the withdrawal. Prints the message
 agent-huddle --root ROOT watch --project P --agent SEAT [--seconds N] [--once]
 ```
 
-Waits for unexpired queued messages and prints `{"project", "message_id", "recipient"}` for each, once per
-run. `--seconds` is the longest wait: default 1200, at most 1500. `--once` returns after the first notice.
+Waits for unexpired queued messages and prints `{"project", "message_id", "recipient", "kind"}` for each, once
+per run, without any body. `--seconds` is the longest wait: default 1200, at most 1500. `--once` returns after
+the first notice.
 Exit 0 when something was printed, 3 on timeout without one. It never claims or acknowledges anything.
 
 ### `agent-huddle notices`

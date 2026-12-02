@@ -486,6 +486,9 @@ class TransportTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "message ask is a request: answer it with huddle_send with reply_to=ask "
                                                "and complete=true, or huddle_ack failed$"):
             self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": "completed"})
+        described = {tool.name: tool.description for tool in asyncio.run(reviewer.list_tools())}
+        self.assertIn("answer it with huddle_send with reply_to=ID and complete=true, or huddle_ack failed",
+                      described["huddle_ack"])
         self.call(reviewer, "huddle_send", {"recipient_role": "author", "message_id": "re-ask", "body": "because",
                                             "reply_to": "ask", "complete": True})
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:

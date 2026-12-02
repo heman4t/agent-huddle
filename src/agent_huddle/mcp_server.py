@@ -18,7 +18,7 @@ from .cli import load_configuration, validate_id
 from .diagnostics import doctor
 from .discovery import discover
 from .mailbox_ops import _UNAVAILABLE, _ExistingMailbox, _mail  # noqa: F401  all stay importable from here
-from .mailbox_ops import inbox_page, read_line, tool_text
+from .mailbox_ops import TOOL_ANSWER, TOOL_FAIL, inbox_page, read_line, tool_text
 from .team import team_join_registration
 
 
@@ -99,7 +99,7 @@ def build(env):
 
     calls = RLock()  # A single dedicated chat may still issue overlapping tool calls.
 
-    def tool(annotations):
+    def tool(annotations, description=None):  # without a description, the function's docstring is the tool's
         def register(func):
             @wraps(func)
             def guarded(*args, **kwargs):
@@ -112,7 +112,7 @@ def build(env):
                 except (sqlite3.Error, OSError):
                     raise ToolError("Cannot access the bound mailbox. Check the local doctor and permissions.") from None
             # Text only: no structured copy beside it, so huddle_read's escaped JSON line is all a body travels in.
-            return server.tool(annotations=annotations, structured_output=False)(guarded)
+            return server.tool(annotations=annotations, description=description, structured_output=False)(guarded)
         return register
 
     @tool(read)
@@ -169,10 +169,10 @@ def build(env):
         with _mail(bound, read_only=True) as box:
             return read_line(box, bound.project, bound.identity, message_id)
 
-    @tool(write)
+    @tool(write, description="Record the actual lifecycle transition on one message addressed to your joined seat. "
+          "A note may be completed at once. A request cannot be acknowledged completed: answer it with "
+          f"{TOOL_ANSWER.format(id='ID')}, or {TOOL_FAIL}.")
     def huddle_ack(message_id: str, state: Literal["received","running","completed","failed"]) -> dict:
-        """Record the actual lifecycle transition on one message addressed to your joined seat.
-        A note may be completed at once; a request is completed only by huddle_send with reply_to and complete=true."""
         with _mail(bound, read_only=False) as box:
             message = box.ack(bound.project, bound.identity, message_id, state, bound.session)
         return {"message_id": message.message_id, "state": message.state}

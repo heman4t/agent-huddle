@@ -22,11 +22,15 @@ _UNAVAILABLE = frozenset(("message not found", "only recipient may acknowledge",
 LISTED = ("message_id", "sender", "state", "kind", "created_at", "expires_at")
 
 
+# How a chat that uses the tools answers a request, in REQUEST_HINT's terms; the CLI's words are in UnansweredRequest.
+TOOL_ANSWER = "huddle_send with reply_to={id} and complete=true"
+TOOL_FAIL = "huddle_ack failed"
+
+
 def tool_text(error: ValueError) -> str:
     """What a tool says for a refused call: a missing ID and another seat's message alike, and a hint in tool terms."""
     if isinstance(error, UnansweredRequest):
-        return REQUEST_HINT.format(id=error.message_id, reply=f"huddle_send with reply_to={error.message_id} and "
-                                   "complete=true", fail="huddle_ack failed")
+        return REQUEST_HINT.format(id=error.message_id, reply=TOOL_ANSWER.format(id=error.message_id), fail=TOOL_FAIL)
     return "message unavailable" if str(error) in _UNAVAILABLE else str(error)
 
 

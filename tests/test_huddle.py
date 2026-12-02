@@ -143,10 +143,11 @@ class HuddleTests(unittest.TestCase):
                                       "--id", ident, "--body", "hello", ok=False)
                 self.assertEqual(json.loads(result.stderr)["error"], f"message {ended} and {retired}")
         # Another sender's ID is not its message, and the sender's own send to another recipient, with another reply
-        # link or another lifetime is new content under a reused ID: each learns only that the ID is taken.
+        # link, lifetime or kind is new content under a reused ID: each learns only that the ID is taken.
         for sender, recipient, extra in (("gemini", "claude", ()), ("codex", "gemini", ()),
                                          ("codex", "claude", ("--reply-to", "error")),
-                                         ("codex", "claude", ("--ttl", "60"))):
+                                         ("codex", "claude", ("--ttl", "60")),
+                                         ("codex", "claude", ("--kind", "note"))):
             with self.subTest(sender=sender, recipient=recipient, extra=extra):
                 result = self.run_cli("send", "--project", "demo", "--sender", sender, "--recipient", recipient,
                                       "--id", "done", "--body", "hello", *extra, ok=False)
@@ -997,6 +998,10 @@ class HuddleTests(unittest.TestCase):
         seat = ("--project", "demo", "--agent", "claude")
         self.assertEqual({row["message_id"]: row["kind"] for row in self.run_cli("inbox", *seat)}, kinds)
         self.assertEqual({row["id"]: row["kind"] for row in self.run_cli("notices", *seat)["notices"]}, kinds)
+        # watch too, and still without a body: the kind is one of three words, never text from the sender.
+        watched = [json.loads(line) for line in self.run_text("watch", *seat, "--seconds", "0.5").splitlines()]
+        self.assertEqual({notice["message_id"]: notice["kind"] for notice in watched}, kinds)
+        self.assertEqual({tuple(notice) for notice in watched}, {("project", "message_id", "recipient", "kind")})
         self.assertEqual(self.run_cli("show", *seat, "--id", "request")["kind"], "request")
         self.assertEqual(self.run_cli("ack", *seat, "--id", "note", "--state", "received")["kind"], "note")
         # The kind is part of the payload: a retry repeats it, and leaving it out says handoff.
@@ -1092,6 +1097,31 @@ class HuddleTests(unittest.TestCase):
                               "--session", sessions["claude"], ok=False)
         self.assertEqual(json.loads(result.stderr)["error"],
                          "cannot complete the reply-to message: it is already withdrawn")
+
+    def test_a_withdrawn_reply_never_completes_an_open_message_but_its_retry_stays_harmless(self):
+        # Found by Codex: a plain answer, withdrawn, then retried with --complete completed the request, while its only
+        # answer stayed withdrawn and never reached the requester.
+        for ident in ("ask", "answered"):
+            self.send(ident, kind="request")
+        withdraw = ("withdraw", "--project", "demo", "--agent", "claude", "--id")
+        self.reply("re-ask", "ask")
+        self.run_cli(*withdraw, "re-ask")
+        result = self.reply("re-ask", "ask", "--complete", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"], "cannot complete the reply-to message: the reply under "
+                         "this id was withdrawn; send the answer under a new id")
+        self.assertEqual(self.history("ask"), [])
+        self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "ask")["state"], "queued")
+        self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "re-ask")["state"],
+                         "withdrawn")
+        # A new answer still completes it.
+        self.reply("re-ask-again", "ask", "--complete")
+        self.assertEqual(self.history("ask"), [("claude", "received"), ("claude", "running"), ("claude", "completed")])
+        # A reply that completed its message, withdrawn afterwards: a retry of it changes nothing and is not refused.
+        answer = self.reply("re-answered", "answered", "--complete")
+        withdrawn = self.run_cli(*withdraw, "re-answered")
+        self.assertEqual(self.reply("re-answered", "answered", "--complete"), {**answer, **withdrawn})
+        self.assertEqual(self.history("answered"), [("claude", "received"), ("claude", "running"),
+                                                    ("claude", "completed")])
 
     def test_withdraw_is_refused_for_another_seat_and_for_started_or_finished_work(self):
         for ident in ("running", "done", "rejected", "mine", "old"):
