@@ -15,6 +15,14 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
   or expired before it was started, is refused and nothing is sent; expired work that was already running may
   still be completed. When a retry of a reply that was already stored cannot complete the original, the error
   says the reply is stored.
+- `agent-huddle setup` registers this installation's MCP adapter (`agent-huddle mcp --host HOST`) in each agent
+  host's user-level MCP configuration, once per machine. Without `--yes` it only prints the preview. `--yes`
+  applies it, with byte-for-byte backups and a SHA-256 receipt; `--undo --yes` reverses it by that receipt;
+  `--check` calls one read-only tool through each registration and writes nothing. `--host` limits the hosts and
+  `--no-allow` leaves out Gemini CLI's automatic approval. This changes a rule: Agent Huddle used to write no host
+  settings or MCP configuration, and `setup --yes` does, at user level and only when the owner runs it. It writes
+  no sandbox, approval-policy, permission-list or hook settings. The files are listed in
+  [INSTALL.md](INSTALL.md#optional-mcp-tools-in-every-chat).
 
 **Changed**
 
