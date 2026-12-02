@@ -1129,7 +1129,7 @@ class HuddleTests(unittest.TestCase):
             with self.subTest(reply=ident):
                 self.assertEqual(self.run_cli(*withdraw, ident)["state"], "withdrawn")
 
-    def test_a_withdrawn_reply_never_completes_an_open_message_but_its_retry_stays_harmless(self):
+    def test_a_withdrawn_reply_never_completes_its_message_and_a_retry_with_complete_is_refused(self):
         # Found by Codex: a plain answer, withdrawn, then retried with --complete completed the request, while its only
         # answer stayed withdrawn and never reached the requester.
         for ident in ("ask", "answered"):
@@ -1147,12 +1147,24 @@ class HuddleTests(unittest.TestCase):
         # A new answer still completes it.
         self.reply("re-ask-again", "ask", "--complete")
         self.assertEqual(self.history("ask"), [("claude", "received"), ("claude", "running"), ("claude", "completed")])
-        # A plain reply withdrawn after another answer completed its message: a retry of it changes nothing and is not
-        # refused.
+        # Nor once another answer completed its message: a retry of it with --complete is refused all the same, and a
+        # retry of its send still says it was withdrawn, also once its body is retired.
         answer = self.reply("re-answered", "answered")
         self.reply("re-answered-again", "answered", "--complete")
         withdrawn = self.run_cli(*withdraw, "re-answered")
-        self.assertEqual(self.reply("re-answered", "answered", "--complete"), {**answer, **withdrawn})
+        before = self.snapshot_rows()
+        result = self.reply("re-answered", "answered", "--complete", ok=False)
+        self.assertEqual(json.loads(result.stderr)["error"],
+                         "cannot complete the reply-to message: the reply under this id was withdrawn")
+        self.assertEqual(self.snapshot_rows(), before)
+        self.assertEqual(self.reply("re-answered", "answered"), {**answer, **withdrawn})
+        self.age("re-answered", 86401)
+        self.run_cli("init")
+        for extra in ((), ("--complete",)):
+            with self.subTest(retry=extra):
+                result = self.reply("re-answered", "answered", *extra, ok=False)
+                self.assertEqual(json.loads(result.stderr)["error"], "message withdrawn by its sender and its body was "
+                                 "retired after 24-hour retention; this id cannot be reused")
         self.assertEqual(self.history("answered"), [("claude", "received"), ("claude", "running"),
                                                     ("claude", "completed")])
 

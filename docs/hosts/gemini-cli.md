@@ -43,13 +43,20 @@ only if it equals the preview. It backs up the file byte for byte and records a 
 - Gemini CLI starts its MCP servers when it starts ([MCP](https://geminicli.com/docs/tools/mcp-server/)), so
   each Gemini CLI session has its own adapter. When you say "Join the team", the chat calls `huddle_info`, then
   `huddle_join`. You give no session ID.
-- Gemini CLI sends no chat ID to an MCP server: a tool call carries only a random progress token (Gemini CLI's
-  [code](https://raw.githubusercontent.com/google-gemini/gemini-cli/main/packages/core/src/tools/mcp-client.ts)),
-  and no session variable reaches the server. So the adapter makes a random seat key that lasts as long as the
-  process, and `huddle_info` reports `identity_source: random`.
-- When Gemini CLI disconnects a server, its code closes the server's stdin, then sends SIGTERM and SIGKILL, 2
-  seconds apart. What the CLI does to its servers when it exits is not documented. Once the old process has
-  ended, the next Gemini CLI chat of the same role on this machine takes the seat, a resumed session included.
+- Gemini CLI initializes the stdio server environment with `GEMINI_CLI=1`. That value identifies the host.
+  Its MCP tool call carries a fresh progress token per call. Huddle uses a random key for the lifetime of the
+  adapter process and reports `identity_source: random`.
+  [Gemini CLI host marker](https://github.com/google-gemini/gemini-cli/blob/d2d10b90a3213704c77c31b58cbb5669cfdadecd/packages/core/src/services/shellExecutionService.ts#L79-L84) ·
+  [Server environment](https://github.com/google-gemini/gemini-cli/blob/d2d10b90a3213704c77c31b58cbb5669cfdadecd/packages/core/src/tools/mcp-client.ts#L2534-L2556) ·
+  [Tool-call metadata](https://github.com/google-gemini/gemini-cli/blob/d2d10b90a3213704c77c31b58cbb5669cfdadecd/packages/core/src/tools/mcp-client.ts#L1600-L1616)
+- On normal exit, and when handling SIGINT or SIGTERM, Gemini CLI runs cleanup and asks every MCP client to
+  disconnect. For a local stdio child, its SDK closes stdin and waits up to two seconds. If the child is still
+  running, it sends SIGTERM, waits up to two more seconds, then sends SIGKILL if needed. This sequence was
+  verified in upstream source. Shutdown timing in a live Gemini CLI session remains **UNVERIFIED**. Once the
+  old adapter exits, the next Gemini CLI chat of the same role on this machine can claim the seat.
+  [Gemini CLI cleanup](https://github.com/google-gemini/gemini-cli/blob/d2d10b90a3213704c77c31b58cbb5669cfdadecd/packages/cli/src/utils/cleanup.ts#L130-L196) ·
+  [MCP manager shutdown](https://github.com/google-gemini/gemini-cli/blob/d2d10b90a3213704c77c31b58cbb5669cfdadecd/packages/core/src/tools/mcp-client-manager.ts#L659-L677) ·
+  [SDK stdio shutdown](https://github.com/modelcontextprotocol/typescript-sdk/blob/3b73021a0a2272c0c04c3917bcdb03398b3ec63f/src/client/stdio.ts#L218-L257)
 
 ## What still asks
 

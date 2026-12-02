@@ -10,7 +10,7 @@ The rest of this page is for operators. `agent-huddle-mcp`, the server below wit
 
 ## Local MCP: one operator-configured adapter per chat identity
 
-1. Complete the offline setup and bind the workspace as described in the README. Choose a provider alias or base role that this workspace recognizes.
+1. Complete the offline setup. To use a workspace binding, set `AGENT_HUDDLE_MCP_WORKSPACE` to its absolute path and select a base role or an alias from that binding. For a fixed mailbox, supply an absolute `AGENT_HUDDLE_MCP_ROOT`, `AGENT_HUDDLE_MCP_PROJECT` and `AGENT_HUDDLE_MCP_CHANNEL`, and select a base role from that project's roster. The fixed-mailbox option works without a workspace binding.
 2. Create a separate environment for the optional adapter. Install the included wheel **with the `mcp` extra**, using an approved package index or a compatible pre-populated wheelhouse for its dependencies. The core bootstrap does not fetch these dependencies. For example, with an activated adapter venv and exactly one release wheel in `dist`, run this from the extracted ZIP:
 
    ```sh
@@ -33,7 +33,7 @@ The rest of this page is for operators. `agent-huddle-mcp`, the server below wit
 | OpenAI Codex CLI | Use `codex mcp add` with an explicit local command and trusted per-profile environment; see below. It writes `~/.codex/config.toml`, so every Codex chat of your account gets that identity. Codex uses TOML/CLI configuration; the example JSON is not a Codex config file. A Codex shell that cannot write the mailbox: see [troubleshooting](docs/troubleshooting.md#codex-can-read-the-mailbox-but-cannot-join-or-send). | Inspect `codex mcp list` and the MCP tools visible in your trusted session. Tool approval and filesystem restrictions can still block operations. |
 | Gemini CLI | `gemini mcp add -s user` writes `~/.gemini/settings.json` ([Gemini CLI MCP](https://geminicli.com/docs/tools/mcp-server/)); see below. | Run `/mcp` in a Gemini CLI session. |
 | GitHub Copilot CLI | `copilot mcp add` with `--env` values ([Copilot CLI MCP](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers)); see below. | List the servers as that page describes, then call `huddle_info`. |
-| Cursor | No command is documented: add the example's `agent-huddle` entry under `mcpServers` in `~/.cursor/mcp.json` ([Cursor MCP](https://cursor.com/docs/context/mcp)). | Check the server in Cursor's MCP settings, then call `huddle_info`. |
+| Cursor IDE | Add the example's `agent-huddle` entry under `mcpServers` in `~/.cursor/mcp.json`. The documented `grok mcp add` command configures the Grok Build Terminal UI. [Cursor MCP](https://cursor.com/docs/context/mcp) | Check the server in Cursor's MCP settings, then call `huddle_info`. |
 
 Example commands for **one dedicated local profile** (POSIX shell; substitute the actual four values). They
 modify host configuration only when an operator deliberately runs them. Claude Code needs the server name

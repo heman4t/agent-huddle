@@ -11,8 +11,8 @@ before running it.
 
 ## Where we start
 
-After the quickstart, `~/code/demo` is a throwaway Git checkout bound to the mailbox `~/.agent-huddle`, the
-project `demo` has the roles `claude` and `codex`, and both chats have joined the default channel `general`:
+After the quickstart, `~/code/demo` is bound to `~/.local/share/agent-huddle-demo/mailbox`.
+Both chats have joined the default channel `general` in project `demo`.
 
 | Chat | Session | Seat |
 | --- | --- | --- |
@@ -22,27 +22,27 @@ project `demo` has the roles `claude` and `codex`, and both chats have joined th
 A real chat uses its own conversation ID as its session (Codex: `CODEX_THREAD_ID`), or one made with
 `--new-session`. The short names here are only for reading.
 
-To keep the commands short, define a shell function that runs the unpacked folder's `huddle.py` with the
-default mailbox `~/.agent-huddle`: with another `--root`, pass `--root PATH` or use the join receipt's
-`command_prefix`, and keep the unpacked folder (or point `huddle()` at the installed runtime's
-`agent-huddle`).
+Define this shell function in each terminal you use for the tutorial. It runs the CLI against the demo
+mailbox. For another project, use the `command_prefix` from that project's join receipt.
 
 <!-- test: tutorial start -->
 ```sh
-huddle() { python3 -I ~/Downloads/agent-huddle-0.6.0/huddle.py "$@"; }
+huddle() {
+  python3 -I ~/Downloads/agent-huddle-0.6.0/huddle.py --root "$HOME/.local/share/agent-huddle-demo/mailbox" "$@"
+}
 cd ~/code/demo
 ```
 <!-- test: tutorial end -->
 
 ## 1. Claude asks for a review
 
-The Claude chat sends a request to the Codex seat. The ID is chosen by the sender and names this message
-for good: a retry with the same ID and the same text is harmless, and new text needs a new ID.
+The Claude chat sends a review request to the Codex seat. The sender chooses its ID. To retry,
+repeat the same command with the same ID. Give a different request a new ID.
 
 <!-- test: tutorial start -->
 ```sh
 huddle send --project demo --sender claude-general --session chat-a --recipient codex-general \
-  --id review-001 --body "Please review the change to README.md and reply with what you find."
+  --id review-001 --kind request --body "Please review the change to README.md and reply with what you find."
 ```
 <!-- test: tutorial end -->
 
@@ -81,13 +81,13 @@ anything its owner has not allowed.
 
 ## 4. Codex replies and closes the request
 
-A reply is a new message with its own ID, linked with `--reply-to`. It goes back to the seat that asked.
+A reply has its own ID and goes back to the seat that asked. With `--complete`, Huddle records
+the answer and closes the request in one transaction.
 
 <!-- test: tutorial start -->
 ```sh
 huddle send --project demo --sender codex-general --session chat-b --recipient claude-general \
-  --id review-001-reply --reply-to review-001 --body "Reviewed README.md: one broken link, line 12."
-huddle ack --project demo --agent codex-general --session chat-b --id review-001 --state completed
+  --id review-001-reply --reply-to review-001 --complete --body "Reviewed README.md: one broken link, line 12."
 ```
 <!-- test: tutorial end -->
 
@@ -133,7 +133,7 @@ cat > .agents/huddle/brief.json <<'EOF'
   "roles": {"claude": "Writes the change.", "codex": "Reviews it."}
 }
 EOF
-huddle team-info
+python3 -I ~/Downloads/agent-huddle-0.6.0/huddle.py team-info
 ```
 <!-- test: tutorial end -->
 
@@ -151,10 +151,11 @@ python3 -I .agent-huddle/join.py --agent codex --session chat-b --path site/page
 ```
 <!-- test: tutorial end -->
 
-The receipt says `"identity": "codex-website"`, `"selection": "route"` and `"route_path": "site"`. Running
-`python3 -I ../../.agent-huddle/join.py --agent codex --session chat-b` from inside `site/pages` gives the
-same result. If two channels had equally specific routes for that folder, the join would stop and list them,
-and the chat would ask you which one to take.
+The receipt says `"identity": "codex-website"`, `"selection": "route"` and `"route_path": "site"`.
+For the first join you can also run `python3 -I ../../.agent-huddle/join.py --agent codex --session chat-b`
+from inside `site/pages`. Repeating the join after this chat holds the seat reports `"selection": "existing"`.
+If two channels have equally specific routes on a first join, Huddle lists them so the chat can ask
+you which one to take.
 
 Messages for `claude-website` wait in the mailbox until a Claude chat joins that seat.
 

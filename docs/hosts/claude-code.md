@@ -70,18 +70,19 @@ After a restart:
   can run another program ([security.md](../security.md#why-setup-writes-no-automatic-approval)).
 - **The setup itself**: the preview, then `--yes`, run by you.
 
-Nothing wakes an idle Claude Code chat by default. A chat sees mail when it next runs a tool or gets a prompt;
-the notice hook in [hosts.md](../hosts.md#claude-code) adds a one-line notice then. The adapter's wake for Claude
-Code is opt-in and off by default, because:
+Agent Huddle's Claude Code wake is off by default. The [notice hook](../hosts.md#claude-code) can show a
+one-line notice when the chat next runs. Anthropic documents that a delivered peer message starts a new turn
+in an idle, running Claude Code session. The receiving session's `crossSessionInbound` setting can hold or
+refuse a message. [Claude Code cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging)
 
-- the format of a message after the auth line of Claude Code's
-  [cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) is not documented;
-- a user reports that a message that arrives while a permission prompt is open cancels the prompt as a
-  rejection ([issue 93720](https://github.com/anthropics/claude-code/issues/93720));
-- the message reaches the model as plain text, like something you typed.
+With `--wake`, the adapter posts a fixed notice to its own session's inbox socket. Anthropic documents the
+socket and its authentication line. The following message format used by Huddle comes from a user report.
+The same report describes a post cancelling an open permission prompt.
+[Inbox socket documentation](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket) ·
+[Claude Code issue 93720](https://github.com/anthropics/claude-code/issues/93720)
 
-On the desktop app, on 2 December 2026, the messaging socket and token variables were present in an MCP server
-process (names checked, not values). Whether a post from the adapter starts a turn: UNVERIFIED.
+On 2 December 2026, the socket and token variable names were observed in a desktop MCP server process.
+Whether an opt-in Huddle notice reaches an idle desktop chat and starts a turn remains **UNVERIFIED**.
 
 ## What cannot be done
 

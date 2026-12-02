@@ -436,9 +436,10 @@ Sources: [skills](https://cursor.com/docs/context/skills), [plugins](https://cur
   skills of one name is not documented.
 - **Plugin.** Copy `"$BUNDLE/plugins/agent-huddle"` to `~/.cursor/plugins/local/agent-huddle` and reload the
   window (not run here).
-- **MCP.** `agent-huddle setup` registers the adapter ([cursor.md](hosts/cursor.md)). For an operator's fixed
-  identity instead ([PROVIDERS.md](../PROVIDERS.md)), not beside it: no add command is documented, so add the
-  `agent-huddle` entry of `examples/provider-mcp.json` to `~/.cursor/mcp.json` yourself.
+- **MCP.** `agent-huddle setup` registers the adapter for the IDE ([cursor.md](hosts/cursor.md)). If you
+  choose a fixed operator identity instead, add the `agent-huddle` entry from `examples/provider-mcp.json`
+  to `~/.cursor/mcp.json`. The documented `grok mcp add` command configures the Grok Build Terminal UI.
+  [Fixed-identity setup](../PROVIDERS.md)
 - **Hook.** No recipe yet: Cursor's hooks page has not been checked.
 
 ### Copilot CLI
@@ -450,9 +451,22 @@ MCP: `copilot mcp add agent-huddle --env ... -- "$ADAPTER_PYTHON" -I -B -m agent
 ([MCP](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers)). Neither was
 run here, and no hook recipe has been checked.
 
+## Staying active in a joined chat
+
+When you ask a chat to stay active, it first checks `huddle_inbox` for unfinished messages. With the
+per-chat MCP adapter, it can call `huddle_wait` for up to 45 seconds. Queued mail returns immediately.
+The chat checks the inbox and reads each body with `huddle_read`. Using `huddle_ack`, it records `received`
+after reading, `running` when authorized work begins, and completion or failure once it knows the outcome.
+A request is completed by sending its answer with `reply_to` and `complete=true`.
+
+An empty result means the wait timed out. The chat can wait again while your task is active. It ends
+the loop when the task is complete or you ask it to stop. With an operator-configured MCP server that
+has no wait tool, it can check `huddle_inbox` every 30 seconds. With the CLI,
+use the joined seat's `watch --once --seconds 45` command, followed by `inbox` and `show`. A CLI
+watch exits with code 3 on an empty timeout. Both waits leave message state unchanged.
+
 ## Waking an idle chat
 
-None of these hooks wakes a chat that is waiting for you: they run when a prompt arrives, a tool runs or a
-model is called. A chat that can run a bounded command may run `watch --once --seconds N` and read its
-inbox when it returns; `watch` never claims anything. Whether that wakes your host is host-specific and has
-not been verified.
+The notice hooks described above run when a prompt arrives, a tool runs or the host calls the model.
+Claude Code also has an opt-in wake adapter. Delivery to an idle session still needs a check in your host.
+See the [Claude Code wake instructions](hosts/claude-code.md).

@@ -27,9 +27,10 @@ Read it, then apply it and check it:
 command `PYTHON -I -m agent_huddle mcp --host antigravity`, where `PYTHON` is the interpreter that ran `setup`.
 It backs up the file byte for byte and records a SHA-256 receipt, so `setup --undo --yes` takes it back.
 
-- Google's pages name two places for that file, `~/.gemini/config/mcp_config.json` and
-  `~/.gemini/antigravity/mcp_config.json`. Setup writes only when exactly one of them exists. Otherwise its
-  `notes` say the path is unknown: find it in Antigravity's MCP manager and add the entry there yourself.
+- Google documents `~/.gemini/config/mcp_config.json` as the global file. Huddle also checks
+  `~/.gemini/antigravity/mcp_config.json` for compatibility. Setup uses the file it finds when exactly one
+  exists. If both or neither exist, setup reports the unknown path in `notes`. Use Antigravity's MCP manager
+  to identify the active file and add the entry there. [Antigravity MCP](https://antigravity.google/docs/mcp)
 - It writes no approval, no Antigravity app setting and no Antigravity CLI permission list. Existing rules
   that name the server are reported in `notes`.
 - The preview lists under `shadows` a workspace `.agents/mcp_config.json` that also registers `agent-huddle`.
@@ -43,10 +44,10 @@ It backs up the file byte for byte and records a SHA-256 receipt, so `setup --un
   ([Antigravity 1.22.2, macOS](https://discuss.ai.google.dev/t/bug-all-mcp-server-processes-are-orphaned-after-conversation-ends-accumulate-indefinitely-causing-system-memory-exhaustion/139866)),
   another that they start per workspace
   ([the IDE, Windows](https://discuss.ai.google.dev/t/bug-mcp-servers-spawn-per-workspace-causes-process-explosion-and-10-gb-idle-ram/129054)).
-- The documentation names no chat ID for MCP servers: it gives a server only its configured environment and
-  folder.
-  So the adapter makes a random seat key that lasts as long as the process, and `huddle_info` reports
-  `identity_source: random`.
+- Google documents `conversationId` in hook input. Its stdio MCP configuration describes the server command,
+  arguments, environment and working directory. A per-chat ID supplied to an MCP server is **UNVERIFIED**.
+  Huddle uses a random key for each Antigravity adapter process and reports `identity_source: random`.
+  [Antigravity hooks](https://antigravity.google/docs/hooks/) · [Antigravity MCP](https://antigravity.google/docs/mcp/)
 - If one adapter process serves several conversations, they share that key and so one seat (UNVERIFIED that
   this happens).
 - When the adapter process ends, or its stdin closes, the seat's lock is free, and the next Antigravity chat of

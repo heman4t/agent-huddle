@@ -17,7 +17,8 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
-from .channels import MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting, parse_seat, prompt, roster
+from .channels import (FINISHED, FINISHED_SQL, MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting,
+                       parse_seat, prompt, roster)
 from .diagnostics import _schema
 
 TRANSITIONS = {
@@ -34,10 +35,6 @@ RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (fa
                     "withdrawn": "withdrawn by its sender"}
 # Before work starts, a sender may withdraw its message: a terminal state, reached outside the ack machine.
 WITHDRAWABLE = ("queued", "received")
-# The final states: nothing more is owed, and the body is retired 24h after the last change. As SQL, for the
-# queries that must match the partial indexes, which name the same states.
-FINISHED = ("completed", "failed", "withdrawn")
-FINISHED_SQL = "(" + ",".join(f"'{state}'" for state in FINISHED) + ")"
 # What a message asks of its recipient: a note nothing, a request an answer, a handoff each acknowledgement.
 KINDS = ("note", "request", "handoff")
 # What every message was before kinds existed: it is acknowledged step by step.
@@ -437,17 +434,18 @@ class Mailbox(ChannelStore):
         message only, and an expired one only if no step left is receiving or starting it, which an expired message
         cannot take. A note closes in one step, as ack allows; other kinds take every step. A new reply never completes
         a message twice; a retry of the reply that completed it is harmless. A withdrawn reply, never seen by its
-        recipient, completes nothing that is still open, and the reply that completed a message, named in each step's
-        history, cannot be withdrawn. This is how a request is completed.
+        recipient, completes nothing, and a retry of it is refused even once the message is completed; the reply that
+        completed a message, named in each step's history, cannot be withdrawn. This is how a request is completed.
         """
         original = self.get(reply.project, reply.reply_to)
         problem = None
         if original.state in ("failed", "withdrawn") or (new and original.state == "completed"):
             problem = f"it is already {original.state}"
-        elif reply.state == "withdrawn" and original.state != "completed":
-            # A withdrawn reply never reaches its recipient, so it cannot be the answer that completes the message.
-            raise ProtocolError("cannot complete the reply-to message: the reply under this id was withdrawn; "
-                                "send the answer under a new id")
+        elif reply.state == "withdrawn":
+            # A withdrawn reply never reaches its recipient, so it is never the answer that completes the message, not
+            # even one another answer completed. Only an open message still takes an answer under a new id.
+            hint = "" if original.state == "completed" else "; send the answer under a new id"
+            raise ProtocolError(f"cannot complete the reply-to message: the reply under this id was withdrawn{hint}")
         else:
             steps = ("queued", "received", "running", "completed")
             path = ("completed",) if original.kind == "note" else steps[steps.index(original.state) + 1:]
