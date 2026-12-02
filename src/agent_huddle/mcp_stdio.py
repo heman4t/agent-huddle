@@ -65,6 +65,11 @@ class ToolError(Exception):
     """Raised by a handler for a failure the model should read: its message becomes an `isError` result."""
 
 
+class Text(str):
+    """A handler's answer sent as this text itself: not JSON-encoded again, and with no structured copy. For a line the
+    caller has already escaped, such as a message body inside cli.json_line."""
+
+
 class RpcError(Exception):
     """A JSON-RPC error answer to the request at hand."""
 
@@ -282,7 +287,7 @@ class _Server:
             value = tool.handler(dict(arguments), dict(meta))
             # The model reads the characters (the wire line escapes them). NaN and Infinity are not JSON, and a host's
             # strict parser would reject the whole line, so they raise ValueError here and the call fails instead.
-            text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+            text = str(value) if isinstance(value, Text) else json.dumps(value, ensure_ascii=False, allow_nan=False)
         except ToolError as error:
             return {"content": [{"type": "text", "text": str(error)}], "isError": True}
         # A handler bug, sys.exit() included: name its type only, since its message may hold private values. This runs

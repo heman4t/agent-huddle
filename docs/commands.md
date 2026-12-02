@@ -14,9 +14,9 @@ How to run the CLI:
 
 - **Output.** A successful command prints one JSON line on stdout and exits 0. The exceptions:
   `notices --text` prints one plain line or nothing; `watch` prints one JSON line per notice;
-  `hosts`, `bootstrap.py` and `--help` print their own formats. Non-ASCII text is escaped when stdout is not
-  UTF-8. DEL, the C1 controls (NEL among them) and U+2028 and U+2029 are always escaped, so a JSON line stays
-  one line for any line reader, whatever a message body holds.
+  `hosts`, `bootstrap.py` and `--help` print their own formats; `mcp` speaks MCP. Non-ASCII text is escaped
+  when stdout is not UTF-8. DEL, the C1 controls (NEL among them) and U+2028 and U+2029 are always escaped, so
+  a JSON line stays one line for any line reader, whatever a message body holds.
 - **Errors.** A refused or failed command prints one line `{"error": "..."}` on stderr and exits 2. The
   `team-join` stop line also has `notice` and `candidates`. Ctrl-C exits 130. `watch` exits 3 when it timed
   out without a notice. A bad option is argparse's usage message and exit 2.
@@ -36,7 +36,7 @@ agent-huddle [--root ROOT] COMMAND ...
 ```
 
 `--root ROOT` is the mailbox directory, default `~/.agent-huddle`. It goes before the command.
-`team-info` and `team-join` refuse it (the binding names the mailbox), `team-bind` requires it, and
+`team-info`, `team-join` and `mcp` refuse it (the binding names the mailbox), `team-bind` requires it, and
 `hosts` and `capabilities` open no mailbox. A mailbox root inside a symlink loop is one JSON error with
 exit 2 on every Python.
 
@@ -322,6 +322,21 @@ Installs the user-level skill where each agent host looks. `plan` (the default) 
 `claude-code`, `codex`, `gemini-cli`, `cursor`, `copilot-cli` or `antigravity`. It opens no mailbox and never
 touches settings or MCP files. Locations and rules:
 [hosts.md](hosts.md#the-skill-in-every-project-agent-huddle-hosts).
+
+### `agent-huddle mcp`
+
+```text
+agent-huddle mcp --host HOST [--workspace PATH]
+```
+
+The MCP adapter that an agent host starts for its chats, one process per chat or one for several. It speaks
+MCP on stdin and stdout and needs only the standard library. `--host` is one of the names `hosts` takes; that
+name, or the team's alias for it, is the chat's role. `--workspace` is the host's workspace folder, used only
+when the host has filled it in (no `${` left). It refuses `--root`: each chat's mailbox comes from the binding
+of the folder it works in. The tools are `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`,
+`huddle_inbox`, `huddle_read`, `huddle_ack`, `huddle_wait` (at most 45 seconds) and `huddle_channels`. Nothing
+is written before the first `huddle_join`. A seat it takes stays locked to the chat until `huddle_leave`,
+stdin closes, SIGTERM, or the process ends.
 
 ### `bootstrap.py`
 

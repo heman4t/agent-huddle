@@ -18,13 +18,8 @@ from .channels import ProtocolError, SESSION, channel_seats, roster
 from .cli import RETENTION_SECONDS, json_line, load_configuration, validate_id
 from .diagnostics import doctor
 from .discovery import discover
-from .mailbox_ops import _ExistingMailbox, _mail  # noqa: F401  both stay importable from here
+from .mailbox_ops import _UNAVAILABLE, _ExistingMailbox, _mail  # noqa: F401  all stay importable from here
 from .team import team_join_registration
-
-# Protocol errors that tell a missing ID apart from another seat's message. At this boundary
-# both answer alike, so tool calls cannot probe which IDs exist on other channels.
-_UNAVAILABLE = frozenset(("message not found", "only recipient may acknowledge",
-                          "reply must reverse original participants"))
 
 
 @dataclass

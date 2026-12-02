@@ -12,6 +12,11 @@ from .channels import ProtocolError, channel_seats, roster
 from .cli import Mailbox, load_configuration
 from .diagnostics import _schema
 
+# Protocol errors that tell a missing ID apart from another seat's message. At this boundary
+# both answer alike, so tool calls cannot probe which IDs exist on other channels.
+_UNAVAILABLE = frozenset(("message not found", "only recipient may acknowledge",
+                          "reply must reverse original participants"))
+
 
 class _ExistingMailbox(Mailbox):
     """Reuse protocol operations without bootstrapping the store."""

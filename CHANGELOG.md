@@ -6,6 +6,17 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
 
 **Added**
 
+- `agent-huddle mcp --host HOST [--workspace PATH]`: an MCP adapter that needs only the standard library, for an
+  agent host to start for its chats. A chat joins with `huddle_join` and no session ID from the owner. The
+  adapter finds the project from the host's workspace folder, the role from `--host` or the team's alias for
+  it, and the chat's seat key from the host's chat ID (Codex `_meta.threadId`, Claude Code
+  `CLAUDE_CODE_SESSION_ID`) or else a random key. The key is an HMAC under a machine secret that the first join
+  creates (`machine.key` in `~/.config/agent-huddle/`, `%LOCALAPPDATA%\agent-huddle\` on Windows), and no tool
+  shows it. While the chat runs, a lock file in the mailbox's `leases/` folder holds its seat; once its process
+  ends, another chat of the same role on this machine may take that seat at once. A seat joined from the CLI is
+  never taken over. Its tools are `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`, `huddle_inbox`,
+  `huddle_read`, `huddle_ack`, `huddle_wait` (up to 45 seconds) and `huddle_channels`. `agent-huddle-mcp` is
+  unchanged.
 - `send` and the MCP `huddle_send` report `recipient_seat`: `held` when a chat holds the recipient's seat,
   `vacant` when none does, `not_a_seat` for a base agent. A sender can tell "nobody is there" from "not read
   yet". The other fields are unchanged.
