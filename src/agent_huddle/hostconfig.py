@@ -327,7 +327,7 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
                 if "previous" not in row and "entry_sha256" in row:
                     row["previous_entry_sha256"] = row["entry_sha256"]
                 if edit.host == "codex":
-                    row["entry_sha256"] = _file_hash(_codex_block(edit.after.decode("utf-8"))[0].encode())
+                    row["entry_sha256"] = _codex_fingerprint(_codex_block(edit.after.decode("utf-8")))
                 else:
                     row["entry_sha256"] = _json_entry_hash(_formats_json(edit.after)["mcpServers"]["agent-huddle"])
             row.update(previous=old, after=_file_hash(edit.after))
@@ -500,11 +500,18 @@ def _json_entry_hash(entry):
 
 
 def _codex_block(text):
+    # An editor may turn the file into CRLF or drop its final newline. Removal still checks the remaining TOML.
     if text.count(_CODEX_MARK) == 1 and text.count(_CODEX_END) == 1:
-        block = re.search(r"^" + _CODEX_MARK + r"\n.*?^" + _CODEX_END + r"\n", text, re.M | re.S)
+        block = re.search(r"^" + _CODEX_MARK + r"\r?\n.*?^" + _CODEX_END + r"(?:\r?\n|\Z)", text, re.M | re.S)
         if block is not None:
             return block
     raise ValueError("missing or conflicting Codex setup markers")
+
+
+def _codex_fingerprint(block):
+    """The block's digest as setup wrote it, with LF line ends and a final newline."""
+    text = block[0].replace("\r\n", "\n")
+    return _file_hash((text if text.endswith("\n") else text + "\n").encode())
 
 
 def _entry_matches(row, host, data):
@@ -565,7 +572,7 @@ def _entry_removal(host, data, original):
             config.pop("mcp_servers")
         if config != after:
             raise ValueError("removing the Codex block would change other settings")
-        return _file_hash(block[0].encode()), trimmed.encode()
+        return _codex_fingerprint(block), trimmed.encode()
 
     config = _formats_json(data)
     servers = config.get("mcpServers", {})

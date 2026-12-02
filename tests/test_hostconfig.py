@@ -975,6 +975,20 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertEqual(path.read_bytes(), prefix + tail)
         self.assertFalse(hostconfig.read_receipt(Path(done["receipt"]).parent)["files"])
 
+    def test_undo_removes_the_codex_block_after_an_editor_changes_line_endings(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        for change, left in ((lambda data: data.replace(b"\n", b"\r\n"), b'model = "owner"\r\n'),
+                             (lambda data: data.rstrip(b"\n"), b'model = "owner"\n')):
+            with self.subTest(left=left):
+                path.write_bytes(b'model = "owner"\n')
+                self.setup_command(("codex",), yes=True)
+                path.write_bytes(change(path.read_bytes()))
+                result = self.setup_command(None, undo=True, yes=True)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["result"]["unregistered"], [str(path)])
+                self.assertEqual(path.read_bytes(), left)
+
     def test_removing_the_only_huddle_entry_preserves_new_settings_and_current_mode(self):
         done = self.setup_command(yes=True)
         path = Path(done["edits"][0]["path"])
