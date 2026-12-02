@@ -278,6 +278,29 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual([m["message_id"] for m in self.call(adapter, "huddle_inbox", meta={"threadId": "thread-a"})
                           ["messages"]], ["m-1"])
 
+    def test_a_join_without_arguments_takes_back_a_seat_whose_adapter_chat_has_ended(self):
+        # Review finding: with no default channel and one channel, the only seat counted as occupied for good.
+        workspace = self.top / "undefaulted"
+        workspace.mkdir()
+        bind(workspace, self.root, "demo", None, {})
+        first = self.adapter(cwd=str(workspace))
+        self.call(first, "huddle_join", {"channel": "build"}, {"threadId": "thread-a"})
+        second = self.adapter(cwd=str(workspace))
+        self.assertIn("no vacant channel", self.failure(second, "huddle_join", meta={"threadId": "thread-b"}))
+        first.close()  # its process ends
+        taken = self.call(second, "huddle_join", meta={"threadId": "thread-b"})
+        self.assertEqual((taken["status"], taken["selection"], taken["identity"]), ("joined", "waiting", "codex-build"))
+        self.assertEqual(self.seats(), {"codex-build": derived(self.key_file.read_bytes(), "codex", "thread-b")})
+
+    def test_a_join_without_arguments_never_counts_a_cli_seat_as_vacant(self):
+        workspace = self.top / "undefaulted"
+        workspace.mkdir()
+        registration = bind(workspace, self.root, "demo", None, {})
+        team_join_registration(registration, "codex", "cli-session", "build")
+        self.assertIn("no vacant channel", self.failure(self.adapter(cwd=str(workspace)), "huddle_join",
+                                                        meta={"threadId": "thread-b"}))
+        self.assertEqual(self.seats(), {"codex-build": "cli-session"})
+
     def test_doctor_and_backup_accept_a_store_with_adapter_seats(self):
         from agent_huddle.diagnostics import doctor
         from agent_huddle.snapshot import backup

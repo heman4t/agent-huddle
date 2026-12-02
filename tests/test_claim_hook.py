@@ -138,6 +138,31 @@ class ClaimHookTests(unittest.TestCase):
         with closing(self.observer()) as db:
             self.assertEqual(self.owner(db), ("session-a",))
 
+    def test_a_reclaimable_seat_counts_as_vacant_in_the_channel_choice(self):
+        self.join(session="session-old")
+        undefaulted = {**self.reg, "default_channel": None}  # so the choice looks at the waiting seats
+        asked = []
+
+        def reclaimable(db, project, role, identity):
+            self.assertTrue(db.in_transaction)
+            asked.append((project, role, identity))
+            return answer
+
+        def evict(db, project, role, identity, previous, requested, on_rollback):
+            db.execute("DELETE FROM seats WHERE project=? AND identity=? AND session=?", (project, identity, previous))
+
+        answer = False
+        with self.assertRaisesRegex(ValueError, "no vacant channel"):
+            team.team_join_registration(undefaulted, "builder", "session-a", None, lease_claim=evict,
+                                        reclaimable=reclaimable)
+        answer = True
+        joined = team.team_join_registration(undefaulted, "builder", "session-a", None, lease_claim=evict,
+                                             reclaimable=reclaimable)
+        self.assertEqual((joined["selection"], joined["identity"]), ("waiting", "builder-work"))
+        self.assertEqual(asked, [("demo", "builder", "builder-work")] * 2)
+        with closing(self.observer()) as db:
+            self.assertEqual(self.owner(db), ("session-a",))
+
     def test_leave_callback_observes_committed_absence_and_available_writer(self):
         self.join()
         seen = []

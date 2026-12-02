@@ -11,8 +11,9 @@ The lease ends with huddle_leave, at stdin EOF or SIGTERM (serve() returns, then
 process, however it ends. With the seat row, the join records in the same transaction which adapter chat holds the
 seat (the adapter_seats table): its session, role, host and this machine's fingerprint (chatseat.py). Another chat
 takes a held seat over only when that record exists and names this machine and this chat's role, project and seat,
-and the seat's lease is free; it then gets the seat at once. A seat with no record, which is every seat joined from
-the CLI whatever its session text, is never taken over.
+and the seat's lease is free; it then gets the seat at once, and a huddle_join that names no channel counts that
+seat as vacant when it chooses one. A seat with no record, which is every seat joined from the CLI whatever its
+session text, is never taken over.
 The seat key is the seat's session: no result, error or output shows it, and no tool takes a session, take-over,
 machine key or root. Nothing is written before the first huddle_join, which may create the machine key.
 """
@@ -259,9 +260,25 @@ class Adapter:
             record(db, project, role, identity, requested)
             taken.append(lease)
 
+        def reclaimable(db, project, role, identity):
+            """In the channel choice: a held seat that claim would take over, as its adapter chat has ended."""
+            owner = _owner(db, project, identity)
+            if owner is None or owner[1:] != (role, keys.fingerprint):
+                return False
+            path = lease_path(root, project, identity)
+            with self._lock:
+                if path in self._leases:
+                    return False  # a chat of this process holds it
+            lease = Lease.try_acquire(path)
+            if lease is None:
+                return False
+            lease.close()  # claim takes it again in this transaction
+            return True
+
         try:
             result = team_join_registration(registration, self.host, key.key, given["channel"],
-                                            path=Path(place["workspace"]), lease_claim=claim)
+                                            path=Path(place["workspace"]), lease_claim=claim,
+                                            reclaimable=reclaimable)
         except ChannelChoice as stop:
             return {"status": "choose_channel", "problem": stop.problem, "candidates": stop.candidates,
                     "notice": NOTICE, "next": "Ask the owner which channel to join, then call huddle_join with it."}
