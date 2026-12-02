@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_huddle import pairing
+from agent_huddle.cli import Mailbox
 from agent_huddle.netapi import WireError
 from agent_huddle.grants import PairingStore
 
@@ -369,6 +370,11 @@ class PairingStoreTests(unittest.TestCase):
         self.assertEqual(self.store.authenticate(credential, peer_ip="192.0.2.8"), {**self.grant, "machine_id": machine,
                                                                                    "hub_id": hub})
         self.assertEqual(legacy.read_bytes(), before)  # A read never migrates or writes the hub.
+        self.make_mailbox()
+        with self.store.seat_transaction(credential, peer_ip="192.0.2.8") as (db, principal):
+            self.assertEqual(principal["machine_id"], machine)
+            self.assertEqual(db.execute("PRAGMA net.user_version").fetchone(), (1,))
+        self.assertEqual(legacy.read_bytes(), before)
         self.store.initialize()
         self.store.initialize()
         self.assertEqual(self.store.authenticate(credential, peer_ip="192.0.2.8")["machine_id"], machine)
@@ -420,3 +426,104 @@ class PairingStoreTests(unittest.TestCase):
     def test_ipv4_mapped_transport_uses_the_ipv4_grant_for_pairing_and_authentication(self):
         reply, _ = self.redeem(self.invite(from_cidr="192.0.2.0/24"), "::ffff:192.0.2.8")
         self.assertEqual(self.store.authenticate(reply["credential"], peer_ip="::ffff:192.0.2.8")["project"], "demo")
+
+    def make_mailbox(self):
+        Mailbox(self.path.parent, {"demo": {"builder"}}).close()
+        return self.path.with_name("mailbox.sqlite3")
+
+    def put_seat(self, db, machine, identity, session):
+        db.execute("INSERT INTO seats VALUES('demo',?,?,0)", (identity, session))
+        db.execute("INSERT INTO remote_seats(project,identity,machine_id,session,renewed_at,role) "
+                   "VALUES('demo',?,?,?,0,'builder')", (identity, machine, session))
+
+    def test_seat_transaction_locks_the_grant_and_rolls_back_mail_on_failure(self):
+        mailbox = self.make_mailbox()
+        paired, _ = self.redeem(self.invite(from_cidr="192.0.2.0/24"))
+        with self.assertRaises(WireError) as denied:
+            with self.store.seat_transaction(paired["credential"], peer_ip="203.0.113.9"):
+                self.fail("wrong transport peer")
+        self.assertEqual(denied.exception.status, 401)
+        with closing(sqlite3.connect(mailbox)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='remote_seats'").fetchone())
+        with self.assertRaisesRegex(RuntimeError, "injected failure"):
+            with self.store.seat_transaction(paired["credential"], peer_ip="192.0.2.8") as (db, principal):
+                self.assertEqual(principal, self.store.authenticate(paired["credential"], peer_ip="192.0.2.8"))
+                self.assertEqual(db.execute("SELECT name FROM pragma_database_list WHERE seq=0").fetchone(), ("main",))
+                with closing(sqlite3.connect(self.path, timeout=0)) as competing:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        competing.execute("BEGIN IMMEDIATE")
+                self.put_seat(db, principal["machine_id"], "builder-work", "demo-session")
+                raise RuntimeError("injected failure")
+        with closing(sqlite3.connect(mailbox)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM seats").fetchone(), (0,))
+
+    def test_seat_transaction_never_creates_missing_databases_or_directories(self):
+        paired, _ = self.redeem(self.invite())
+        absent = self.path.with_name("mailbox.sqlite3")
+        with self.assertRaises(WireError) as refused:
+            with self.store.seat_transaction(paired["credential"], peer_ip="192.0.2.8"):
+                self.fail("missing mailbox")
+        self.assertEqual(refused.exception.status, 500)
+        self.assertFalse(absent.exists())
+        self.make_mailbox()
+        self.path.unlink()
+        with self.assertRaises(WireError):
+            with self.store.seat_transaction(paired["credential"], peer_ip="192.0.2.8"):
+                self.fail("missing network store")
+        self.assertFalse(self.path.exists())
+        missing = self.path.parent / "absent"
+        with self.assertRaises(WireError):
+            with PairingStore(missing / self.path.name).seat_transaction(paired["credential"], peer_ip="192.0.2.8"):
+                self.fail("missing directory")
+        self.assertFalse(missing.exists())
+
+    def test_revoke_releases_only_exact_seats_and_drops_stale_ledger_entries(self):
+        mailbox = self.make_mailbox()
+        first, _ = self.redeem(self.invite())
+        other, _ = self.redeem(self.invite())
+        with self.store.seat_transaction(first["credential"], peer_ip="192.0.2.8") as (db, principal):
+            self.put_seat(db, principal["machine_id"], "builder-work", "first")
+            self.put_seat(db, principal["machine_id"], "builder-rebound", "old")
+            self.put_seat(db, other["machine_id"], "builder-other", "other")
+            db.execute("UPDATE seats SET session='local' WHERE identity='builder-rebound'")
+            db.execute("INSERT INTO seats VALUES('demo','builder-local','prior-cli',0)")
+            db.execute("INSERT INTO messages VALUES('demo','id','builder-local','builder-work',NULL,'body',0,"
+                       "100,'received',0,'handoff')")
+            db.execute("INSERT INTO acknowledgments VALUES(1,'demo','id','builder-work','received',0,NULL)")
+        self.assertTrue(self.store.revoke(first["machine_id"], project="demo")["revoked"])
+        with closing(sqlite3.connect(mailbox)) as db:
+            self.assertEqual(set(db.execute("SELECT session FROM seats")), {("local",), ("other",), ("prior-cli",)})
+            self.assertEqual(db.execute("SELECT machine_id FROM remote_seats").fetchall(), [(other["machine_id"],)])
+            self.assertEqual(db.execute("SELECT body FROM messages").fetchall(), [("body",)])
+            self.assertEqual(db.execute("SELECT state FROM acknowledgments").fetchall(), [("received",)])
+
+    def test_interrupted_wal_revoke_recovers_on_retry_restart_or_another_authorized_join(self):
+        mailbox = self.make_mailbox()
+        other, _ = self.redeem(self.invite(name="other"))
+        with closing(sqlite3.connect(mailbox)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        for recover in ("name", "restart", "join"):
+            with self.subTest(recovery=recover):
+                paired, _ = self.redeem(self.invite())
+                with self.store.seat_transaction(paired["credential"], peer_ip="192.0.2.8") as (db, principal):
+                    self.put_seat(db, principal["machine_id"], "builder-work", "held")
+                with closing(sqlite3.connect(mailbox)) as blocker:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    with patch("agent_huddle.grants._BUSY_SECONDS", 0.01), self.assertRaises(WireError) as failed:
+                        self.store.revoke("laptop", project="demo")
+                    self.assertEqual(failed.exception.status, 503)
+                    self.assertIn("credential revoked", str(failed.exception))
+                    self.assertIn(paired["machine_id"], str(failed.exception))
+                    self.assertEqual(self.auth_refused(paired["credential"]), "machine authentication refused")
+                    self.assertEqual(blocker.execute("SELECT count(*) FROM seats").fetchone(), (1,))
+                if recover == "name":
+                    self.assertFalse(self.store.revoke("laptop", project="demo")["revoked"])
+                elif recover == "restart":
+                    PairingStore(self.path).initialize()
+                else:
+                    with self.store.seat_transaction(other["credential"], peer_ip="192.0.2.8") as (db, _):
+                        self.assertEqual(db.execute("SELECT count(*) FROM seats").fetchone(), (0,))
+                with closing(sqlite3.connect(mailbox)) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM seats").fetchone(), (0,))
+                    self.assertEqual(db.execute("SELECT count(*) FROM remote_seats").fetchone(), (0,))
+                    self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))

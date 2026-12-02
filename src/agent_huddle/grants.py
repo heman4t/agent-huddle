@@ -17,7 +17,8 @@ import time
 
 from . import pairing
 from .channels import CHANNEL
-from .cli import ID_PATTERN
+from .cli import ID_PATTERN, upgrade
+from .diagnostics import _schema
 from .netapi import MAX_FRAME, WireError, transport_peer
 from .workspace import normal_origin
 
@@ -129,12 +130,13 @@ class PairingStore:
     def __init__(self, path: Path):
         self.path = Path(path).absolute()
 
-    def _files(self):
-        _private(self.path.parent, directory=True)
-        _private(self.path)
+    @staticmethod
+    def _files(path):
+        _private(path.parent, directory=True)
+        _private(path)
         for suffix in ("-journal", "-wal", "-shm"):
             try:
-                _private(Path(str(self.path) + suffix))
+                _private(Path(str(path) + suffix))
             except FileNotFoundError:
                 pass
 
@@ -156,26 +158,35 @@ class PairingStore:
                 db.execute("SELECT invite_key, expires, name, grant_json, from_cidr, grant_expires_at FROM invites LIMIT 0")
                 db.execute("SELECT machine_id, name, project, secret_hash, grant_json, from_cidr, grant_expires_at "
                            "FROM machines LIMIT 0")
-                return
-            if (application_id or db.execute("PRAGMA user_version").fetchone()[0]
-                    or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()):
-                raise ValueError("expected an empty file or an existing pairing store")
-            db.execute("CREATE TABLE hub(singleton INTEGER PRIMARY KEY CHECK(singleton=1), hub_id TEXT NOT NULL)")
-            db.execute("INSERT INTO hub VALUES(1, ?)", (secrets.token_hex(_ID_BYTES),))
-            db.execute("CREATE TABLE invites(invite_key BLOB PRIMARY KEY NOT NULL, expires REAL NOT NULL, "
-                       "name TEXT NOT NULL, grant_json TEXT NOT NULL, from_cidr TEXT, grant_expires_at REAL)")
-            db.execute("CREATE TABLE machines(machine_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, "
-                       "project TEXT NOT NULL, secret_hash BLOB NOT NULL, grant_json TEXT NOT NULL, from_cidr TEXT, "
-                       "grant_expires_at REAL)")
-            db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
-            db.execute("PRAGMA user_version=2")
+            else:
+                if (application_id or db.execute("PRAGMA user_version").fetchone()[0]
+                        or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()):
+                    raise ValueError("expected an empty file or an existing pairing store")
+                db.execute("CREATE TABLE hub(singleton INTEGER PRIMARY KEY CHECK(singleton=1), hub_id TEXT NOT NULL)")
+                db.execute("INSERT INTO hub VALUES(1, ?)", (secrets.token_hex(_ID_BYTES),))
+                db.execute("CREATE TABLE invites(invite_key BLOB PRIMARY KEY NOT NULL, expires REAL NOT NULL, "
+                           "name TEXT NOT NULL, grant_json TEXT NOT NULL, from_cidr TEXT, grant_expires_at REAL)")
+                db.execute("CREATE TABLE machines(machine_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, "
+                           "project TEXT NOT NULL, secret_hash BLOB NOT NULL, grant_json TEXT NOT NULL, from_cidr TEXT, "
+                           "grant_expires_at REAL)")
+                db.execute(f"PRAGMA application_id={_APPLICATION_ID}")
+                db.execute("PRAGMA user_version=2")
+        self._recover_seats()
 
     @contextmanager
-    def _connection(self, *, initializing=False, read_only=False, operator=False):
+    def _connection(self, *, initializing=False, read_only=False, operator=False, mailbox=False):
         try:
-            self._files()
+            self._files(self.path)
+            main = self.path.with_name("mailbox.sqlite3") if mailbox else self.path
             mode = "ro" if read_only else "rw"
-            with closing(sqlite3.connect(self.path.as_uri() + "?mode=" + mode, uri=True, timeout=_BUSY_SECONDS)) as db:
+            if mailbox:
+                self._files(main)
+            with closing(sqlite3.connect(main.as_uri() + "?mode=" + mode, uri=True, timeout=_BUSY_SECONDS)) as db:
+                schema = "main"
+                if mailbox:
+                    db.execute("ATTACH DATABASE ? AS net", (self.path.as_uri() + "?mode=rw",))
+                    db.execute("PRAGMA foreign_keys=ON")
+                    schema = "net"
                 if read_only:
                     db.execute("PRAGMA query_only=ON")
                 else:
@@ -183,11 +194,11 @@ class PairingStore:
                     db.execute("PRAGMA synchronous=FULL")
                 with db:
                     db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
-                    if db.execute("PRAGMA application_id").fetchone()[0] == _APPLICATION_ID:
-                        version, = db.execute("PRAGMA user_version").fetchone()
+                    if db.execute(f"PRAGMA {schema}.application_id").fetchone()[0] == _APPLICATION_ID:
+                        version, = db.execute(f"PRAGMA {schema}.user_version").fetchone()
                         if version not in (1, 2):
                             raise ValueError("unsupported pairing store version")
-                        if version == 1 and not read_only:
+                        if version == 1 and not read_only and not mailbox:
                             # Existing grants have no expiry. Migrate both tables under the same write lock.
                             db.execute("ALTER TABLE invites ADD COLUMN grant_expires_at REAL")
                             db.execute("ALTER TABLE machines ADD COLUMN grant_expires_at REAL")
@@ -288,8 +299,8 @@ class PairingStore:
         # Ordinary refusals must commit the purge before they leave the transaction.
         raise WireError(401, "pairing refused")
 
-    def authenticate(self, credential, *, peer_ip) -> dict:
-        """Read the current grant in a single snapshot; subsequent operations must check authorization themselves."""
+    @staticmethod
+    def _credential(credential, peer_ip):
         match = CREDENTIAL.fullmatch(credential) if isinstance(credential, str) else None
         if match is None:
             raise WireError(401, _AUTH_REFUSED)
@@ -299,31 +310,81 @@ class PairingStore:
             raise WireError(401, _AUTH_REFUSED) from None
         machine, secret = match.groups()
         digest = hashlib.sha256(secret.encode("ascii")).digest()
+        return machine, digest, peer
+
+    @staticmethod
+    def _principal(db, schema, machine, digest, peer):
+        # A reader of a v1 file must leave its bytes alone. Its grants always had unlimited lifetime.
+        expiry_column = "NULL" if db.execute(f"PRAGMA {schema}.user_version").fetchone()[0] == 1 else "grant_expires_at"
+        row = db.execute(f"SELECT project, secret_hash, grant_json, from_cidr, {expiry_column} "
+                         f"FROM {schema}.machines WHERE machine_id=?", (machine,)).fetchone()
+        stored_hash = row[1] if row else bytes(32)
+        if not isinstance(stored_hash, bytes) or len(stored_hash) != len(digest):
+            raise WireError(500, "pairing store failure")
+        if not hmac.compare_digest(digest, stored_hash) or row is None:
+            raise WireError(401, _AUTH_REFUSED)
+        project, _, grant, cidr, expiry = row
+        if expiry is not None and (not isinstance(expiry, (int, float)) or not math.isfinite(expiry)):
+            raise WireError(500, "pairing store failure")
+        if ((cidr is not None and peer not in ipaddress.ip_network(cidr))
+                or (expiry is not None and time.time() >= expiry)):
+            raise WireError(401, _AUTH_REFUSED)
+        try:
+            fields = grant_fields(**json.loads(grant))
+        except (TypeError, ValueError):
+            raise WireError(500, "pairing store failure") from None
+        hub = db.execute(f"SELECT hub_id FROM {schema}.hub WHERE singleton=1").fetchone()
+        if (fields["project"] != project or hub is None or not isinstance(hub[0], str)
+                or not MACHINE_ID.fullmatch(hub[0])):
+            raise WireError(500, "pairing store failure")
+        return {"hub_id": hub[0], "machine_id": machine, **fields}
+
+    def authenticate(self, credential, *, peer_ip) -> dict:
+        """Read the current grant in one snapshot. A mailbox operation authorizes again in its own transaction."""
+        identity = self._credential(credential, peer_ip)
         with self._connection(read_only=True) as db:
-            # A reader of a v1 file must leave its bytes alone. Its grants always had unlimited lifetime.
-            expiry_column = "NULL" if db.execute("PRAGMA user_version").fetchone()[0] == 1 else "grant_expires_at"
-            row = db.execute(f"SELECT project, secret_hash, grant_json, from_cidr, {expiry_column} "
-                             "FROM machines WHERE machine_id=?", (machine,)).fetchone()
-            stored_hash = row[1] if row else bytes(32)
-            if not isinstance(stored_hash, bytes) or len(stored_hash) != len(digest):
-                raise WireError(500, "pairing store failure")
-            if not hmac.compare_digest(digest, stored_hash) or row is None:
-                raise WireError(401, _AUTH_REFUSED)
-            project, _, grant, cidr, expiry = row
-            if expiry is not None and (not isinstance(expiry, (int, float)) or not math.isfinite(expiry)):
-                raise WireError(500, "pairing store failure")
-            if ((cidr is not None and peer not in ipaddress.ip_network(cidr))
-                    or (expiry is not None and time.time() >= expiry)):
-                raise WireError(401, _AUTH_REFUSED)
-            try:
-                fields = grant_fields(**json.loads(grant))
-            except (TypeError, ValueError):
-                raise WireError(500, "pairing store failure") from None
-            hub = db.execute("SELECT hub_id FROM hub WHERE singleton=1").fetchone()
-            if (fields["project"] != project or hub is None or not isinstance(hub[0], str)
-                    or not MACHINE_ID.fullmatch(hub[0])):
-                raise WireError(500, "pairing store failure")
-            return {"hub_id": hub[0], "machine_id": machine, **fields}
+            return self._principal(db, "main", *identity)
+
+    @contextmanager
+    def seat_transaction(self, credential, *, peer_ip):
+        """Check the persisted grant while holding both write reservations. Only the mailbox is mutated here."""
+        identity = self._credential(credential, peer_ip)
+        with self._connection(mailbox=True) as db:
+            principal = self._principal(db, "net", *identity)
+            upgrade(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS main.remote_seats (
+                project TEXT NOT NULL, identity TEXT NOT NULL, machine_id TEXT NOT NULL, session TEXT NOT NULL,
+                renewed_at REAL NOT NULL, role TEXT NOT NULL, PRIMARY KEY(project,identity),
+                FOREIGN KEY(project,identity) REFERENCES seats(project,identity) ON DELETE CASCADE)""")
+            self._release_orphans(db, project=principal["project"])
+            yield db, principal
+
+    @staticmethod
+    def _release_orphans(db, *, project=None, machine_id=None):
+        # A missing machine is the durable revocation record. A local holder may already have reused its seat.
+        filters = ["NOT EXISTS (SELECT 1 FROM net.machines AS m "
+                   "WHERE m.project=r.project AND m.machine_id=r.machine_id)"]
+        args = []
+        if project is not None:
+            filters.append("r.project=?")
+            args.append(project)
+        if machine_id is not None:
+            filters.append("r.machine_id=?")
+            args.append(machine_id)
+        missing = " AND ".join(filters)
+        db.execute(f"""DELETE FROM main.seats WHERE (project,identity,session) IN (
+            SELECT r.project,r.identity,r.session FROM main.remote_seats AS r WHERE {missing})""", args)
+        db.execute(f"DELETE FROM main.remote_seats AS r WHERE {missing}", args)
+
+    def _recover_seats(self, *, project=None, machine_id=None):
+        try:
+            self.path.with_name("mailbox.sqlite3").lstat()
+        except FileNotFoundError:
+            return  # A standalone pairing store has no seat state.
+        with self._connection(mailbox=True, operator=True) as db:
+            if db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='remote_seats'").fetchone():
+                _schema(db)
+                self._release_orphans(db, project=project, machine_id=machine_id)
 
     def revoke(self, machine_id, *, project) -> dict:
         """Remove one machine by exact ID or unique project-local name. ID-shaped selectors always mean IDs."""
@@ -344,6 +405,16 @@ class PairingStore:
                     raise ValueError("ambiguous machine name; use the machine id from remote list")
                 target = rows[0][0] if rows else None
             changed = db.execute("DELETE FROM machines WHERE project=? AND machine_id=?", (project, target)).rowcount
+        # Credential deletion commits first. Recovery then writes only the mailbox, including under WAL.
+        # After interruption, an absent name reconciles the project's abandoned remote holders.
+        try:
+            self._recover_seats(project=project, machine_id=target)
+        except (OSError, ValueError) as error:
+            if not changed:
+                raise
+            status = error.status if isinstance(error, WireError) else 500
+            raise WireError(status, f"credential revoked. Seat cleanup failed ({error}). "
+                                    f"Retry remote revoke {target} in project {project}.") from None
         return {"project": project, "machine_id": target, "revoked": changed == 1}
 
     def list_machines(self, *, project) -> list[dict]:
