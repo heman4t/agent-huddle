@@ -209,8 +209,9 @@ class SetupReceiptTests(unittest.TestCase):
         backup.write_bytes(self.original)
         value["files"][str(foreign)] = value["files"].pop(str(self.new))
         receipt.write_text(json.dumps(value), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "allowed paths"):
-            self.undo()
+        result = self.undo()
+        self.assertEqual(result["kept"], [str(foreign)])
+        self.assertEqual(result["restored"], [str(self.existing)])
         self.assertEqual(foreign.read_bytes(), self.original)
 
     @unittest.skipIf(os.name == "nt", "creating symlinks may need a developer account")
@@ -295,14 +296,13 @@ class SetupReceiptTests(unittest.TestCase):
         alias = self.home / "alias"
         alias.symlink_to(codex.parent, target_is_directory=True)
         self.args["allowed_paths"] = {alias / codex.name}
-        with self.assertRaises(ValueError):
-            self.undo()
+        self.assertEqual(self.undo()["kept"], [str(codex)])
+        self.assertEqual(codex.read_bytes(), b"registered")
         alias.unlink()
         alias.mkdir()
         alias_config = alias / codex.name
         os.link(codex, alias_config)
-        with self.assertRaisesRegex(ValueError, "allowed paths"):
-            self.undo()
+        self.assertEqual(self.undo()["kept"], [str(codex)])
         self.assertEqual(codex.read_bytes(), b"registered")
         self.assertEqual(alias_config.read_bytes(), b"registered")
 
@@ -836,6 +836,30 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertEqual(again["result"]["applied"], [])
         self.assertTrue(self.setup_command(None, codex_home=lower, undo=True, yes=True)["ok"])
         self.assertFalse((upper / "config.toml").exists())
+
+    def test_rows_recorded_under_another_codex_home_are_kept_and_the_rest_is_undone(self):
+        custom = self.home.parent / "custom-codex"
+        custom.mkdir()
+        (self.home / ".cursor").mkdir()
+        cursor = self.home / ".cursor" / "mcp.json"
+        self.setup_command(("codex", "cursor"), codex_home=custom, yes=True)
+        recorded = custom / "config.toml"
+        installed = recorded.read_bytes()
+        # A later shell no longer exports CODEX_HOME.
+        plan = self.setup_command(("cursor",))
+        self.assertTrue(plan["ok"])
+        self.assertTrue(any(str(recorded) in note and "CODEX_HOME" in note for note in plan["notes"]))
+        for yes in (False, True):
+            with self.subTest(yes=yes):
+                result = self.setup_command(None, undo=True, yes=yes)
+                self.assertFalse(result["ok"])
+                self.assertIn(str(recorded), result["result"]["kept"])
+                self.assertTrue(any(str(recorded) in note and "CODEX_HOME" in note
+                                    for note in result["result"]["notes"]))
+        self.assertFalse(cursor.exists())
+        self.assertEqual(recorded.read_bytes(), installed)
+        self.assertTrue(self.setup_command(None, codex_home=custom, undo=True, yes=True)["ok"])
+        self.assertFalse(recorded.exists())
 
     def test_undo_removes_only_the_registered_json_member_after_unrelated_edits(self):
         path = self.home / ".cursor/mcp.json"

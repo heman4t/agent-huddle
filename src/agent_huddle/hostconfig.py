@@ -167,19 +167,31 @@ def _setup_target(path, home, allowed_paths):
 
 
 def _receipt_names(files, home, allowed_paths):
-    """Map today's trusted paths to the original receipt names, which also identify their backups."""
-    names = {}
+    """Map today's trusted paths to the original receipt names, which also identify their backups.
+
+    Also return the names that match no allowed path today, such as a row recorded under another CODEX_HOME.
+    Those rows are left alone."""
+    names, elsewhere = {}, []
     for name in files:
-        target = _setup_target(Path(name), home, allowed_paths)
+        try:
+            target = _setup_target(Path(name), home, allowed_paths)
+        except ValueError:
+            elsewhere.append(name)
+            continue
         if target in names:
             raise ValueError(f"multiple setup receipt entries identify the same config: {target}")
         names[target] = name
-    return names
+    return names, elsewhere
+
+
+def _elsewhere_note(name):
+    return (f"{name}: left unchanged; it is outside today's host config paths. If setup ran with another "
+            "CODEX_HOME or config home, rerun with it set.")
 
 
 def owned_setup_files(files, *, home, allowed_paths):
     """Look up existing receipt rows by the paths the current host plan will use."""
-    return {target: files[name] for target, name in _receipt_names(files, home, allowed_paths).items()}
+    return {target: files[name] for target, name in _receipt_names(files, home, allowed_paths)[0].items()}
 
 
 def _backup_name(path):
@@ -267,7 +279,7 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
     with _setup_lock(state):
         receipt = read_receipt(state)
         rows = receipt["files"]
-        names = _receipt_names(rows, home, allowed_paths)
+        names = _receipt_names(rows, home, allowed_paths)[0]
         for row in rows.values():
             _original_bytes(state, row)
         todo = []
@@ -341,14 +353,18 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
 
 def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) -> dict:
     report = {"receipt": str(state / "receipt.json"), "dry_run": not yes,
-              "restored": [], "removed": [], "unregistered": [], "already_absent": [], "kept": []}
+              "restored": [], "removed": [], "unregistered": [], "already_absent": [], "kept": [], "notes": []}
     if not read_receipt(state)["files"]:
         return report
     with _setup_lock(state) if yes else nullcontext():
         receipt = read_receipt(state)
         todo = []
         rows = receipt["files"]
-        for name in _receipt_names(rows, home, allowed_paths).values():
+        names, elsewhere = _receipt_names(rows, home, allowed_paths)
+        for name in elsewhere:
+            report["kept"].append(name)
+            report["notes"].append(_elsewhere_note(name))
+        for name in names.values():
             row = rows[name]
             path = Path(name)
             original = _original_bytes(state, row)
@@ -995,9 +1011,12 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
                                       if row["status"] == "verified" else "Registration and approval unverified.")
         return {"operation": "check", "applied": False, **report}
 
-    owned = owned_setup_files(read_receipt(state)["files"], home=home, allowed_paths=paths)
+    files = read_receipt(state)["files"]
+    found, elsewhere = _receipt_names(files, home, paths)
+    owned = {target: files[name] for target, name in found.items()}
     shadows, uncertain = _shadow_files(workspace, names)
     edits, notes = make_plan(home, python, names, codex_home, owned, allow=allow) if names else ([], [])
+    notes.extend(map(_elsewhere_note, elsewhere))
     key_action, key_edit = _machine_key(key, owned.get(key), yes)
     managed = {edit.host for edit in edits} | {row["host"] for row in owned.values()}
     missing = [name for name in names if name not in managed]
