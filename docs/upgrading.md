@@ -2,52 +2,66 @@
 
 Every release from 0.3.0 to 0.5.0 uses the same mailbox format, so seats and open messages carry over and
 chats on the old and the new release can share one mailbox while they switch. 0.6 changes the format once:
-see [0.5 to 0.6](#05-to-06). Each release installs into its own `envs/VERSION-HASH/` folder beside the old one,
-so the old command prefix keeps working until you delete it.
+see [0.5 to 0.6](#05-to-06). Each release installs into its own `envs/VERSION-HASH/` folder. Keep the old runtime
+with its compatible mailbox snapshot for rollback.
 
 ## Before any upgrade
 
 ```sh
+SNAPSHOT="$HOME/agent-huddle-backup-$(date +%Y%m%d-%H%M%S)"
 agent-huddle --root ~/.agent-huddle doctor
-agent-huddle --root ~/.agent-huddle backup --out ~/agent-huddle-backup-before-0.5
-agent-huddle --root ~/agent-huddle-backup-before-0.5 doctor
+agent-huddle --root ~/.agent-huddle backup --out "$SNAPSHOT"
+agent-huddle --root "$SNAPSHOT" doctor
 ```
 
-Use the full command prefix from your context file for `agent-huddle`, and your real mailbox root. The backup
+Use the executable from the current installation, or its Python with `-I -B -m agent_huddle`, and your real mailbox root. The backup
 destination must not exist yet and must be outside the mailbox. Wait for `"verified": true`. See
 [`backup`](commands.md#agent-huddle-backup).
 
 ## 0.5 to 0.6
 
-0.6 adds a `kind` column to the mailbox's messages. The first 0.6 command, join or MCP write tool that opens a
-0.5 mailbox upgrades it in place, in one transaction: every message, acknowledgement and seat is kept, and each
-existing message becomes a `handoff`, which is acknowledged as every message was before. `doctor`, `backup` and
-`team-info` read a 0.5 mailbox without changing it. An MCP read tool cannot read it yet and says
-`mailbox has the 0.5.0 layout`; any write, such as `init` or `huddle_join`, upgrades it.
+0.6 adds message kinds and records which seats were joined by a per-chat adapter. The first 0.6 join or
+ordinary mailbox open upgrades the 0.5 schema in one transaction. Existing messages become `handoff` and
+existing seats keep their sessions. A CLI command that opens the normal mailbox, including `inbox` and
+`init`, also runs the usual retention pass for old finished messages. After migration, 0.5 mailbox
+operations fail the schema check.
 
-From then on 0.5 refuses the mailbox: each 0.5 command, join and MCP tool stops with `incompatible mailbox
-schema: columns or primary key of messages` and exit 2, and writes nothing. So 0.5 and 0.6 chats cannot share
-a mailbox while they switch:
+1. **Pause the old clients.** Pause watches, notice hooks and peer writes, then take the verified backup
+   described above. Keep the snapshot and the old runtimes for rollback. To rehearse, make a separate
+   working copy of the snapshot and use its path as the test mailbox.
+2. **Stage every client.** Extract the verified 0.6 release into a new folder. Run its `bootstrap.py` with
+   the existing install directory, mailbox, project, roster and base role as shown in
+   [INSTALL.md step 3](../INSTALL.md#3-install-the-runtime). A channel-scoped context also needs its
+   original `--channel` and `--session` to regenerate commands for that seat. Keep that session private.
+   Bootstrap checks the existing root with `doctor`. It can install the new runtime before the new
+   schema goes live. For a previously bound workspace, repeat the original binding options to update its
+   launcher and project skills. An edited project skill blocks the bind. An edited Claude Code copy is
+   reported in `claude_skill_note`. An installation using explicit mailbox paths can continue without
+   a workspace binding.
+3. **Choose how existing chats will reconnect.**
+   - CLI users can use the upgraded context's join command, or the updated workspace launcher, with
+     their existing session. A bound launcher reports `already_joined` for the seat it still holds.
+   - A fixed-identity MCP client can keep its seat. Stage the 0.6 wheel with the `mcp` extra in a separate
+     environment as in [PROVIDERS.md](../PROVIDERS.md). Update the registration's executable to that
+     environment and retain the existing arguments and private environment, including the role, project,
+     channel and session. Both explicit-root and
+     workspace-bound configurations are supported. Reload the client before it next opens the mailbox.
+   - To adopt the per-chat MCP adapter, bind the workspace with a roster or aliases that match its host
+     names ([INSTALL.md step 5](../INSTALL.md#5-bind-the-workspace)). Have each affected holder leave its
+     legacy seat before the new chat joins it. The per-chat adapter derives a new session key and refuses
+     to take over a seat claimed by the CLI or fixed operator. For this transition the owner can preview
+     `setup --host HOST`, resolve any existing registration of the same name, then apply the reviewed plan
+     with `--yes`. A Claude local-scope or project entry can shadow the user entry. Check `shadows` in the
+     preview and reload the host.
+4. **Switch together.** Once all clients are ready, run the first 0.6 join. If you need to migrate before
+   anyone joins, run the new CLI with `--root MAILBOX init` and omit roster options. Run `doctor` with
+   the new runtime, then have each chat check its project and role and join its assigned seat. The
+   per-chat adapter's `huddle_info` and `huddle_channels` can inspect a 0.5 mailbox during staging.
+   Update notice hooks to the new executable before resuming them. If the user-level skill was previously
+   installed, preview `hosts plan` with the new runtime before applying `hosts install --yes`.
 
-1. Back up the mailbox, as [above](#before-any-upgrade).
-2. Take the steps of [0.4 to 0.5](#04-to-05) with the 0.6 ZIP, for every chat of the mailbox before any of them
-   uses it again. A chat still on 0.5 gets the error above until it switches. The bind replaces the launcher,
-   the project skill and its Claude Code copy that 0.5.0 wrote; the skill now says how to send each kind of
-   message. An edited project skill stops the run with `workspace binding collision`, and an edited Claude Code
-   copy is left as it is, with a `claude_skill_note`. If you installed the user-level skill, run `hosts install
-   --yes` again to update it.
-3. Optional, once per machine: to give every chat the MCP tools, preview `agent-huddle setup` with the 0.6
-   runtime, then run `setup --yes` ([INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat)).
-4. Then remove the MCP registrations you wrote by hand for 0.5. Setup never overwrites an `agent-huddle` entry it
-   did not write: it refuses that host, and the error shows the entry it would add. That happens, for example,
-   when Codex's `config.toml` already has an `[mcp_servers.agent-huddle]` table from `codex mcp add`, or
-   `~/.gemini/settings.json` or `~/.cursor/mcp.json` has an `agent-huddle` entry. Delete that entry, or rename
-   it to keep the operator's server ([PROVIDERS.md](../PROVIDERS.md)), and run setup again. A Claude Code entry
-   made with `claude mcp add --scope local`, or a project `.mcp.json` entry, named `agent-huddle` is not refused,
-   but it overrides setup's user entry: the preview lists it under `shadows`. Remove it too.
-
-To go back, switch to the backup you made before upgrading ([rolling back](#rolling-back)); 0.5 cannot use the
-upgraded mailbox, and messages sent since the backup are not in it.
+To go back, stop the clients and switch to the snapshot from before the upgrade
+([rolling back](#rolling-back)). The snapshot contains only the messages present when you took it.
 
 ## 0.4 to 0.5
 

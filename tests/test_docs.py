@@ -4,10 +4,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+from string import Template
 import unittest
 import zipfile
 
@@ -83,6 +85,43 @@ class DocumentTests(unittest.TestCase):
         self.assertTrue(shown)
         for line in shown:
             self.assertIn(line, run.stdout.splitlines())
+
+    def test_install_guide_binding_serves_claude_code_and_gemini_mcp(self):
+        if __package__:
+            from .test_adapter import _AdapterProcess, private_env
+        else:  # unittest discover -s tests imports this module at top level
+            from test_adapter import _AdapterProcess, private_env
+
+        temp = tempfile.TemporaryDirectory(prefix="huddle install guide ")
+        self.addCleanup(temp.cleanup)
+        top = Path(temp.name).resolve()
+        bundle, workspace = top / "bundle", top / "project"
+        (bundle / "dist").mkdir(parents=True)
+        workspace.mkdir()
+        wheel = bundle / "dist" / WHEEL
+        shutil.copyfile(ROOT / "dist" / WHEEL, wheel)
+        shutil.copyfile(ROOT / "bootstrap.py", bundle / "bootstrap.py")
+        (bundle / "SHA256SUMS.txt").write_text(
+            f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  dist/{WHEEL}\n", encoding="utf-8")
+        env = private_env(top)
+        variables = {"BUNDLE": bundle, "WORKSPACE": workspace, "INSTALL_DIR": top / "runtime", "MAILBOX": top / "mail"}
+        install, bind = blocks(ROOT / "INSTALL.md", "install-bootstrap")
+        for block in (install, bind):
+            words = shlex.split(block.replace("\\\n", " "))
+            argv = [sys.executable, *(Template(word).substitute(variables) for word in words[1:])]
+            run = subprocess.run(argv, cwd=top, env=env, text=True, capture_output=True, timeout=120)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(json.loads(run.stdout)["self_test_passed"])
+
+        for host in ("claude-code", "gemini-cli"):
+            with self.subTest(host=host):
+                chat = _AdapterProcess(self, host, workspace, env)
+                info = chat.call("huddle_info")
+                self.assertEqual(info["project"], "demo", info)
+                self.assertIsNotNone(info["role"], info)
+                joined = chat.call("huddle_join")
+                self.assertEqual(joined["identity"], f'{info["role"]}-release')
+                self.assertEqual(joined["status"], "joined")
 
     def test_the_quickstart_makes_a_git_repository_only_of_its_own_throwaway_folder(self):
         # Pasted for a real project that is not under Git, `git init` would make it a repository: the demo folder is
