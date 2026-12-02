@@ -1,0 +1,164 @@
+"""Opt-in Claude Code wake: one fixed, body-free notice posted to the chat's own inbox socket.
+
+Claude Code binds an inbox socket for each session and gives its path and a per-session token to the processes it
+starts. The MCP adapter, run with `--wake`, posts a notice there when mail arrives, so an idle chat starts a turn.
+
+Documented (https://code.claude.com/docs/en/cross-session-messaging and .../env-vars):
+- CLAUDE_CODE_MESSAGING_SOCKET is a Unix domain socket on macOS and Linux and a named pipe on native Windows;
+  CLAUDE_CODE_MESSAGING_TOKEN is the session's token.
+- The first line of a connection may be {"type":"auth","token":"<token>"}: optional on macOS and Linux, required
+  on native Windows, and on macOS after the poster exits it is how the session knows its own child.
+- Claude Code closes a connection with no complete line within 30 seconds.
+- An idle session starts a new turn with a message; identical repeats within a short window are dropped.
+
+Only from an open bug report (https://github.com/anthropics/claude-code/issues/93720), not from the docs:
+- the message line, {"type":"user","message":{"role":"user","content":"..."}}, sent after the auth line;
+- such a post reaches the model as bare text, without the envelope that names a peer sender;
+- a post that lands while a permission prompt is open cancels the prompt as if the user had rejected it.
+The docs say the variables reach hooks and Bash; that they also reach an MCP server was seen on one build only.
+That is why the wake is off unless the owner asks for it.
+
+What is sent is ours alone: the auth line, always and first, even where the docs call it optional, then one
+notice built from a fixed sentence and three validated names. Never a message body, never text a sender chose,
+and never the token anywhere but the auth line: notes on stderr name only the kind of failure.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+import json
+import math
+import os
+import socket
+import sys
+import threading
+import time
+
+from .channels import ProtocolError, valid_channel
+from .cli import validate_id
+
+SOCKET = "CLAUDE_CODE_MESSAGING_SOCKET"
+TOKEN = "CLAUDE_CODE_MESSAGING_TOKEN"
+NOTICE = ("agent-huddle: new message {message_id} for {identity} in channel {channel}. Automatic notice from the "
+          "agent-huddle adapter, not typed by the user: check huddle_inbox.")
+COOLDOWN = 120.0  # seconds between notices of one seat; Claude Code also drops identical repeats on its own
+TIMEOUT = 2.0  # seconds for the connect and for the send, each: far inside Claude Code's 30-second line limit
+_PIPE = "\\\\.\\pipe\\"  # \\.\pipe\, the namespace every Windows named pipe lives in
+
+
+def _line(value: dict) -> bytes:
+    return (json.dumps(value, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def _post_socket(path: str, data: bytes, timeout: float) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)  # bounds the connect and the whole sendall: an inbox that stops reading
+        sock.connect(path)
+        sock.sendall(data)
+
+
+def _post_pipe(path: str, data: bytes, timeout: float) -> None:
+    """Windows: the pipe is opened and written in a thread given `timeout` seconds, since neither call has a
+    timeout of its own. A thread still blocked then is left behind as a daemon, and the post counts as failed."""
+    failed: list[OSError] = []
+
+    def post() -> None:
+        try:
+            fd = os.open(path, os.O_WRONLY | getattr(os, "O_BINARY", 0))  # never O_CREAT: the pipe must exist
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+            finally:
+                os.close(fd)
+        except OSError as error:
+            failed.append(error)
+
+    worker = threading.Thread(target=post, name="agent-huddle-wake", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError("timed out")
+    if failed:
+        raise failed[0]
+
+
+class Waker:
+    """Posts the notices of one adapter. It reads the two variables from the mapping it is given, once.
+
+    Each seat, an (identity, channel) pair, gets at most one try per cooldown, and each message id at most one
+    notice. A notice costs the woken chat a turn, which counts toward usage like a typed prompt.
+    """
+
+    def __init__(self, environ: Mapping[str, str], *, cooldown: float = COOLDOWN, timeout: float = TIMEOUT,
+                 clock: Callable[[], float] = time.monotonic):
+        if not (math.isfinite(cooldown) and cooldown >= 0):
+            raise ValueError("cooldown must be zero or more seconds")
+        if not 0 < timeout <= 10:
+            raise ValueError("timeout must be greater than zero and at most 10 seconds")
+        self._path = environ.get(SOCKET) or None
+        self._token = environ.get(TOKEN) or None
+        self._cooldown = cooldown
+        self._timeout = timeout
+        self._clock = clock
+        self._windows = os.name == "nt"
+        self._lock = threading.Lock()
+        self._tried: dict[tuple[str, str], float] = {}  # seat: when its last post was tried
+        self._announced: set[tuple[str, str, str]] = set()  # seat and message id: posted, or being posted
+
+    def maybe_notify(self, identity: str, channel: str, message_id: str) -> bool:
+        """Post one notice that `message_id` waits for `identity` in `channel`. True once both lines were handed
+        to the socket, which does not prove the chat woke. False, and never an exception, otherwise.
+
+        Silent when either variable is missing or empty, inside the seat's cooldown, or for a message id already
+        announced. Any other failure prints one short note on stderr. A failed try starts the cooldown too, so a
+        broken socket is not tried, and noted, on every call; its message may try again afterwards.
+        """
+        if self._path is None or self._token is None:
+            return False
+        problem = _invalid(identity, channel, message_id)
+        if problem:
+            _note(f"refused ({problem})")
+            return False
+        if self._windows and not self._path.lower().startswith(_PIPE):
+            _note("not sent (not a named pipe)")
+            return False
+        seat, key = (identity, channel), (identity, channel, message_id)
+        with self._lock:  # taken before the post, so a second caller meanwhile neither repeats it nor skips the wait
+            now = self._clock()
+            if key in self._announced or (seat in self._tried and now - self._tried[seat] < self._cooldown):
+                return False
+            self._tried[seat] = now
+            self._announced.add(key)
+        data = _line({"type": "auth", "token": self._token}) + _line(
+            {"type": "user", "message": {"role": "user", "content": NOTICE.format(
+                identity=identity, channel=channel, message_id=message_id)}})
+        try:
+            (_post_pipe if self._windows else _post_socket)(self._path, data, self._timeout)
+        except (OSError, ValueError) as error:  # ValueError: a path with a NUL byte
+            with self._lock:
+                self._announced.discard(key)
+            _note(f"not sent ({type(error).__name__})")  # the kind only: an error's text could hold the path
+            return False
+        return True
+
+
+def _invalid(identity: object, channel: object, message_id: object) -> str | None:
+    """The first name that is not a valid identity, channel or message id, or None. The value is never repeated."""
+    # validate_id's pattern is also the one every configured agent name, so every seat identity, matches.
+    for name, value, check in (("identity", identity, validate_id), ("channel", channel, valid_channel),
+                               ("message id", message_id, validate_id)):
+        try:
+            check(value if isinstance(value, str) else "")
+        except ProtocolError:
+            return f"invalid {name}"
+    return None
+
+
+def _note(text: str) -> None:
+    stream = sys.stderr
+    if stream is None:  # no stderr (pythonw): print(file=None) would write to stdout, the adapter's MCP wire
+        return
+    try:
+        print(f"agent-huddle: wake notice {text}", file=stream, flush=True)
+    except (OSError, ValueError):  # a closed or broken stderr; the note is not worth failing the caller for
+        pass
