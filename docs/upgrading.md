@@ -1,9 +1,9 @@
 # Upgrading
 
 Every release from 0.3.0 to 0.5.0 uses the same mailbox format, so seats and open messages carry over and
-chats on the old and the new release can share one mailbox while they switch. Each release installs into its
-own `envs/VERSION-HASH/` folder beside the old one, so the old command prefix keeps working until you delete
-it.
+chats on the old and the new release can share one mailbox while they switch. 0.6 changes the format once:
+see [0.5 to 0.6](#05-to-06). Each release installs into its own `envs/VERSION-HASH/` folder beside the old one,
+so the old command prefix keeps working until you delete it.
 
 ## Before any upgrade
 
@@ -16,6 +16,25 @@ agent-huddle --root ~/agent-huddle-backup-before-0.5 doctor
 Use the full command prefix from your context file for `agent-huddle`, and your real mailbox root. The backup
 destination must not exist yet and must be outside the mailbox. Wait for `"verified": true`. See
 [`backup`](commands.md#agent-huddle-backup).
+
+## 0.5 to 0.6
+
+0.6 adds a `kind` column to the mailbox's messages. The first 0.6 command, join or MCP write tool that opens a
+0.5 mailbox upgrades it in place, in one transaction: every message, acknowledgement and seat is kept, and each
+existing message becomes a `handoff`, which is acknowledged as every message was before. `doctor`, `backup` and
+`team-info` read a 0.5 mailbox without changing it. An MCP read tool cannot read it yet and says
+`mailbox has the 0.5.0 layout`; any write, such as `init` or `huddle_join`, upgrades it.
+
+From then on 0.5 refuses the mailbox: each 0.5 command, join and MCP tool stops with `incompatible mailbox
+schema: columns or primary key of messages` and exit 2, and writes nothing. So 0.5 and 0.6 chats cannot share
+a mailbox while they switch:
+
+1. Back up the mailbox, as [above](#before-any-upgrade).
+2. Take the steps of [0.4 to 0.5](#04-to-05) with the 0.6 ZIP, for every chat of the mailbox before any of them
+   uses it again. A chat still on 0.5 gets the error above until it switches.
+
+To go back, switch to the backup you made before upgrading ([rolling back](#rolling-back)); 0.5 cannot use the
+upgraded mailbox, and messages sent since the backup are not in it.
 
 ## 0.4 to 0.5
 
@@ -105,6 +124,10 @@ If an old assignment cannot be represented without ambiguity, use a fresh root a
 old bridge.
 
 ## Rolling back
+
+From 0.6 to 0.5, the mailbox cannot come back with you: 0.5 refuses a mailbox that 0.6 has upgraded. Stop every
+chat, switch to the snapshot you made before upgrading, as [`backup`](commands.md#agent-huddle-backup)
+describes, and take the steps below with the 0.5 runtime. Messages sent since that snapshot are lost.
 
 To go back from 0.5 to 0.4:
 

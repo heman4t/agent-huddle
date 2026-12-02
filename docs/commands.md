@@ -48,8 +48,10 @@ agent-huddle --root ROOT init [--project PROJECT --agents A B ...]
 
 With `--project` and `--agents` (at least two distinct names), creates `ROOT/config.json` with that one
 project and then the database. It never overwrites an existing `config.json`. Without them it opens an
-existing configuration, creates or checks the tables and runs retention; that is the step for migrating a
-copy of an old mailbox. Prints `{"ready": true, "root", "protocol_version": 1, "retention"}`.
+existing configuration, creates or checks the tables, upgrades a 0.5.0 mailbox in place
+([upgrading.md](upgrading.md#05-to-06)) and runs retention; that is the step for migrating a copy of an old
+mailbox. Every other command that opens the mailbox does the same. Prints
+`{"ready": true, "root", "protocol_version": 1, "retention"}`.
 
 A second project, or a change of roster, is an edit of `config.json` in the shape of
 `examples/config.json`, made while nothing else writes the mailbox, followed by `doctor`.
@@ -281,7 +283,8 @@ agent-huddle --root ROOT doctor
 
 Opens the existing database read-only and checks the configuration, the protocol tables, SQLite's
 `quick_check` and foreign keys. Prints `{"ready", "read_only", "project_count", "sqlite_version",
-"journal_mode", "sidecars_created", "checks"}`. It never creates, migrates or retires anything. On a
+"journal_mode", "sidecars_created", "checks"}`. It never creates, migrates or retires anything: a 0.5.0
+mailbox passes as it is, and the next command that opens it upgrades it. On a
 WAL-mode database SQLite itself may create the `-wal` and `-shm` files; `sidecars_created` lists them. It
 does not prove write permission or that a peer is alive.
 

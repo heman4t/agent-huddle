@@ -18,6 +18,34 @@ import unittest
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "huddle.py"
 NOTES = SCRIPT.parent / "docs" / "hosts.md"  # the published hook recipes
+# The mailbox 0.5.0 (and every release since 0.3.0) created, statement for statement.
+LAYOUT_050 = (
+    """CREATE TABLE messages (
+        project TEXT NOT NULL, message_id TEXT NOT NULL,
+        sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
+        body TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+        state TEXT NOT NULL, updated_at REAL NOT NULL,
+        PRIMARY KEY (project, message_id),
+        FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id))""",
+    """CREATE TABLE acknowledgments (
+        event_id INTEGER PRIMARY KEY, project TEXT NOT NULL,
+        message_id TEXT NOT NULL, agent TEXT NOT NULL, state TEXT NOT NULL,
+        at REAL NOT NULL,
+        FOREIGN KEY (project, message_id) REFERENCES messages(project, message_id))""",
+    """CREATE TABLE seats (
+        project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, joined_at REAL NOT NULL,
+        PRIMARY KEY (project, identity), UNIQUE (project, session))""",
+    "CREATE INDEX bridge_watch ON messages (project,recipient,created_at,message_id,expires_at) WHERE state='queued'",
+    """CREATE INDEX bridge_open ON messages (project,recipient,created_at,message_id)
+        WHERE state NOT IN ('completed','failed')""",
+    """CREATE INDEX bridge_retire ON messages (updated_at,project,message_id)
+        WHERE state IN ('completed','failed') AND body != ''""",
+    "CREATE INDEX bridge_ack_message ON acknowledgments(project,message_id)",
+)
+# The messages columns 0.5.0's schema check requires, in order.
+MESSAGES_050 = (("project", "TEXT"), ("message_id", "TEXT"), ("sender", "TEXT"), ("recipient", "TEXT"),
+                ("reply_to", "TEXT"), ("body", "TEXT"), ("created_at", "REAL"), ("expires_at", "REAL"),
+                ("state", "TEXT"), ("updated_at", "REAL"))
 
 
 def close_standard_input():
@@ -412,6 +440,92 @@ class HuddleTests(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT name FROM sqlite_master").fetchall(),
                                      [("messages",), ("sqlite_autoindex_messages_1",)])
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM messages").fetchone(), (0,))
+
+    def make_050_store(self):
+        """A populated mailbox as 0.5.0 left it: open, running and retired messages, a reply, a seat, acks."""
+        now = time.time()
+        rows = [("demo", "waiting", "codex", "claude", None, "please", now, now + 86400, "queued", now),
+                ("demo", "started", "codex", "claude", None, "build it", now, now + 86400, "running", now),
+                ("demo", "old", "codex", "claude", None, "", now - 3 * 86400, now - 2 * 86400, "completed",
+                 now - 2 * 86400),
+                ("demo", "answer", "claude", "codex", "old", "done", now, now + 86400, "queued", now)]
+        acks = [("demo", ident, "claude", state, now) for ident, states in
+                (("started", ("received", "running")), ("old", ("received", "running", "completed")))
+                for state in states]
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            for statement in LAYOUT_050:
+                db.execute(statement)
+            db.executemany("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+            db.executemany("INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?,?,?,?,?)",
+                           acks)
+            db.execute("INSERT INTO seats VALUES (?,?,?,?)", ("demo", "claude-work", "claude-session", now))
+        return rows
+
+    def test_a_050_mailbox_is_upgraded_in_place_on_first_open(self):
+        rows = self.make_050_store()
+        database = self.root / "mailbox.sqlite3"
+        with closing(sqlite3.connect(database)) as db:
+            acks = db.execute("SELECT * FROM acknowledgments ORDER BY event_id").fetchall()
+            seats = db.execute("SELECT * FROM seats").fetchall()
+        listed = self.run_cli("inbox", "--project", "demo", "--agent", "claude")
+        self.assertEqual([(r["message_id"], r["state"], r["kind"]) for r in listed],
+                         [("started", "running", "handoff"), ("waiting", "queued", "handoff")])
+        fresh = pathlib.Path(self.tmp.name) / "fresh"
+        fresh.mkdir()
+        shutil.copy(self.root / "config.json", fresh)
+        subprocess.run([sys.executable, str(SCRIPT), "--root", str(fresh), "init"], check=True, capture_output=True,
+                       timeout=10, env=self.env)
+        def layout(path):
+            with closing(sqlite3.connect(path)) as db:
+                return [db.execute(f"PRAGMA table_info({table})").fetchall()
+                        for table in ("messages", "acknowledgments", "seats")]
+        self.assertEqual(layout(database), layout(fresh / "mailbox.sqlite3"))
+        with closing(sqlite3.connect(database)) as db:
+            # Every 0.5.0 message was acknowledged as a handoff is now; nothing else changed.
+            self.assertEqual(sorted(db.execute("SELECT * FROM messages")), sorted(row + ("handoff",) for row in rows))
+            self.assertEqual(db.execute("SELECT * FROM acknowledgments ORDER BY event_id").fetchall(), acks)
+            self.assertEqual(db.execute("SELECT * FROM seats").fetchall(), seats)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        before = database.read_bytes()  # upgraded once: opening it again writes nothing
+        self.run_cli("inbox", "--project", "demo", "--agent", "claude")
+        self.assertEqual(database.read_bytes(), before)
+        self.assertTrue(self.run_cli("doctor")["ready"])
+        # The machine goes on as before: each step is needed, and the reply keeps its link to the retired message.
+        ack = ("ack", "--project", "demo", "--agent", "claude", "--state", "completed", "--id")
+        self.run_cli(*ack, "waiting", ok=False)
+        self.assertEqual(self.run_cli(*ack, "started")["state"], "completed")
+        self.assertEqual(self.run_cli("show", "--project", "demo", "--agent", "codex", "--id", "answer")["reply_to"],
+                         "old")
+
+    def test_a_050_runtime_refuses_the_upgraded_mailbox_and_writes_nothing(self):
+        # 0.5.0's schema check is this release's with the 0.5.0 messages columns: it requires that exact list, so a
+        # table with kind is refused before anything is written, as by every check that opens a store.
+        from unittest import mock
+        from agent_huddle import cli, diagnostics
+        self.make_050_store()
+        self.run_cli("init")
+        database = self.root / "mailbox.sqlite3"
+        before = database.read_bytes()
+        with mock.patch.dict(diagnostics._FIELDS, {"messages": MESSAGES_050}):
+            for opened in (lambda: cli.Mailbox(self.root, cli.load_configuration(self.root)).close(),
+                           lambda: diagnostics.doctor(self.root)):
+                with self.assertRaisesRegex(ValueError,
+                                            r"^incompatible mailbox schema: columns or primary key of messages$"):
+                    opened()
+        self.assertEqual(database.read_bytes(), before)
+
+    def test_doctor_and_backup_accept_a_050_mailbox_and_leave_it_as_it_is(self):
+        # bootstrap checks an existing mailbox with doctor before an upgrade install, so doctor must accept 0.5.0's.
+        self.make_050_store()
+        database = self.root / "mailbox.sqlite3"
+        before = database.read_bytes()
+        self.assertTrue(self.run_cli("doctor")["ready"])
+        snapshot = pathlib.Path(self.tmp.name) / "snapshot"
+        self.assertTrue(self.run_cli("backup", "--out", str(snapshot))["verified"])
+        self.assertEqual(database.read_bytes(), before)
+        with closing(sqlite3.connect(snapshot / "mailbox.sqlite3")) as db:
+            self.assertEqual([column[1] for column in db.execute("PRAGMA table_info(messages)")],
+                             [name for name, _ in MESSAGES_050])
 
     def test_a_refused_store_leaves_no_connection_open(self):
         # In one process (the MCP server, an in-process caller) a leaked connection lingers, and from Python 3.13 it

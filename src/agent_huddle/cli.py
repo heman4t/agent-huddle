@@ -31,6 +31,8 @@ ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 RETENTION_SECONDS = 86400
 # The states a retired message can have, as a retry is told how it ended.
 RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (failed)", "queued": "expired unclaimed"}
+# What every message was before kinds existed: it is acknowledged step by step.
+DEFAULT_KIND = "handoff"
 
 
 @dataclass(frozen=True)
@@ -45,12 +47,14 @@ class Message:
     expires_at: float
     state: str
     updated_at: float
+    kind: str
 
     def payload(self) -> dict:
         return {**asdict(self), "expired": time.time() >= self.expires_at}
 
 
 MESSAGE_COLUMNS = ", ".join(column.name for column in fields(Message))
+MESSAGE_VALUES = ", ".join("?" * len(fields(Message)))
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,26 @@ def positive_bound(value: float, maximum: float, name: str) -> None:
         raise ProtocolError(f"{name} must be greater than zero and at most {maximum}")
 
 
+def upgrade(db: sqlite3.Connection) -> None:
+    """Check the layout inside the caller's write transaction, upgrading a 0.5.0 store in place, then the indexes.
+
+    0.5.0 had no kind column; each of its messages was acknowledged step by step, as a handoff is now.
+    """
+    try:
+        if _schema(db, previous=True):
+            db.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'handoff'")
+            _schema(db)
+    except ValueError as error:
+        raise ProtocolError(str(error)) from None
+    db.execute("""CREATE INDEX IF NOT EXISTS bridge_watch ON messages
+        (project,recipient,created_at,message_id,expires_at) WHERE state='queued'""")
+    db.execute("""CREATE INDEX IF NOT EXISTS bridge_open ON messages
+        (project,recipient,created_at,message_id) WHERE state NOT IN ('completed','failed')""")
+    db.execute("""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
+        (updated_at,project,message_id) WHERE state IN ('completed','failed') AND body != ''""")
+    db.execute("""CREATE INDEX IF NOT EXISTS bridge_ack_message ON acknowledgments(project,message_id)""")
+
+
 class Mailbox(ChannelStore):
     def __init__(self, root: Path, routes: dict[str, frozenset[str]]):
         self.routes = routes
@@ -108,7 +132,7 @@ class Mailbox(ChannelStore):
             project TEXT NOT NULL, message_id TEXT NOT NULL,
             sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
             body TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
-            state TEXT NOT NULL, updated_at REAL NOT NULL,
+            state TEXT NOT NULL, updated_at REAL NOT NULL, kind TEXT NOT NULL DEFAULT 'handoff',
             PRIMARY KEY (project, message_id),
             FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id)
         )""")
@@ -122,17 +146,7 @@ class Mailbox(ChannelStore):
             project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, joined_at REAL NOT NULL,
             PRIMARY KEY (project, identity), UNIQUE (project, session)
         )""")
-        try:
-            _schema(self.db)
-        except ValueError as error:
-            raise ProtocolError(str(error)) from None
-        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_watch ON messages
-            (project,recipient,created_at,message_id,expires_at) WHERE state='queued'""")
-        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_open ON messages
-            (project,recipient,created_at,message_id) WHERE state NOT IN ('completed','failed')""")
-        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
-            (updated_at,project,message_id) WHERE state IN ('completed','failed') AND body != ''""")
-        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_ack_message ON acknowledgments(project,message_id)""")
+        upgrade(self.db)
 
     def close(self) -> None:
         self.db.close()
@@ -242,8 +256,8 @@ class Mailbox(ChannelStore):
                     raise ProtocolError("reply must reverse original participants")
             now = time.time()
             message = Message(args.project, args.id, args.sender, args.recipient,
-                              args.reply_to, args.body, now, now + ttl, "queued", now)
-            self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                              args.reply_to, args.body, now, now + ttl, "queued", now, DEFAULT_KIND)
+            self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES ({MESSAGE_VALUES})",
                             tuple(asdict(message).values()))
             if complete:  # A refusal rolls the reply back with it: both happen, or neither.
                 self._complete(message, now, new=True)

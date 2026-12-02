@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
+The mailbox format changes: the first command that opens a 0.5.0 mailbox upgrades it in place, and 0.5.0 then
+refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.md#05-to-06)).
 
 **Added**
 
@@ -18,6 +19,12 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
 
 **Changed**
 
+- Every message has a `kind`, stored in a new column and shown in its JSON. The first command, `team-join` or
+  MCP write tool that opens a 0.5.0 mailbox adds the column in one transaction; every message, acknowledgement
+  and seat is kept, and each existing message becomes a `handoff`, acknowledged as before. `doctor`, `backup` and
+  `team-info` read a 0.5.0 mailbox without changing it; an MCP read tool says `mailbox has the 0.5.0 layout`
+  until something writes it. A 0.5.0 runtime refuses an upgraded mailbox with `incompatible mailbox schema:
+  columns or primary key of messages` (exit 2) and writes nothing to it.
 - Retention keeps a retired message's acknowledgements. It still clears the body 24 hours after the message
   finished (or after a never-claimed message expired), but the record of who set which state and when stays.
   The acknowledgements never held a body. The `retention` field of `init` keeps `removed_acknowledgments`, now

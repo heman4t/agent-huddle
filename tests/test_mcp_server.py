@@ -59,9 +59,10 @@ class TransportTests(unittest.TestCase):
                 self.assertNotIn("private-chat-id",str(joined))
                 self.assertIn("reviewer-work",str(joined))
                 with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
-                    db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", [
-                      ("proj","own","author-work","reviewer-work",None,"own body",0,9999999999,"queued",0),
-                      ("proj","other","reviewer-work","author-work",None,"private peer body",0,9999999999,"queued",0)])
+                    db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)", [
+                      ("proj","own","author-work","reviewer-work",None,"own body",0,9999999999,"queued",0,"handoff"),
+                      ("proj","other","reviewer-work","author-work",None,"private peer body",0,9999999999,"queued",0,
+                       "handoff")])
                 inbox=await client.call_tool("huddle_inbox",{})
                 self.assertIn("own",str(inbox)); self.assertNotIn("own body",str(inbox))
                 self.assertNotIn("private peer body",str(inbox))
@@ -144,8 +145,9 @@ class TransportTests(unittest.TestCase):
         server = build(self.settings)
         self.call(server, "huddle_join")
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
-            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
-                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0,
+                        "handoff"))
         rows = "SELECT state, updated_at, body FROM messages UNION ALL SELECT state, at, agent FROM acknowledgments"
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
             before = db.execute(rows).fetchall()
@@ -240,8 +242,9 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r"`(huddle_\w+)`", passage)), read_only)
         self.call(server, "huddle_join")
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
-            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
-                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0,
+                        "handoff"))
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:  # an operator's switch; no command does it
             self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
         for name in sorted(read_only):
@@ -359,10 +362,11 @@ class TransportTests(unittest.TestCase):
         self.call(server, "huddle_join")
         database = self.root/"mailbox.sqlite3"
         with closing(sqlite3.connect(database)) as db, db:  # both finished more than 24 hours ago
-            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", [
-                ("proj", "a-old", "author-work", "reviewer-work", None, "a body", 0, 1, "completed", 0),
-                ("other", "b-old", "x", "y", None, "b body", 0, 1, "completed", 0),
-                ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0)])
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)", [
+                ("proj", "a-old", "author-work", "reviewer-work", None, "a body", 0, 1, "completed", 0, "handoff"),
+                ("other", "b-old", "x", "y", None, "b body", 0, 1, "completed", 0, "handoff"),
+                ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0,
+                 "handoff")])
         self.call(server, "huddle_ack", {"message_id": "own", "state": "received"})
         bodies = "SELECT message_id, body FROM messages WHERE message_id LIKE '%-old' ORDER BY message_id"
         with closing(sqlite3.connect(database)) as db, db:
@@ -487,8 +491,9 @@ class TransportTests(unittest.TestCase):
         server = build(self.settings)
         self.call(server, "huddle_join")
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
-            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
-                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0,
+                        "handoff"))
             db.execute("ALTER TABLE messages ADD COLUMN priority INTEGER DEFAULT 0")
         for name, args in (("huddle_inbox", {}), ("huddle_ack", {"message_id": "own", "state": "received"})):
             with self.assertRaisesRegex(ToolError, f"{name}: incompatible mailbox schema"):
@@ -496,14 +501,39 @@ class TransportTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:
             self.assertEqual(db.execute("SELECT state FROM messages").fetchall(), [("queued",)])
 
+    def test_a_write_tool_upgrades_a_050_mailbox_that_read_tools_cannot_read(self):
+        from agent_huddle.mcp_server import build
+        from mcp.server.mcpserver.exceptions import ToolError
+        server = build(self.settings)
+        self.call(server, "huddle_join")
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:  # a 0.5.0 store put back under the server
+            db.execute("DROP TABLE messages")
+            db.execute("""CREATE TABLE messages (
+                project TEXT NOT NULL, message_id TEXT NOT NULL,
+                sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
+                body TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+                state TEXT NOT NULL, updated_at REAL NOT NULL,
+                PRIMARY KEY (project, message_id),
+                FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id))""")
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       ("proj", "own", "author-work", "reviewer-work", None, "own body", 0, 9999999999, "queued", 0))
+        with self.assertRaisesRegex(ToolError, "mailbox has the 0.5.0 layout; any command that writes it"):
+            self.call(server, "huddle_inbox")
+        self.assertEqual(self.call(server, "huddle_ack", {"message_id": "own", "state": "received"})["state"],
+                         "received")
+        self.assertEqual([m["message_id"] for m in self.call(server, "huddle_inbox")["messages"]], ["own"])
+        with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT kind FROM messages").fetchall(), [("handoff",)])
+
     def test_inbox_skips_a_retired_unclaimed_tombstone_but_lists_fresh_mail(self):
         from agent_huddle.mcp_server import build
         server = build(self.settings)
         self.call(server, "huddle_join")
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db, db:  # retention leaves an empty body behind
-            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)", [
-                ("proj", "stale", "author-work", "reviewer-work", None, "", 0, 1, "queued", 0),
-                ("proj", "fresh", "author-work", "reviewer-work", None, "new body", 1, 9999999999, "queued", 1)])
+            db.executemany("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)", [
+                ("proj", "stale", "author-work", "reviewer-work", None, "", 0, 1, "queued", 0, "handoff"),
+                ("proj", "fresh", "author-work", "reviewer-work", None, "new body", 1, 9999999999, "queued", 1,
+                 "handoff")])
         inbox = self.call(server, "huddle_inbox")
         self.assertEqual(([m["message_id"] for m in inbox["messages"]], inbox["has_more"]), (["fresh"], False))
 

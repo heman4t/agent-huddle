@@ -8,8 +8,7 @@ from pathlib import Path
 import sqlite3
 
 from .channels import SESSION, ChannelStore, ProtocolError, channel_seats, parse_seat, roster
-from .cli import load_configuration
-from .diagnostics import _schema
+from .cli import load_configuration, upgrade
 from .foundation import brief_directory, foundation, most_specific, routed, seated
 
 
@@ -86,13 +85,13 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
     directory = brief_directory(registration)
     found = foundation(directory, agents, allowed_channels)
     best = most_specific(routed(found, directory, path))
-    # mode=rw cannot create a database at a mistyped root. Use the schema guard
+    # mode=rw cannot create a database at a mistyped root. Use the schema guard, which upgrades a 0.5.0 store,
     # on this same connection; full integrity/foreign-key scans belong to doctor.
     uri = (root / "mailbox.sqlite3").as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
-        _schema(db)
+        upgrade(db)
         store = _JoiningStore(db, routes)
         held = db.execute("SELECT identity FROM seats WHERE project=? AND session=?", (project, session)).fetchone()
         route_path = None

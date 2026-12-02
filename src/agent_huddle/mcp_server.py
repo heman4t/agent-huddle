@@ -16,7 +16,7 @@ from typing import Literal
 
 from . import __version__
 from .channels import ProtocolError, SESSION, channel_seats, roster
-from .cli import Mailbox, RETENTION_SECONDS, json_line, load_configuration, validate_id
+from .cli import Mailbox, RETENTION_SECONDS, json_line, load_configuration, upgrade, validate_id
 from .diagnostics import _schema, doctor
 from .discovery import discover
 from .team import team_join_registration
@@ -129,7 +129,7 @@ def _mail(bound, *, read_only, leaving=False):
             # operation, which checks the current holder inside this write transaction.
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                _schema(db)  # as the CLI: an incompatible layout is refused before any write
+                upgrade(db)  # as the CLI: a 0.5.0 store is upgraded, an incompatible one refused before any write
                 box.retire_finished(project=bound.project)
                 yield box
 
