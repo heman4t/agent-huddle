@@ -80,7 +80,11 @@ class HuddleTests(unittest.TestCase):
         default = self.send("default")
         self.assertEqual(self.send("default"), default)
         self.assertEqual(self.send("default", ttl="86400"), default)  # the default is the maximum, said or not
-        self.assertEqual(self.send("fraction", ttl="0.1"), self.send("fraction", ttl="0.1"))
+        first, again = self.send("fraction", ttl="0.1"), self.send("fraction", ttl="0.1")
+        # "expired" is worked out from the clock when the answer is printed, and 0.1 s can pass between
+        # the two sends on a slow runner. The stored message, lifetime included, must be the same.
+        self.assertEqual({k: v for k, v in first.items() if k != "expired"},
+                         {k: v for k, v in again.items() if k != "expired"})
         for ident, ttl in (("short", "120"), ("short", None), ("default", "3600"), ("fraction", "0.2")):
             with self.subTest(ident=ident, ttl=ttl):
                 options = ["--ttl", ttl] if ttl else []
