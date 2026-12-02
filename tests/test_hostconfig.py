@@ -1428,6 +1428,35 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
                 self.assertEqual(json.loads(path.read_bytes()), {"theme": "solarized"})
                 path.unlink()
 
+    def test_legacy_first_install_receipt_remembers_absence_on_the_next_interruption(self):
+        path = self.home / ".cursor/mcp.json"
+        path.parent.mkdir()
+        path.write_bytes(b'{"owner":1}')
+        receipt = Path(self.setup_command()["receipt"])
+        write = hostconfig._setup_write
+
+        def interrupt(target, *args, **kwargs):
+            if target == path:
+                raise OSError("interrupted")
+            return write(target, *args, **kwargs)
+
+        with mock.patch.object(hostconfig, "_setup_write", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.setup_command(yes=True)
+            journal = json.loads(receipt.read_bytes())
+            row = journal["files"][str(path)]
+            self.assertEqual(row["previous"], row["before"])
+            del row["previous_entry_sha256"]  # Earlier schema-1 writers omitted this field on first install.
+            receipt.write_text(json.dumps(journal), encoding="utf-8")
+            path.write_bytes(b'{"owner":2}')
+            self.assertTrue(self.setup_command()["ok"])
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.setup_command(yes=True)
+        path.write_bytes(b'{"owner":3}')
+        self.assertTrue(self.setup_command(yes=True)["ok"])
+        self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+        self.assertEqual(json.loads(path.read_bytes()), {"owner": 3})
+
     def test_runtime_upgrade_updates_only_the_owned_registration_and_keeps_the_first_backup(self):
         old = self.home / "runtime one" / "python"
         new = self.home / "runtime two" / "python"

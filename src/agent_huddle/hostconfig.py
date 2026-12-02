@@ -284,6 +284,10 @@ def read_receipt(state: Path) -> dict:
             )
         ):
             raise ValueError("invalid backup reference in setup receipt")
+        if "entry_sha256" in row and "previous" in row and row["previous"] == row["before"]:
+            # Early schema-1 receipts left the previous entry implicit before the first publication.
+            # Materialize its absence in memory so a retry can journal it even if unrelated host bytes change.
+            row.setdefault("previous_entry_sha256", None)
     return receipt
 
 
