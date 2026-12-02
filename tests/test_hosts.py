@@ -1779,6 +1779,22 @@ class HostsTests(unittest.TestCase):
                        "git rev-parse --path-format=absolute --git-common-dir", "MAIN/.agent-huddle/join.py"):
             self.assertIn(needed, text)
 
+    def test_standby_guidance_reaches_every_skill_and_the_host_guide(self):
+        from agent_huddle.adapter import MAX_WAIT
+        spec = importlib.util.spec_from_file_location("bootstrap_standby", ROOT / "bootstrap.py")
+        bootstrap = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bootstrap)
+        paths = (ROOT / ".agents/skills/agent-huddle/SKILL.md",
+                 ROOT / "plugins/agent-huddle/skills/agent-huddle/SKILL.md", ROOT / "docs/hosts.md")
+        texts = {"workspace skill": bootstrap.BOUND_SKILL.decode(), "installed host skill": hosts.SKILL.decode(),
+                 **{str(path.relative_to(ROOT)): path.read_text(encoding="utf-8") for path in paths}}
+        for name, text in texts.items():
+            with self.subTest(surface=name):
+                guidance = " ".join(text.split())
+                for phrase in ("stay active", "huddle_wait", f"{MAX_WAIT} seconds", "huddle_inbox", "huddle_read",
+                               "watch --once --seconds", "received", "running", "stop"):
+                    self.assertIn(phrase, guidance)
+
     def test_every_shipped_text_gives_one_rule_for_the_brief_and_a_found_launcher(self):
         # Anyone who can commit writes .agents/huddle/brief.json, peers included, and nothing checks who did; a
         # launcher in a workspace may have come with the repository. A text an agent may follow alone says both.
