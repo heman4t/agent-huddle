@@ -111,7 +111,7 @@ def positive_bound(value: float, maximum: float, name: str) -> None:
 
 
 # Which adapter chat holds a seat: its session (the chat's derived key), role, host, the fingerprint of the machine
-# it runs on, when it last made a call, and whether it holds the seat's lock (1) or still waits for a quiet
+# it runs on, when it last wrote, and whether it holds the seat's lock (1) or still waits for a released
 # holder's process to free it (0). The adapter writes the row in the join's transaction; the row goes when its seat
 # row does, on any leave (the check is deferred to COMMIT, as the join writes the seat row after this one). A seat
 # without a row was joined from the CLI, and no adapter takes it over.
@@ -643,6 +643,11 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--session", required=True)
         if name == "prompt":
             sub.add_argument("--out", type=Path, help="create CHANNEL.md in this directory; default: JSON only")
+    seats = commands.add_parser("seats", help="inspect or release a local channel seat as the operator")
+    release = seats.add_subparsers(dest="action", required=True).add_parser("release", help="preview a seat release")
+    release.add_argument("--project", required=True)
+    release.add_argument("--seat", required=True, help="full channel seat identity, for example codex-review")
+    release.add_argument("--yes", action="store_true", help="release the named seat")
     for name in ("team-bind", "team-info", "team-join"):
         team = commands.add_parser(name)
         team.add_argument("--workspace", type=Path, default=Path.cwd(), help="project directory (default: current directory)")
@@ -767,6 +772,10 @@ def main() -> int:
                                       "mcp_adapter": {"extra": None, "command": "agent-huddle mcp",
                                                       "transports": ["stdio"]}},
               "executes_messages": False, "background_wake_verified": False})
+        return 0
+    if args.command == "seats":
+        from .leases import release_seat
+        emit(release_seat(args.root, args.project, args.seat, yes=args.yes))
         return 0
     if args.command == "doctor":
         from .diagnostics import doctor

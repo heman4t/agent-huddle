@@ -8,13 +8,17 @@ security boundary: any process of the same account can take a free one.
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 
-from .channels import ProtocolError
+from .channels import ProtocolError, parse_seat, roster
+from .cli import load_configuration
+from .diagnostics import _schema
 from .discovery import _owned
 
 LEASES = "leases"
@@ -51,6 +55,41 @@ def lease_path(root: Path, project: str, identity: str) -> Path:
     """The lock file of one seat: <root>/leases/<sha256 of the project and seat>.lock."""
     name = hashlib.sha256(json.dumps([project, identity]).encode("utf-8")).hexdigest()
     return Path(root, LEASES, name + ".lock")
+
+
+def release_seat(root: Path, project: str, identity: str, *, yes: bool) -> dict:
+    """Inspect one local seat, or relinquish its registration on the operator's confirmation.
+
+    A live process keeps its own OS lock until it observes the release or exits. Never unlink the
+    lock file: every contender must continue to use the same inode.
+    """
+    agents = roster(load_configuration(root), project)
+    uri = (root / "mailbox.sqlite3").as_uri() + ("?mode=rw" if yes else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE" if yes else "BEGIN")
+        previous = _schema(db, previous=True)
+        seat = (project, identity)
+        held = db.execute("SELECT 1 FROM seats WHERE project=? AND identity=?", seat).fetchone() is not None
+        metadata = None if previous or not held else db.execute(
+            """SELECT a.host,a.role,a.last_seen FROM adapter_seats a JOIN seats s
+               ON s.project=a.project AND s.identity=a.identity AND s.session=a.session
+               WHERE a.project=? AND a.identity=?""", seat).fetchone()
+        if metadata is None:
+            # An exact held row can still be released after an operator edits the roster.
+            try:
+                role, channel = parse_seat(agents, identity)
+            except ProtocolError:
+                if not held:
+                    raise
+                role, channel = None, None
+            if not held and channel is None:
+                raise ProtocolError("release requires a channel seat")
+            metadata = (None, role, None)
+        if yes and held:
+            db.execute("DELETE FROM seats WHERE project=? AND identity=?", seat)
+        return {"project": project, "seat": identity, "held": held, "released": yes and held, "dry_run": not yes,
+                "host": metadata[0], "role": metadata[1], "last_write": metadata[2]}
 
 
 def _refuse(path: Path, directory: bool) -> None:

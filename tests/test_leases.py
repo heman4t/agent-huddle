@@ -4,6 +4,7 @@ Lease.try_acquire(path) returns a Lease or None immediately; Lease.close() relea
 fresh temporary directory. The integration test speaks stdio to the adapter once its public CLI subcommand is wired.
 """
 import asyncio
+from contextlib import closing
 import hashlib
 import importlib.util
 import json
@@ -212,6 +213,26 @@ class CliLeaseIntegrationTests(unittest.TestCase):
                                         ("demo", "cursor-review")).fetchone(), ("cli-owner",))
         finally:
             db.close()
+
+    def test_operator_release_previews_then_releases_only_the_named_seat(self):
+        self.assertEqual(self.run_cli(["team-join", "--agent", "reviewer", "--session", "second-holder",
+                                       "--channel", "review"]).returncode, 0)
+        args = ["--root", str(self.root), "seats", "release", "--project", "demo", "--seat", "cursor-review"]
+
+        def release(*flags):
+            result = self.run_cli([*args, *flags])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("cli-owner", result.stdout)
+            return json.loads(result.stdout)
+
+        self.assertEqual(release(), {"project": "demo", "seat": "cursor-review",
+                                     "dry_run": True, "held": True, "released": False,
+                                     "host": None, "role": "cursor", "last_write": None})
+        self.assert_cli_still_owns_seat()
+        self.assertTrue(release("--yes")["released"])
+        self.assertFalse(release("--yes")["released"])
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT identity FROM seats").fetchall(), [("reviewer-review",)])
 
     def test_plain_cli_exit_leaves_its_original_seat_held(self):
         other = self.run_cli(["team-join", "--agent", "cursor", "--session", "cli-other", "--channel", "review"])
