@@ -76,6 +76,12 @@ class DocumentTests(unittest.TestCase):
         run = subprocess.run(["sh", "-c", script], cwd=home, env=env, capture_output=True, text=True, timeout=300)
         self.assertEqual(run.returncode, 0, run.stdout[-4000:] + run.stderr[-4000:])
         self.assertEqual({p.name: p.read_bytes() for p in default_mail.iterdir()}, original)
+        demo_mail = home / ".local" / "share" / "agent-huddle-demo" / "mailbox"
+        result = subprocess.run([sys.executable, "-I", str(ROOT / "huddle.py"), "--root", str(demo_mail),
+                                 "show", "--project", "demo", "--agent", "codex-general", "--id", "review-001"],
+                                cwd=home, env=env, check=True, capture_output=True, text=True, timeout=30)
+        request = json.loads(result.stdout)
+        self.assertEqual((request["kind"], request["state"]), ("request", "completed"))
         receipts = [json.loads(line) for line in run.stdout.splitlines() if line.startswith('{"status"')]
         self.assertEqual([(r["identity"], r["selection"]) for r in receipts],
                          [("claude-general", "default"), ("codex-general", "default"), ("codex-website", "route")])
