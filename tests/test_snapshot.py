@@ -46,8 +46,8 @@ class BackupTests(unittest.TestCase):
 
     @staticmethod
     def insert(db, ident):
-        db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?)",
-                   ("demo", ident, "one", "two", None, "private body", 0, 1, "completed", 0))
+        db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   ("demo", ident, "one", "two", None, "private body", 0, 1, "completed", 0, "handoff"))
 
     def test_snapshot_restores_committed_rows_without_retention_or_private_metadata(self):
         with closing(sqlite3.connect(self.source_db)) as source:

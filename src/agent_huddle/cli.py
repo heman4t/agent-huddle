@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import Counter
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from .channels import MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting, parse_seat, prompt, roster
@@ -29,6 +29,31 @@ TRANSITIONS = {
 }
 ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 RETENTION_SECONDS = 86400
+# The states a retired message can have, as a retry is told how it ended.
+RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (failed)", "queued": "expired unclaimed",
+                    "withdrawn": "withdrawn by its sender"}
+# Before work starts, a sender may withdraw its message: a terminal state, reached outside the ack machine.
+WITHDRAWABLE = ("queued", "received")
+# The final states: nothing more is owed, and the body is retired 24h after the last change. As SQL, for the
+# queries that must match the partial indexes, which name the same states.
+FINISHED = ("completed", "failed", "withdrawn")
+FINISHED_SQL = "(" + ",".join(f"'{state}'" for state in FINISHED) + ")"
+# What a message asks of its recipient: a note nothing, a request an answer, a handoff each acknowledgement.
+KINDS = ("note", "request", "handoff")
+# What every message was before kinds existed: it is acknowledged step by step.
+DEFAULT_KIND = "handoff"
+# Why a request is not completed by an acknowledgement alone, and how to answer it, in each interface's words.
+REQUEST_HINT = "message {id} is a request: answer it with {reply}, or {fail}"
+
+
+class UnansweredRequest(ProtocolError):
+    """An acknowledgement that would complete a request without its answer. The text gives the CLI's commands;
+    an MCP server words the same hint with its tools."""
+
+    def __init__(self, message_id: str):
+        self.message_id = message_id
+        super().__init__(REQUEST_HINT.format(id=message_id, reply=f"send --reply-to {message_id} --complete",
+                                             fail="ack failed"))
 
 
 @dataclass(frozen=True)
@@ -43,12 +68,14 @@ class Message:
     expires_at: float
     state: str
     updated_at: float
+    kind: str
 
     def payload(self) -> dict:
         return {**asdict(self), "expired": time.time() >= self.expires_at}
 
 
 MESSAGE_COLUMNS = ", ".join(column.name for column in fields(Message))
+MESSAGE_VALUES = ", ".join("?" * len(fields(Message)))
 
 
 @dataclass(frozen=True)
@@ -56,6 +83,7 @@ class Notice:
     project: str
     message_id: str
     recipient: str
+    kind: str
 
 
 @dataclass(frozen=True)
@@ -82,6 +110,48 @@ def positive_bound(value: float, maximum: float, name: str) -> None:
         raise ProtocolError(f"{name} must be greater than zero and at most {maximum}")
 
 
+# Which adapter chat holds a seat: its session (the chat's derived key), role, host, the fingerprint of the machine
+# it runs on, when it last wrote, and whether it holds the seat's lock (1) or still waits for a released
+# holder's process to free it (0). The adapter writes the row in the join's transaction; the row goes when its seat
+# row does, on any leave (the check is deferred to COMMIT, as the join writes the seat row after this one). A seat
+# without a row was joined from the CLI, and no adapter takes it over.
+ADAPTER_SEATS = """CREATE TABLE IF NOT EXISTS adapter_seats (
+    project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, role TEXT NOT NULL, host TEXT NOT NULL,
+    machine TEXT NOT NULL, last_seen REAL NOT NULL, locked INTEGER NOT NULL,
+    PRIMARY KEY (project, identity),
+    FOREIGN KEY (project, identity) REFERENCES seats(project, identity) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+)"""
+
+
+def upgrade(db: sqlite3.Connection) -> None:
+    """Check the layout inside the caller's write transaction, upgrading a 0.5.0 store in place, then the indexes.
+
+    0.5.0 had no kind column, no reply_id column and no adapter_seats table; each of its messages was acknowledged
+    step by step, as a handoff is now, none of its steps was taken by a reply, and each of its seats was joined from
+    the CLI.
+    """
+    try:
+        if _schema(db, previous=True):
+            db.execute("ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'handoff'")
+            # The schema check lets reply_id be there already, as it lets adapter_seats be.
+            if not db.execute("SELECT 1 FROM pragma_table_info('acknowledgments') WHERE name='reply_id'").fetchone():
+                db.execute("ALTER TABLE acknowledgments ADD COLUMN reply_id TEXT")
+            db.execute(ADAPTER_SEATS)
+            # Their conditions now name withdrawn too; 0.5.0's would no longer match the queries that use them.
+            db.execute("DROP INDEX IF EXISTS bridge_open")
+            db.execute("DROP INDEX IF EXISTS bridge_retire")
+            _schema(db)
+    except ValueError as error:
+        raise ProtocolError(str(error)) from None
+    db.execute("""CREATE INDEX IF NOT EXISTS bridge_watch ON messages
+        (project,recipient,created_at,message_id,expires_at) WHERE state='queued'""")
+    db.execute(f"""CREATE INDEX IF NOT EXISTS bridge_open ON messages
+        (project,recipient,created_at,message_id) WHERE state NOT IN {FINISHED_SQL}""")
+    db.execute(f"""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
+        (updated_at,project,message_id) WHERE state IN {FINISHED_SQL} AND body != ''""")
+    db.execute("""CREATE INDEX IF NOT EXISTS bridge_ack_message ON acknowledgments(project,message_id)""")
+
+
 class Mailbox(ChannelStore):
     def __init__(self, root: Path, routes: dict[str, frozenset[str]]):
         self.routes = routes
@@ -106,31 +176,22 @@ class Mailbox(ChannelStore):
             project TEXT NOT NULL, message_id TEXT NOT NULL,
             sender TEXT NOT NULL, recipient TEXT NOT NULL, reply_to TEXT,
             body TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
-            state TEXT NOT NULL, updated_at REAL NOT NULL,
+            state TEXT NOT NULL, updated_at REAL NOT NULL, kind TEXT NOT NULL DEFAULT 'handoff',
             PRIMARY KEY (project, message_id),
             FOREIGN KEY (project, reply_to) REFERENCES messages(project, message_id)
         )""")
         self.db.execute("""CREATE TABLE IF NOT EXISTS acknowledgments (
             event_id INTEGER PRIMARY KEY, project TEXT NOT NULL,
             message_id TEXT NOT NULL, agent TEXT NOT NULL, state TEXT NOT NULL,
-            at REAL NOT NULL,
+            at REAL NOT NULL, reply_id TEXT,
             FOREIGN KEY (project, message_id) REFERENCES messages(project, message_id)
         )""")
         self.db.execute("""CREATE TABLE IF NOT EXISTS seats (
             project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, joined_at REAL NOT NULL,
             PRIMARY KEY (project, identity), UNIQUE (project, session)
         )""")
-        try:
-            _schema(self.db)
-        except ValueError as error:
-            raise ProtocolError(str(error)) from None
-        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_watch ON messages
-            (project,recipient,created_at,message_id,expires_at) WHERE state='queued'""")
-        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_open ON messages
-            (project,recipient,created_at,message_id) WHERE state NOT IN ('completed','failed')""")
-        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_retire ON messages
-            (updated_at,project,message_id) WHERE state IN ('completed','failed') AND body != ''""")
-        self.db.execute("""CREATE INDEX IF NOT EXISTS bridge_ack_message ON acknowledgments(project,message_id)""")
+        self.db.execute(ADAPTER_SEATS)
+        upgrade(self.db)
 
     def close(self) -> None:
         self.db.close()
@@ -146,10 +207,13 @@ class Mailbox(ChannelStore):
             raise
 
     def retire_finished(self, *, project: str | None = None) -> RetentionResult:
-        """Drop content after 24h terminal age; retain routing/ID tombstones.
+        """Drop content after 24h terminal age (completed, failed or withdrawn); retain tombstones and the ack history.
 
         Empty body is reserved for retirement: send never accepts an empty
         message. Keeping the row preserves foreign keys and prevents replay.
+        Acknowledgments hold no body, so they stay as the record of who moved
+        the message to which state and when; removed_acknowledgments is always 0
+        and stays in the result for callers that read it.
         A never-claimed queued message is retired 24h after it expired (it can
         no longer be claimed); received/running work is never retired.
         A project limits the pass to that project; None covers the whole store.
@@ -160,7 +224,7 @@ class Mailbox(ChannelStore):
             cutoff = time.time() - RETENTION_SECONDS
             targets = self.db.execute(
                 f"""SELECT project, message_id FROM messages
-                   WHERE state IN ('completed', 'failed') AND body != ''
+                   WHERE state IN {FINISHED_SQL} AND body != ''
                    AND updated_at <= ? {scope}""",
                 (cutoff, *scoped),
             ).fetchall() + self.db.execute(
@@ -168,17 +232,12 @@ class Mailbox(ChannelStore):
                    WHERE state = 'queued' AND body != '' AND expires_at <= ? {scope}""",
                 (cutoff, *scoped),
             ).fetchall()
-            removed = 0
             for project, message_id in targets:
-                removed += self.db.execute(
-                    "DELETE FROM acknowledgments WHERE project = ? AND message_id = ?",
-                    (project, message_id),
-                ).rowcount
                 self.db.execute(
                     "UPDATE messages SET body = '' WHERE project = ? AND message_id = ?",
                     (project, message_id),
                 )
-            return RetentionResult(len(targets), removed)
+            return RetentionResult(len(targets), 0)
 
     def get(self, project: str, message_id: str) -> Message:
         validate_id(message_id)
@@ -190,7 +249,8 @@ class Mailbox(ChannelStore):
             raise ProtocolError("message not found")
         return Message(*row)
 
-    def send(self, args: argparse.Namespace) -> Message:
+    def send(self, args: argparse.Namespace) -> tuple[Message, str]:
+        """The stored message and its recipient's seat_holding, read in the same write transaction."""
         validate_route(self.routes, args.project, args.sender, args.recipient)
         agents = self.routes[args.project]
         if parse_seat(agents, args.sender)[1] != parse_seat(agents, args.recipient)[1]:
@@ -205,6 +265,14 @@ class Mailbox(ChannelStore):
             raise ProtocolError("sender and recipient must differ")
         if args.reply_to is not None:
             validate_id(args.reply_to)
+        complete = getattr(args, "complete", False)  # Programmatic callers may leave it out.
+        if complete and args.reply_to is None:
+            raise ProtocolError("complete requires a reply-to message")
+        # As for the lifetime, the one place the default lives: a send without a kind behaves as every send did.
+        kind = getattr(args, "kind", None)
+        kind = DEFAULT_KIND if kind is None else kind
+        if kind not in KINDS:
+            raise ProtocolError("kind must be note, request or handoff")
         with self.transaction():
             self.require_session(args.project, args.sender, args.session)
             row = self.db.execute(
@@ -214,36 +282,51 @@ class Mailbox(ChannelStore):
             if row is not None:
                 existing = Message(*row)
                 if not existing.body:
+                    # A retry of the sender's own message (the body is gone, so all but the body must match) learns
+                    # it landed and how it ended; anything else, new content under a reused ID included, only that
+                    # the ID is taken.
+                    retry = (existing.sender, existing.recipient, existing.reply_to, existing.expires_at,
+                             existing.kind) == (args.sender, args.recipient, args.reply_to, existing.created_at + ttl,
+                                                kind)
+                    if retry and existing.state in RETIRED_OUTCOMES:
+                        raise ProtocolError(f"message {RETIRED_OUTCOMES[existing.state]} and its body was retired "
+                                            "after 24-hour retention; this id cannot be reused")
                     raise ProtocolError("message retired after retention; id cannot be reused")
-                if (existing.sender, existing.recipient, existing.reply_to, existing.body) != (
-                    args.sender, args.recipient, args.reply_to, args.body
-                ):
+                # The lifetime is part of the payload. The stored expiry is created_at + ttl computed once,
+                # so the same ttl gives the same float again.
+                if (existing.sender, existing.recipient, existing.reply_to, existing.body, existing.expires_at,
+                        existing.kind) != (args.sender, args.recipient, args.reply_to, args.body,
+                                           existing.created_at + ttl, kind):
                     raise ProtocolError("duplicate id has different payload")
-                return existing
+                if complete:
+                    self._complete(existing, time.time(), new=False)
+                return existing, self.seat_holding(args.project, existing.recipient)
             if args.reply_to is not None:
                 original = self.get(args.project, args.reply_to)
                 if (args.sender, args.recipient) != (original.recipient, original.sender):
                     raise ProtocolError("reply must reverse original participants")
             now = time.time()
             message = Message(args.project, args.id, args.sender, args.recipient,
-                              args.reply_to, args.body, now, now + ttl, "queued", now)
-            self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                              args.reply_to, args.body, now, now + ttl, "queued", now, kind)
+            self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES ({MESSAGE_VALUES})",
                             tuple(asdict(message).values()))
-            return message
+            if complete:  # A refusal rolls the reply back with it: both happen, or neither.
+                self._complete(message, now, new=True)
+            return message, self.seat_holding(args.project, message.recipient)
 
     def inbox(self, project: str, agent: str) -> list[Message]:
         validate_route(self.routes, project, agent)
         # An empty body marks a retired tombstone, which is no longer actionable work.
         return [Message(*row) for row in self.db.execute(
             f"""SELECT {MESSAGE_COLUMNS} FROM messages WHERE project = ? AND recipient = ?
-               AND state NOT IN ('completed', 'failed') AND body != '' ORDER BY created_at, message_id""",
+               AND state NOT IN {FINISHED_SQL} AND body != '' ORDER BY created_at, message_id""",
             (project, agent),
         )]
 
     def inbox_notices(self, project: str, agent: str) -> list[dict]:
         """The inbox, minus every body: safe to announce from a prompt hook."""
         now = time.time()
-        return [{"id": m.message_id, "sender": m.sender, "state": m.state,
+        return [{"id": m.message_id, "sender": m.sender, "state": m.state, "kind": m.kind,
                  "age_seconds": max(0, math.floor(now - m.created_at)), "expired": now >= m.expires_at}
                 for m in self.inbox(project, agent)]
 
@@ -264,7 +347,7 @@ class Mailbox(ChannelStore):
     def notices(self, project: str, agent: str) -> list[Notice]:
         validate_route(self.routes, project, agent)
         return [Notice(*row) for row in self.db.execute(
-            """SELECT project, message_id, recipient FROM messages
+            """SELECT project, message_id, recipient, kind FROM messages
                WHERE project = ? AND recipient = ? AND state = 'queued'
                AND expires_at > ? ORDER BY created_at, message_id""",
             (project, agent, time.time()),
@@ -283,27 +366,112 @@ class Mailbox(ChannelStore):
         validate_route(self.routes, project, agent)
         with self.transaction():
             self.require_session(project, agent, session)
+            return self._acknowledge(self.get(project, message_id), agent, state, time.time())
+
+    def withdraw(self, project: str, agent: str, message_id: str, session: str | None = None) -> Message:
+        """The sender takes back its own message before work on it starts; a repeat is harmless."""
+        validate_route(self.routes, project, agent)
+        with self.transaction():
+            self.require_session(project, agent, session)
             message = self.get(project, message_id)
-            if message.recipient != agent:
-                raise ProtocolError("only recipient may acknowledge")
-            if state == message.state:  # Repeating a state stays harmless, even once retired.
+            if message.sender != agent:
+                raise ProtocolError("only the sender may withdraw")
+            if message.state == "withdrawn":  # Even once retired.
                 return message
             if not message.body:
-                raise ProtocolError("message retired after retention; cannot acknowledge")
-            if state not in TRANSITIONS[message.state]:
-                raise ProtocolError(f"invalid transition {message.state} -> {state}")
-            if time.time() >= message.expires_at and state in ("received", "running"):
-                raise ProtocolError("expired message cannot be claimed or started")
+                raise ProtocolError("message retired after retention; cannot withdraw")
+            if message.state not in WITHDRAWABLE:
+                raise ProtocolError(f"cannot withdraw: the message is already {message.state}")
+            # Withdrawn, the reply that completed a message would leave it completed without an answer.
+            if message.reply_to is not None and self.db.execute(
+                    """SELECT 1 FROM acknowledgments WHERE project = ? AND message_id = ? AND state = 'completed'
+                       AND reply_id = ?""", (project, message.reply_to, message_id)).fetchone() is not None:
+                raise ProtocolError("cannot withdraw: this reply completed the message it answers")
             now = time.time()
             self.db.execute(
-                "UPDATE messages SET state = ?, updated_at = ? WHERE project = ? AND message_id = ?",
-                (state, now, project, message_id),
+                "UPDATE messages SET state = 'withdrawn', updated_at = ? WHERE project = ? AND message_id = ?",
+                (now, project, message_id),
             )
+            # The history records who withdrew it and when, as it records each acknowledgement.
             self.db.execute(
-                "INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?, ?, ?, ?, ?)",
-                (project, message_id, agent, state, now),
+                "INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?, ?, ?, 'withdrawn', ?)",
+                (project, message_id, agent, now),
             )
-            return self.get(project, message_id)
+            return replace(message, state="withdrawn", updated_at=now)
+
+    def _acknowledge(self, message: Message, agent: str, state: str, now: float, *,
+                     reply: str | None = None) -> Message:
+        """One step of the acknowledgement machine, inside the caller's write transaction; reply names the reply that
+        answers the message and takes the step, which the history records."""
+        if message.recipient != agent:
+            raise ProtocolError("only recipient may acknowledge")
+        if message.state == "withdrawn":
+            raise ProtocolError("message was withdrawn by its sender; it cannot be acknowledged")
+        if state == message.state:  # Repeating a state stays harmless, even once retired.
+            return message
+        if not message.body:
+            raise ProtocolError("message retired after retention; cannot acknowledge")
+        if state == "completed" and message.kind == "request" and reply is None:
+            raise UnansweredRequest(message.message_id)
+        allowed = TRANSITIONS[message.state]
+        if message.kind == "note" and message.state in ("queued", "received"):
+            allowed = allowed | {"completed"}  # A note asks nothing, so one acknowledgement may close it.
+        if state not in allowed:
+            raise ProtocolError(f"invalid transition {message.state} -> {state}")
+        if now >= message.expires_at and state in ("received", "running"):
+            raise ProtocolError("expired message cannot be claimed or started")
+        self.db.execute(
+            "UPDATE messages SET state = ?, updated_at = ? WHERE project = ? AND message_id = ?",
+            (state, now, message.project, message.message_id),
+        )
+        self.db.execute(
+            "INSERT INTO acknowledgments(project, message_id, agent, state, at, reply_id) VALUES (?, ?, ?, ?, ?, ?)",
+            (message.project, message.message_id, agent, state, now, reply),
+        )
+        return replace(message, state=state, updated_at=now)
+
+    def _complete(self, reply: Message, now: float, *, new: bool) -> None:
+        """Step the message a reply answers to completed, as its recipient, inside the reply's transaction.
+
+        The ack machine's rules, checked here first so that a retry's error can say its reply is stored: an open
+        message only, and an expired one only if no step left is receiving or starting it, which an expired message
+        cannot take. A note closes in one step, as ack allows; other kinds take every step. A new reply never completes
+        a message twice; a retry of the reply that completed it is harmless. A withdrawn reply, never seen by its
+        recipient, completes nothing that is still open, and the reply that completed a message, named in each step's
+        history, cannot be withdrawn. This is how a request is completed.
+        """
+        original = self.get(reply.project, reply.reply_to)
+        problem = None
+        if original.state in ("failed", "withdrawn") or (new and original.state == "completed"):
+            problem = f"it is already {original.state}"
+        elif reply.state == "withdrawn" and original.state != "completed":
+            # A withdrawn reply never reaches its recipient, so it cannot be the answer that completes the message.
+            raise ProtocolError("cannot complete the reply-to message: the reply under this id was withdrawn; "
+                                "send the answer under a new id")
+        else:
+            steps = ("queued", "received", "running", "completed")
+            path = ("completed",) if original.kind == "note" else steps[steps.index(original.state) + 1:]
+            if now >= original.expires_at and {"received", "running"} & set(path):
+                problem = "it expired before it was started"
+        if problem is not None:
+            # A retry's reply was stored by an earlier send: say so, or its sender may send it again under a new ID.
+            stored = "" if new else "; the reply under this id was already stored and is unchanged"
+            raise ProtocolError(f"cannot complete the reply-to message: {problem}{stored}")
+        for state in path:
+            original = self._acknowledge(original, reply.sender, state, now, reply=reply.message_id)
+
+
+# What readable JSON leaves raw that line readers and terminals act on: DEL, the C1 controls (NEL among them)
+# and the Unicode line and paragraph separators. Outside its strings JSON is ASCII, so escaping them changes no value.
+RAW_BREAKS = re.compile("[\x7f-\x9f\u2028\u2029]")
+
+
+def json_line(value, *, readable: bool) -> str:
+    """One line of JSON that no line splitter or terminal can break; readable keeps other non-ASCII text as is.
+
+    A peer body leaves the store only inside this: the CLI's output and the MCP huddle_read result.
+    """
+    return RAW_BREAKS.sub(lambda match: f"\\u{ord(match.group()):04x}", json.dumps(value, ensure_ascii=not readable))
 
 
 def emit(value) -> None:
@@ -313,7 +481,7 @@ def emit(value) -> None:
         readable = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name == "utf-8"
     except LookupError:
         readable = False
-    print(json.dumps(value, ensure_ascii=not readable), flush=True)
+    print(json_line(value, readable=readable), flush=True)
 
 
 def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
@@ -423,6 +591,22 @@ def create_configuration(root: Path, project: str, agents: list[str]) -> None:
         handle.write(json.dumps(value, indent=2) + "\n")
 
 
+def setup_unfinished(report: dict) -> str:
+    """Why a printed setup report is not ok, in one line built from its own fields."""
+    if report["operation"] == "undo":
+        if not report["result"]["receipt_found"]:
+            return " ".join(report["result"]["notes"])  # Where it looked, and which variable may point elsewhere.
+        return "undo kept configuration it could not safely change: " + ", ".join(report["result"]["kept"])
+    if report["operation"] == "check":
+        if not report["hosts"]:
+            return "no host to check; name one with --host"
+        problems = [f"{row['host']} {row['status']}" for row in report["hosts"] if row["status"] != "verified"]
+        if report["shadows"] or report["unexamined"]:
+            problems.append("a project configuration may override the user registration; see shadows and unexamined")
+        return "not verified: " + "; ".join(problems)
+    return "cannot register " + ", ".join(report["unconfigured"]) + "; see notes"
+
+
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--root", type=Path, default=None, help="mailbox directory (default: ~/.agent-huddle)")
@@ -440,15 +624,20 @@ def parser() -> argparse.ArgumentParser:
     body.add_argument("--body-file", help="read the body verbatim as UTF-8 from PATH, or '-' for standard input")
     send.add_argument("--session", help="holding session for a channel seat")
     send.add_argument("--reply-to")
+    send.add_argument("--complete", action="store_true",
+                      help="with --reply-to: also acknowledge that message completed, in the same transaction")
+    send.add_argument("--kind", choices=KINDS, help="what the recipient owes: note (nothing), request (an answer "
+                      "sent with --reply-to and --complete) or handoff (each acknowledgement; the default)")
     send.add_argument("--ttl", type=float, help="seconds until the message expires (default and maximum: 86400)")
-    for name in ("inbox", "show", "ack", "watch", "notices"):
+    for name in ("inbox", "show", "ack", "withdraw", "watch", "notices"):
         sub = commands.add_parser(name)
         sub.add_argument("--project", required=True)
         sub.add_argument("--agent", required=True)
-        if name in ("show", "ack"):
+        if name in ("show", "ack", "withdraw"):
             sub.add_argument("--id", required=True)
-        if name == "ack":
+        if name in ("ack", "withdraw"):
             sub.add_argument("--session", help="holding session for a channel seat")
+        if name == "ack":
             sub.add_argument("--state", choices=tuple(TRANSITIONS), required=True)
         if name == "watch":
             sub.add_argument("--seconds", type=float, default=1200)
@@ -466,6 +655,11 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--session", required=True)
         if name == "prompt":
             sub.add_argument("--out", type=Path, help="create CHANNEL.md in this directory; default: JSON only")
+    seats = commands.add_parser("seats", help="inspect or release a local channel seat as the operator")
+    release = seats.add_subparsers(dest="action", required=True).add_parser("release", help="preview a seat release")
+    release.add_argument("--project", required=True)
+    release.add_argument("--seat", required=True, help="full channel seat identity, for example codex-review")
+    release.add_argument("--yes", action="store_true", help="release the named seat")
     for name in ("team-bind", "team-info", "team-join"):
         team = commands.add_parser(name)
         team.add_argument("--workspace", type=Path, default=Path.cwd(), help="project directory (default: current directory)")
@@ -491,6 +685,19 @@ def parser() -> argparse.ArgumentParser:
     hosts.add_argument("action", nargs="?", choices=("plan", "install", "uninstall"), default="plan")
     hosts.add_argument("--host", action="append", metavar="NAME", help="only this host; repeat for several (default: every known host)")
     hosts.add_argument("--yes", action="store_true", help="carry out install or uninstall after reviewing its plan")
+    setup = commands.add_parser("setup", help="preview, apply, undo or check the user-level MCP registration for agent "
+                                "hosts; opens no store")
+    setup.add_argument("--host", action="append", metavar="NAME", help="only this host; repeat for several (default: every detected host)")
+    setup.add_argument("--yes", action="store_true", help="carry out the setup or undo after reviewing its preview")
+    setup.add_argument("--undo", action="store_true", help="reverse what setup recorded in its receipt")
+    setup.add_argument("--check", action="store_true", help="read only: call one read-only tool through each registration")
+    setup.add_argument("--no-allow", action="store_true", help="register without Gemini CLI's automatic approval (trust)")
+    from .hosts import HOSTS
+    mcp = commands.add_parser("mcp", help="serve the huddle tools to one host's chats over stdio; the host starts it")
+    mcp.add_argument("--host", required=True, choices=tuple(HOSTS), help="the host that starts this adapter")
+    mcp.add_argument("--wake", action="store_true", help="opt in to Claude Code notices for this chat's incoming mail")
+    mcp.add_argument("--workspace", metavar="PATH",
+                     help="the host's workspace folder; used only when the host expanded it")
     cli.set_defaults(command_names=tuple(sorted(commands.choices)))
     return cli
 
@@ -542,6 +749,11 @@ def main() -> int:
             aliases[key] = value
         emit(bind(args.workspace, args.root, args.project, args.default_channel, aliases))
         return 0
+    if args.command == "mcp":  # Each chat's mailbox comes from its workspace binding, never from --root.
+        if args.root is not None:
+            raise ProtocolError("the adapter finds each chat's mailbox from its workspace binding; omit --root")
+        from .adapter import main as serve_adapter
+        return serve_adapter(args.host, args.workspace, wake=args.wake)
     if args.command == "hosts":  # Host skill directories only: no mailbox root is resolved, read or created.
         from .hosts import run
         result, unfinished = run(Path.home(), args.action, args.host, args.yes)
@@ -549,18 +761,34 @@ def main() -> int:
         if unfinished:
             raise ProtocolError(unfinished)
         return 0
+    if args.command == "setup":  # User-level host configuration only: no mailbox root is resolved, read or created.
+        from .hostconfig import setup
+        report = setup(Path.home(), Path.cwd(), args.host, yes=args.yes, undo=args.undo, check=args.check,
+                       allow=not args.no_allow)
+        emit(report)
+        if not report["ok"]:
+            raise ProtocolError(setup_unfinished(report))
+        return 0
     # os.path.realpath, as Path.resolve() is from Python 3.13: until then resolve() raised RuntimeError for a symlink
     # loop, which escaped the one-line JSON error. A loop now fails at first use with an OSError on every version.
     args.root = Path(os.path.realpath((args.root if args.root is not None else Path.home() / ".agent-huddle").expanduser()))
     if args.command == "capabilities":
         from . import __version__
         emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,
-              "channel_session_required_for": ["send", "ack"], "transport": "local-sqlite",
+              "channel_session_required_for": ["send", "ack", "withdraw"], "transport": "local-sqlite",
               # Any process of the same OS account can read the store, so a session is a label, not a secret.
               "seat_ownership": "cooperative",
               "network_service": False,
               "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
-                                              "transports": ["stdio", "streamable-http-loopback"]}}, "executes_messages": False, "background_wake_verified": False})
+                                              "transports": ["stdio", "streamable-http-loopback"]},
+                                      # The adapter a host starts for its chats: the standard library serves it.
+                                      "mcp_adapter": {"extra": None, "command": "agent-huddle mcp",
+                                                      "transports": ["stdio"]}},
+              "executes_messages": False, "background_wake_verified": False})
+        return 0
+    if args.command == "seats":
+        from .leases import release_seat
+        emit(release_seat(args.root, args.project, args.seat, yes=args.yes))
         return 0
     if args.command == "doctor":
         from .diagnostics import doctor
@@ -595,7 +823,8 @@ def main() -> int:
         elif args.command == "send":
             if args.id is None:  # An explicit empty --id is a validation error, not a fresh id.
                 args.id = str(uuid.uuid4())
-            emit(mailbox.send(args).payload())
+            message, seat = mailbox.send(args)
+            emit({**message.payload(), "recipient_seat": seat})
         elif args.command in ("join", "leave"):
             emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
         elif args.command == "channels":
@@ -636,6 +865,8 @@ def main() -> int:
             emit(mailbox.show(args.project, args.agent, args.id).payload())
         elif args.command == "ack":
             emit(mailbox.ack(args.project, args.agent, args.id, args.state, args.session).payload())
+        elif args.command == "withdraw":
+            emit(mailbox.withdraw(args.project, args.agent, args.id, args.session).payload())
         elif args.command == "watch":
             return watch(mailbox, args)
         return 0

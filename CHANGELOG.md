@@ -1,5 +1,168 @@
 # Changelog
 
+## 0.6.0 (2026-12-02)
+
+The mailbox format changes: the first command that opens a 0.5.0 mailbox upgrades it in place, and 0.5.0 then
+refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.md#05-to-06)).
+
+**Added**
+
+- `agent-huddle mcp --host HOST [--workspace PATH]`: an MCP adapter that needs only the standard library, for an
+  agent host to start for its chats. A chat joins with `huddle_join` and no session ID from the owner. The
+  adapter finds the project from the folders the host's MCP client lists as its roots (asked for once the client
+  has started, and again when it says they changed; never taken from a tool call), else from the host's workspace
+  folder; the role from `--host` or the team's alias for it; and the chat's seat key from the host's chat ID
+  (Codex `_meta.threadId`, Claude Code `CLAUDE_CODE_SESSION_ID`) or else a random key. The key is an HMAC under a
+  machine secret that the first join creates (`machine.key` in `~/.config/agent-huddle/`,
+  `%LOCALAPPDATA%\agent-huddle\` on Windows); adapters that start together, or after one that died while creating
+  it, use one key, and no tool shows it. While the chat runs, a lock file in the mailbox's `leases/` folder holds
+  its seat; the adapter lets it go and exits when stdin closes, on SIGTERM, and on SIGINT, which Claude Code
+  sends before it kills the adapter 500 ms later. In the same transaction as the seat, the adapter records which
+  chat holds it: the chat's key, its role and host, a fingerprint of this machine (an HMAC under the machine key,
+  never the key) and when the chat last wrote. Reads leave the mailbox and lease files untouched. Another chat
+  of the same machine and role can take over once the holder's process releases the lock. An idle holder keeps
+  its lock. The owner can inspect a stranded seat using `agent-huddle seats release --project P --seat S` and
+  free it with `--yes`. Its successor may join while the old process still holds the lock. Until the successor
+  acquires it on a write, `huddle_info` shows `"lease": "waiting"`. A seat left from the CLI frees its lock at the
+  chat's next call. The same chat starting again waits up to 5 seconds for its old process to end. On Windows,
+  which frees a dead process's lock only after a while, a takeover waits up to 3 seconds for it. A chat stays
+  with the first project and mailbox it finds, whether by `huddle_info`, `huddle_channels` or `huddle_join`, for
+  the life of the adapter process; a look before the join creates no machine key. A mailbox folder reached under
+  another spelling (letter case on a case-insensitive disk) is the same mailbox. With `--host codex`, a call that
+  writes (`huddle_join`, `huddle_leave`, `huddle_send`, `huddle_ack`, `huddle_withdraw`) and carries no
+  `_meta.threadId` is refused, as one Codex process may serve several chats; `huddle_info` says so in
+  `identity_problem`. Its tools are `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`,
+  `huddle_withdraw`, `huddle_inbox`, `huddle_read`, `huddle_ack`, `huddle_wait` (up to 45 seconds) and
+  `huddle_channels`. `capabilities` lists the adapter in `optional_interfaces` as `mcp_adapter`.
+  `agent-huddle-mcp` is unchanged.
+- `send` and the MCP `huddle_send` report `recipient_seat`: `held` when a chat holds the recipient's seat,
+  `vacant` when none does, `not_a_seat` for a base agent. A sender can tell "nobody is there" from "not read
+  yet". The other fields are unchanged.
+- `send --reply-to ID --complete` (MCP: `huddle_send` with `reply_to` and `complete: true`) stores the reply and
+  acknowledges the original received, running and completed in one transaction. Only the original's recipient
+  can do it, with its seat's session. It follows `ack`'s rules: an original that is already completed or failed,
+  or expired before it was started, is refused and nothing is sent; expired work that was already running may
+  still be completed. When a retry of a reply that was already stored cannot complete the original, the error
+  says the reply is stored.
+- `agent-huddle setup` registers this installation's MCP adapter (`agent-huddle mcp --host HOST`) in each agent
+  host's user-level MCP configuration, once per machine. Without `--yes` it only prints the preview. `--yes`
+  applies it, with byte-for-byte backups and a SHA-256 receipt; `--undo --yes` reverses it by that receipt;
+  `--check` calls one read-only tool through each registration and writes nothing. An interrupted `--yes`
+  finishes when repeated with the same options, even after a kill, or is reversed by `--undo --yes`. A read-only
+  or hard-linked file is never replaced: setup and undo refuse it only when they need to change it, and undo then
+  keeps it and undoes the other files. An undo that finds no receipt exits 2 and names where it looked. `--host`
+  limits the hosts and `--no-allow` leaves out Gemini CLI's automatic approval. This changes a rule: Agent Huddle
+  used to write no host settings or MCP configuration, and `setup --yes` does, at user level and only when the
+  owner runs it. It writes no automatic approval for Claude Code, Codex, Cursor or Antigravity, and no sandbox,
+  approval-policy, permission-list or hook settings; Gemini CLI's `trust` stays bound to the registered server
+  object. Codex then asks for each tool call under `approval_policy = "on-request"`, and cannot run the write tools
+  under `approval_policy = "never"`. The files are listed in
+  [INSTALL.md](INSTALL.md#optional-mcp-tools-in-every-chat).
+- A Claude Code wake, opt-in and off by default: with `agent-huddle mcp --wake`, the adapter posts a notice to
+  its chat's own inbox socket when mail arrives, so an idle Claude Code chat starts a turn. It sends the auth line
+  from `CLAUDE_CODE_MESSAGING_TOKEN` first, then one fixed sentence naming only the recipient's own identity and
+  channel: never a message body, the message ID or any other text a sender chose. A seat gets at most one notice
+  per 120 seconds and a message at most one; the adapter remembers the last 1024 messages it announced. Without
+  both variables it does nothing. It is off by default for two reasons: the line it sends after the auth line is
+  not documented, only shown in an open bug report
+  ([anthropics/claude-code#93720](https://github.com/anthropics/claude-code/issues/93720)), and the same report
+  says a post that arrives while a permission prompt is open cancels the prompt as if the user had refused it.
+- CI also runs the tests on Windows with Python 3.12 and the MCP extra.
+- `send --kind` (MCP: `huddle_send` with `kind`) says what the recipient owes. A `note` asks nothing: one
+  `ack --state completed` may close it from queued or received. A `request` needs an answer: `ack --state
+  completed` is refused with a hint to answer with `send --reply-to ID --complete` (over MCP, `huddle_send` with
+  `reply_to` and `complete=true`), which completes it; `ack --state failed` stays allowed. The MCP `huddle_ack`
+  description and the `prompt` hand-off text say so too. A `handoff` is acknowledged step by step. A send without
+  `--kind` is a `handoff`, so it behaves as before. `inbox`, `show`, `notices`, `watch`, the MCP `huddle_inbox`,
+  `huddle_wait` and `huddle_read`, and every JSON message show the kind. The kind is part of the payload: a retry
+  must repeat it.
+- `withdraw --id ID` (MCP: `huddle_withdraw`, offered with `huddle_send`, and by `agent-huddle mcp` always) lets
+  a sender take back its message before work starts: a queued or received message becomes `withdrawn`, a new
+  final state. Only the sender can, with its seat's session; a running, completed or failed message, or another
+  seat's, is refused, and a repeat is harmless. A withdrawn message leaves the recipient's inbox, `notices`,
+  `watch`, the `open` count of `channels` and the MCP `huddle_inbox` and `huddle_wait`; `show` and `huddle_read`
+  report it as withdrawn, and `ack` and `send --reply-to ID --complete` refuse it. Its body is retired 24 hours
+  after the withdrawal, and a retry of its send says it was withdrawn. A withdrawn reply completes nothing: a
+  retry of it with `--complete` is refused while the message it answers is still open, since the requester never
+  sees it. The reply that completed a message cannot be withdrawn (`cannot withdraw: this reply completed the
+  message it answers`), so a completed request keeps its answer.
+  `capabilities` lists `withdraw` among the commands that need a seat's session.
+- The project skill and the user-level skill say how to send: `--kind note`, `request` or `handoff` (the
+  default), a request answered with a reply that completes it, and a sender's withdraw of a queued or received
+  message. Binding again replaces the 0.5.0 project skill and its Claude Code copy, as it replaces the 0.5.0
+  launcher; an edited project skill is a collision and an edited copy is left alone with a note. `hosts install
+  --yes` updates the user-level skill.
+
+**Changed**
+
+- Every message has a `kind`, stored in a new column and shown in its JSON. The first command, `team-join` or
+  MCP write tool that opens a 0.5.0 mailbox adds the column, a `reply_id` column that names the reply that took
+  an acknowledgement step, and the MCP adapter's `adapter_seats` table, in one transaction; every message,
+  acknowledgement and seat is kept, and each existing message becomes a `handoff`, acknowledged as before.
+  `doctor`, `backup` and `team-info` read a 0.5.0 mailbox without changing it. An MCP read tool says
+  `mailbox has the 0.5.0 layout` until something writes it, except `huddle_channels` of
+  `agent-huddle mcp`, which lists it as it is. A 0.5.0 runtime refuses an upgraded
+  mailbox with `incompatible mailbox schema: columns or primary key of messages` (exit 2) and writes nothing to
+  it.
+- Retention keeps a retired message's acknowledgements. It still clears the body 24 hours after the message
+  finished (or after a never-claimed message expired), but the record of who set which state and when stays.
+  The acknowledgements never held a body. The `retention` field of `init` keeps `removed_acknowledgments`, now
+  always 0.
+- A retry with the same message ID must repeat the lifetime too: a different `--ttl` (or MCP `ttl`), or leaving
+  it out when the first send gave one, is refused as `duplicate id has different payload`. An identical retry
+  still returns the stored message.
+- JSON output always escapes DEL, the C1 controls (NEL among them), U+2028 and U+2029, also on a UTF-8
+  stdout. JSON left them raw, so a message body holding one could split the one-line output for a reader that
+  breaks lines on them and pose as a second line. The values are unchanged. Message bodies are printed only
+  inside JSON; no text-mode output carries one ([security.md](docs/security.md)).
+- The MCP `huddle_read` returns the message as the same one escaped JSON line, instead of the SDK's indented
+  JSON, which left those characters raw in the text the model reads. The values are unchanged. No tool returns
+  structured content, as before; this is now set explicitly.
+- A sender's retry of a message whose body was retired now says how that message ended, for example
+  `message finished (completed) and its body was retired after 24-hour retention; this id cannot be reused`,
+  so a lost reply to a send is not taken for a failed send. Only a send that matches that message's sender,
+  recipient, reply link, lifetime and kind gets this; any other send reusing the ID, from another sender or with
+  another recipient, reply link, lifetime or kind, still gets only `message retired after retention; id cannot
+  be reused`.
+
+- [docs/ALTERNATIVES.md](docs/ALTERNATIVES.md) adds a re-check of the rival tools on 2026-12-02 and status notes
+  for 0.5.0. The README lists Python 3.14 among the CI platforms.
+
+**Fixed**
+
+- Windows: the workspace launcher `.agent-huddle/join.py` starts the join and waits for it, then exits with its
+  status. It used `os.execv`, which on Windows starts the program as a separate process, splits every argument
+  holding a space (the workspace path, when a folder in it has one) and ends the launcher at once with status 0:
+  the join failed, and the caller saw success and no receipt. Bind the workspace again to replace a 0.5.0
+  launcher, as a rebind replaces the 0.3.0 and 0.4.0 ones; on other systems the launcher works as before.
+- Windows: a linked worktree whose `commondir` or `gitdir` back link spells `.git` another way, such as `.GIT`, is
+  refused as on other systems; git never writes that. Windows reports every name as the disk spells it, so the
+  check passed there.
+- Windows: a folder that turns into a symlink loop while it is read as a linked worktree is refused as `invalid
+  linked worktree binding`, as on other systems. Windows reports the `.git` below a loop as missing, so the folder
+  passed for one with no `.git`.
+
+**Tests**
+
+- Regression tests for failure modes other agent mailboxes have hit ([ALTERNATIVES.md](docs/ALTERNATIVES.md)): no
+  body text changes any state, a sender is bound to its seat's session, a body posing as JSON rows or output
+  lines stays one value, reading never consumes a message (CLI and MCP), an idle `watch` and the read commands
+  write nothing to the mailbox, acknowledgement state and history survive `backup` and a restore, and the HTTP
+  MCP transport refuses a missing or wrong token and any `Origin` before a tool runs.
+
+**Docs**
+
+- One page per host that `setup` registers ([Claude Code](docs/hosts/claude-code.md), [Codex](docs/hosts/codex.md),
+  [Gemini CLI](docs/hosts/gemini-cli.md), [Antigravity](docs/hosts/antigravity.md),
+  [Cursor](docs/hosts/cursor.md)): the one-time preview and `--yes`, what a new chat then does, what still asks
+  the owner and what cannot be done, with unconfirmed host facts marked UNVERIFIED. [security.md](docs/security.md)
+  describes the adapter's machine key, chat keys, seat ownership, leases and 600-second stale-holder rule, what
+  `setup` writes and never writes, and why it writes no automatic approval but Gemini CLI's trust. `hosts.md`,
+  `security.md` and the README no longer say Agent Huddle never writes MCP configuration. PROVIDERS.md makes the
+  adapter that `setup` registers the default and keeps `agent-huddle-mcp` for operators, and
+  [upgrading](docs/upgrading.md#05-to-06) adds `setup` and removing hand-written `agent-huddle` registrations.
+  AGENTS.md and the user-level skill say an agent never runs `setup` on its own; the owner may.
+
 ## 0.5.0 (2026-12-02)
 
 Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox format is unchanged.

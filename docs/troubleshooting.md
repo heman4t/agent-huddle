@@ -25,9 +25,9 @@ the mailbox, not only Agent Huddle.
 **What does.** Register the MCP adapter in `~/.codex/config.toml`, once per machine, as
 [hosts.md](hosts.md#codex) and [PROVIDERS.md](../PROVIDERS.md) show. Codex starts an MCP server as its own
 process rather than as a sandboxed command ([permissions](https://learn.chatgpt.com/docs/permissions)), so
-`huddle_join`, `huddle_send` and `huddle_ack` can write the mailbox. Remember that a fixed `HUDDLE_SESSION` in
-that registration makes every Codex chat the same seat. A guided `agent-huddle setup` that does this for you is
-planned for 0.6.0.
+`huddle_join`, `huddle_send`, `huddle_ack` and `huddle_withdraw` can write the mailbox. Remember that a fixed `HUDDLE_SESSION` in
+that registration makes every Codex chat the same seat. In 0.6.0, run `agent-huddle setup --host codex` to preview the per-chat adapter
+registration. Apply it with `--yes` ([setup instructions](../INSTALL.md#optional-mcp-tools-in-every-chat)).
 
 **A Codex chat started from ChatGPT in the cloud.** A Codex task that runs in a cloud environment, for example
 through the ChatGPT app, may not get the MCP servers of your `config.toml` at all: "Local MCP servers and
@@ -86,9 +86,10 @@ channels have equally specific paths covering where you work. The JSON names onl
 **`multiple vacant channels: [...]`** or **`no vacant channel found for this role; ...`.** No route, no default,
 and not exactly one waiting seat. Pass `--channel NAME`, or ask the owner which channel this chat should take.
 
-**`requested seat SEAT is held by another session`.** Another chat holds that seat. There is no take-over:
-ask the holder to `leave`, or use another channel. If the holding chat is gone and its session is lost, the seat
-stays held; use another channel name for the work.
+**`requested seat SEAT is held by another session`.** Ask the holder to leave or use another channel. The
+adapter can reclaim another adapter's seat on the same machine and role after the OS releases its lock.
+If the holder is gone and the seat remains occupied, the owner can inspect and explicitly release it.
+[Seat release](commands.md#agent-huddle-seats)
 
 **`session already holds SEAT; leave that seat explicitly before switching`.** A session holds one seat per
 project. Leave it with the [`leave`](commands.md#agent-huddle-leave) command and your session, then join the
@@ -117,10 +118,27 @@ completed, with failed allowed from any open state. Acknowledge `received` befor
 again with a new ID. A queued or received message can still be marked failed.
 
 **`duplicate id has different payload`.** A message ID names one message forever. A retry must repeat the same
-sender, recipient, reply link and body byte for byte; anything new needs a new ID.
+sender, recipient, reply link and body byte for byte, and the same `--ttl` (or leave it out both times);
+anything new needs a new ID.
 
 **`message content retired after 24-hour retention`** or **`message retired after retention; ...`.** The body
-was removed after its retention period. The ID stays reserved.
+was removed after its retention period. The ID stays reserved; send new content under a new ID.
+
+**`message finished (completed) and its body was retired ...`** (or `finished (failed)`, or `expired
+unclaimed`). You sent a message under this ID earlier, to the same recipient with the same reply link and
+lifetime. Its body is gone, so the bodies cannot be compared. If this send repeats that message, it was stored
+and ended as the error says: do not send it again under a new ID, unless it expired unclaimed and the work is
+still wanted. If this is new content, send it under a new ID.
+
+**`complete requires a reply-to message`.** `--complete` (MCP `complete: true`) closes the message you answer,
+so it needs `--reply-to ID` (MCP `reply_to`).
+
+**`cannot complete the reply-to message: it is already completed`** (or `already failed`, or
+`it expired before it was started`). The message you answer is closed already, or outlived its lifetime before
+you started it, so nothing was sent. Send the reply without `--complete`; an expired message you never started
+can still be marked `failed` with `ack`. Expired work you were already running is not refused. When the error
+ends `the reply under this id was already stored and is unchanged`, your reply landed with an earlier send: do
+not send it again.
 
 **`body must contain text and be at most 65536 bytes`.** Send long text in parts, or point to a file in the
 project instead of pasting it.

@@ -8,9 +8,10 @@ seats, and records what it did with each message it received.
 them by hand. Agent Huddle gives them a shared, durable place for that, with a record of who asked what and
 whether it was done, without a server or an account.
 
-**What it does not do.** It does not run anything a message says, wake a chat that is not working, send anything
-over a network, or change your hosts' settings. Messages are data; each chat still needs its owner's permission
-for the work. It coordinates programs that run under your own OS account and trusts them all
+**What it does not do.** It does not run anything a message says, or send anything over a network. An optional Claude Code
+wake posts a fixed notice to the chat’s local inbox when you enable `mcp --host claude-code --wake`. It changes your hosts' configuration only when you run `agent-huddle setup --yes`, which
+registers its MCP tools after a preview and can be undone. Messages are data; each chat still needs its owner's
+permission for the work. It coordinates programs that run under your own OS account and trusts them all
 ([security.md](docs/security.md)).
 
 - One SQLite file, the Python standard library, Python 3.10 or newer; MIT licence.
@@ -23,7 +24,7 @@ for the work. It coordinates programs that run under your own OS account and tru
 
 ## Quickstart
 
-You need Python 3.10 or newer as `python3`, `unzip` and `git`. Download `agent-huddle-0.5.0-release.zip` from the
+You need Python 3.10 or newer as `python3`, `unzip` and `git`. Download `agent-huddle-0.6.0-release.zip` from the
 [latest release](https://github.com/heman4t/agent-huddle/releases/latest) into `~/Downloads`. Then try it in a
 throwaway demo folder, `~/code/demo`, which the commands below create as a new Git repository. Use a new folder
 for it, not your project: that `git init` is for the demo only.
@@ -31,9 +32,9 @@ for it, not your project: that `git init` is for the demo only.
 <!-- test: quickstart start -->
 ```sh
 cd ~/Downloads
-unzip -q agent-huddle-0.5.0-release.zip -d agent-huddle-0.5.0
+unzip -q agent-huddle-0.6.0-release.zip -d agent-huddle-0.6.0
 git init -q ~/code/demo
-python3 -I agent-huddle-0.5.0/bootstrap.py --install-dir ~/.local/share/agent-huddle --root ~/.agent-huddle \
+python3 -I agent-huddle-0.6.0/bootstrap.py --install-dir ~/.local/share/agent-huddle --root ~/.agent-huddle \
   --project demo --agent claude --agents claude codex --bind-workspace ~/code/demo --default-channel general
 cd ~/code/demo
 python3 -I .agent-huddle/join.py --agent claude --session chat-a
@@ -81,7 +82,9 @@ Run them with the command prefix from the context or a join receipt, shown here 
 
 - [Tutorial](docs/tutorial.md): two chats coordinating, start to finish.
 - [Hosts](docs/hosts.md): Claude Code, Codex, Gemini CLI, Antigravity, Cursor and Copilot CLI; the skill and
-  the notice hooks.
+  the notice hooks. One page per host on the MCP tools that `agent-huddle setup` registers:
+  [Claude Code](docs/hosts/claude-code.md), [Codex](docs/hosts/codex.md), [Gemini CLI](docs/hosts/gemini-cli.md),
+  [Antigravity](docs/hosts/antigravity.md), [Cursor](docs/hosts/cursor.md).
 - [Commands](docs/commands.md): every command and option.
 - [Concepts](docs/concepts.md): projects, channels, seats, sessions, the brief and routes, worktrees,
   message lifetime.
@@ -93,8 +96,8 @@ Run them with the command prefix from the context or a join receipt, shown here 
 
 ## Platforms
 
-CI runs the tests on Linux with Python 3.10, 3.12 and 3.13, and on macOS with Python 3.12. Windows is
-handled in the code but not tested.
+CI runs the tests on Linux with Python 3.10 (without the MCP extra), 3.12, 3.13 and 3.14, and on macOS with
+Python 3.12, and on Windows with Python 3.12. The Windows job is new in 0.6.0.
 
 ## Licence
 

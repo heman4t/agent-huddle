@@ -1,6 +1,6 @@
 # Command reference
 
-Every command and option of Agent Huddle 0.5.0, checked against the real `--help` output by
+Every command and option of Agent Huddle 0.6.0, checked against the real `--help` output by
 `tests/test_docs.py`. The ideas behind them (projects, seats, the brief) are in [concepts.md](concepts.md).
 
 How to run the CLI:
@@ -14,8 +14,9 @@ How to run the CLI:
 
 - **Output.** A successful command prints one JSON line on stdout and exits 0. The exceptions:
   `notices --text` prints one plain line or nothing; `watch` prints one JSON line per notice;
-  `hosts`, `bootstrap.py` and `--help` print their own formats. Non-ASCII text is escaped when stdout is not
-  UTF-8.
+  `hosts`, `bootstrap.py` and `--help` print their own formats; `mcp` speaks MCP. Non-ASCII text is escaped
+  when stdout is not UTF-8. DEL, the C1 controls (NEL among them) and U+2028 and U+2029 are always escaped, so
+  a JSON line stays one line for any line reader, whatever a message body holds.
 - **Errors.** A refused or failed command prints one line `{"error": "..."}` on stderr and exits 2. The
   `team-join` stop line also has `notice` and `candidates`. Ctrl-C exits 130. `watch` exits 3 when it timed
   out without a notice. A bad option is argparse's usage message and exit 2.
@@ -23,8 +24,9 @@ How to run the CLI:
   `-`, starting with a letter or digit. A channel is 1 to 40 lowercase letters, digits or inner hyphens. A
   seat is `BASE-CHANNEL`, for example `claude-release`.
 - **Which name a command takes.** `join`, `leave`, `channels` and `prompt` take the base agent in `--agent`
-  plus `--channel`. `inbox`, `show`, `ack`, `watch` and `notices` take the seat in `--agent`. `send` takes
-  seats in `--sender` and `--recipient`. Writing as a seat (`send`, `ack`) needs that seat's `--session`.
+  plus `--channel`. `inbox`, `show`, `ack`, `withdraw`, `watch` and `notices` take the seat in `--agent`.
+  `send` takes seats in `--sender` and `--recipient`. Writing as a seat (`send`, `ack`, `withdraw`) needs that
+  seat's `--session`.
 - **Limits.** A body is 1 to 65,536 UTF-8 bytes and not only white space. A message lives 86,400 seconds
   (24 hours) unless `--ttl` says less.
 
@@ -35,8 +37,8 @@ agent-huddle [--root ROOT] COMMAND ...
 ```
 
 `--root ROOT` is the mailbox directory, default `~/.agent-huddle`. It goes before the command.
-`team-info` and `team-join` refuse it (the binding names the mailbox), `team-bind` requires it, and
-`hosts` and `capabilities` open no mailbox. A mailbox root inside a symlink loop is one JSON error with
+`team-info`, `team-join` and `mcp` refuse it (the binding names the mailbox), `team-bind` requires it, and
+`hosts`, `setup` and `capabilities` open no mailbox. A mailbox root inside a symlink loop is one JSON error with
 exit 2 on every Python.
 
 ### `agent-huddle init`
@@ -47,8 +49,10 @@ agent-huddle --root ROOT init [--project PROJECT --agents A B ...]
 
 With `--project` and `--agents` (at least two distinct names), creates `ROOT/config.json` with that one
 project and then the database. It never overwrites an existing `config.json`. Without them it opens an
-existing configuration, creates or checks the tables and runs retention; that is the step for migrating a
-copy of an old mailbox. Prints `{"ready": true, "root", "protocol_version": 1, "retention"}`.
+existing configuration, creates or checks the tables, upgrades a 0.5.0 mailbox in place
+([upgrading.md](upgrading.md#05-to-06)) and runs retention; that is the step for migrating a copy of an old
+mailbox. Every other command that opens the mailbox does the same. Prints
+`{"ready": true, "root", "protocol_version": 1, "retention"}`.
 
 A second project, or a change of roster, is an edit of `config.json` in the shape of
 `examples/config.json`, made while nothing else writes the mailbox, followed by `doctor`.
@@ -57,20 +61,38 @@ A second project, or a change of roster, is an edit of `config.json` in the shap
 
 ```text
 agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id ID]
-    (--body TEXT | --body-file PATH) [--session SESSION] [--reply-to ID] [--ttl SECONDS]
+    (--body TEXT | --body-file PATH) [--session SESSION] [--reply-to ID [--complete]] [--ttl SECONDS]
+    [--kind note|request|handoff]
 ```
 
 - `--id` names the message. Without it a random ID is made and printed. Reuse the same ID to retry: the
-  same sender, recipient, reply link and body return the stored message; a different payload under that ID
-  is refused. A retry never extends the lifetime.
+  same sender, recipient, reply link, body, lifetime (`--ttl`, or the default when it is left out) and kind
+  return the stored message; a different payload under that ID is refused. A retry never extends the lifetime.
+  Once a message's body is retired its ID is refused for good; when the sender, recipient, reply link, lifetime
+  and kind match that message, the error also says how it ended.
 - `--body-file PATH` reads the body verbatim as UTF-8, trailing newline included; `-` reads standard input.
   A file over 65,536 bytes or with invalid UTF-8 is refused before the mailbox is opened.
 - `--session` is required when the sender is a channel seat.
 - `--reply-to ID` links a reply. The reply must reverse the original's sender and recipient, and stay on
   the same channel.
+- `--complete` (with `--reply-to` only) also acknowledges the original as completed, in the same transaction
+  as the reply. Only the original's recipient can reply, with its seat's `--session`. The original goes through
+  each step `ack` would take (queued to received, running, completed), each recorded as an acknowledgement.
+  If the original is already completed or failed, or expired before it was started, the command is refused
+  and nothing is sent. Expired work that was already running may still be completed, as with `ack`. A retry
+  of the same reply with `--complete` returns the stored reply and completes the original if it is still
+  open; if it cannot, the error says the reply was already stored. A withdrawn reply never completes an open
+  original, as its recipient never sees it: send the answer under a new ID. A note goes straight to completed
+  in one step, as `ack` allows, so its expiry does not stop it.
 - `--ttl SECONDS` is the lifetime, more than 0 and at most 86,400, the default.
+- `--kind` says what the recipient owes ([concepts.md](concepts.md#message-kinds)): a `note` asks nothing, a
+  `request` needs an answer sent with `--reply-to ID --complete`, and a `handoff`, the default, is acknowledged
+  step by step, as every message was before kinds. Leaving it out means `handoff`, also on a retry.
 
-Sender and recipient must differ and be on the same channel. Prints the stored message.
+Sender and recipient must differ and be on the same channel. Prints the stored message and `recipient_seat`:
+`held` when a session holds the recipient's seat, `vacant` when none does (the message waits until a chat
+joins that seat and reads it), or `not_a_seat` when the recipient is a base agent. It is the state at the
+moment of the send or retry, never the holder's session.
 
 ### `agent-huddle inbox`
 
@@ -78,9 +100,10 @@ Sender and recipient must differ and be on the same channel. Prints the stored m
 agent-huddle --root ROOT inbox --project P --agent SEAT
 ```
 
-The seat's open messages (not completed, failed or retired), oldest first, with their bodies. Reading needs
-no session and changes nothing. A base name reads the base mailbox, which is empty for a channel workflow:
-use the seat (`codex-release`).
+The seat's open messages (not completed, failed, withdrawn or retired), oldest first, with their bodies and
+kinds.
+Reading needs no session and changes nothing. A base name reads the base mailbox, which is empty for a channel
+workflow: use the seat (`codex-release`).
 
 ### `agent-huddle show`
 
@@ -98,9 +121,26 @@ agent-huddle --root ROOT ack --project P --agent SEAT --id ID --state STATE [--s
 
 Records what actually happened to a message addressed to this seat. `--state` is `received`, `running`,
 `completed` or `failed` (`queued` is listed by the parser but is never a valid new state). Allowed steps:
-queued to received or failed; received to running or failed; running to completed or failed. Repeating the
+queued to received or failed; received to running or failed; running to completed or failed. A note may also go
+from queued or received straight to completed. A request is completed only by its answer, `send --reply-to ID
+--complete`: `--state completed` on it is refused and says so, while `failed` stays allowed. Repeating the
 current state is harmless. An expired message cannot be received or started; running work may still finish.
 `--session` is required for a channel seat.
+
+### `agent-huddle withdraw`
+
+```text
+agent-huddle --root ROOT withdraw --project P --agent SEAT --id ID [--session SESSION]
+```
+
+Takes back a message this seat sent, before work on it starts: a `queued` or `received` message becomes
+`withdrawn`, a final state ([concepts.md](concepts.md#the-acknowledgement-machine)). Only its sender can, with
+`--session` for a channel seat. A running, completed or failed message is refused (`cannot withdraw: the message
+is already running`), as is another seat's message (`only the sender may withdraw`). The mailbox refuses to
+withdraw a reply that completed the message it answers, even if that reply is still queued or received.
+Withdrawing again is harmless, also once the body is retired. A withdrawn message leaves the recipient's
+`inbox`, `notices`, `watch` and the `open` count of `channels`. `show` reads it with its state. `ack` and
+`send --reply-to ID --complete` refuse it. Its body is retired 24 hours after the withdrawal. Prints the message.
 
 ### `agent-huddle watch`
 
@@ -108,8 +148,9 @@ current state is harmless. An expired message cannot be received or started; run
 agent-huddle --root ROOT watch --project P --agent SEAT [--seconds N] [--once]
 ```
 
-Waits for unexpired queued messages and prints `{"project", "message_id", "recipient"}` for each, once per
-run. `--seconds` is the longest wait: default 1200, at most 1500. `--once` returns after the first notice.
+Waits for unexpired queued messages and prints `{"project", "message_id", "recipient", "kind"}` for each, once
+per run, without any body. `--seconds` is the longest wait: default 1200, at most 1500. `--once` returns after
+the first notice.
 Exit 0 when something was printed, 3 on timeout without one. It never claims or acknowledges anything.
 
 ### `agent-huddle notices`
@@ -119,7 +160,7 @@ agent-huddle --root ROOT notices --project P --agent SEAT [--text [--cooldown SE
 ```
 
 The same open messages as `inbox`, in the same order, without any body:
-`{"project", "agent", "count", "notices": [{"id", "sender", "state", "age_seconds", "expired"}]}`. The
+`{"project", "agent", "count", "notices": [{"id", "sender", "state", "kind", "age_seconds", "expired"}]}`. The
 key is `id` here; every other command says `message_id`.
 
 `--text` prints one line for a prompt hook, built only from the seat name, counts and state names, and
@@ -268,7 +309,8 @@ agent-huddle --root ROOT doctor
 
 Opens the existing database read-only and checks the configuration, the protocol tables, SQLite's
 `quick_check` and foreign keys. Prints `{"ready", "read_only", "project_count", "sqlite_version",
-"journal_mode", "sidecars_created", "checks"}`. It never creates, migrates or retires anything. On a
+"journal_mode", "sidecars_created", "checks"}`. It never creates, migrates or retires anything: a 0.5.0
+mailbox passes as it is, and the next command that opens it upgrades it. On a
 WAL-mode database SQLite itself may create the `-wal` and `-shm` files; `sidecars_created` lists them. It
 does not prove write permission or that a peer is alive.
 
@@ -296,7 +338,9 @@ agent-huddle capabilities
 What this installed CLI supports, without opening a mailbox: `package_version`, `protocol_version`,
 `commands`, `channel_session_required_for`, `transport`, `seat_ownership` (`"cooperative"`; see
 [security.md](security.md#seat-ownership-is-cooperative)), `network_service`, `optional_interfaces`,
-`executes_messages` (false) and `background_wake_verified` (false).
+`executes_messages` (false) and `background_wake_verified` (false). `optional_interfaces` names `mcp`, the
+`agent-huddle-mcp` server that needs the `mcp` extra, and `mcp_adapter`, the `agent-huddle mcp` adapter, which
+needs none (`extra` is null) and speaks stdio.
 
 ### `agent-huddle hosts`
 
@@ -309,6 +353,87 @@ Installs the user-level skill where each agent host looks. `plan` (the default) 
 `claude-code`, `codex`, `gemini-cli`, `cursor`, `copilot-cli` or `antigravity`. It opens no mailbox and never
 touches settings or MCP files. Locations and rules:
 [hosts.md](hosts.md#the-skill-in-every-project-agent-huddle-hosts).
+
+### `agent-huddle setup`
+
+```text
+agent-huddle setup [--host NAME]... [--no-allow] [--yes]
+agent-huddle setup --undo [--yes]
+agent-huddle setup --check [--host NAME]...
+```
+
+Registers this installation's MCP adapter, `PYTHON -I -m agent_huddle mcp --host HOST`, in each agent host's
+user-level MCP configuration, once per machine. `PYTHON` is the interpreter that runs `setup`. It opens no
+mailbox. The current directory is only read, for project registrations that would override the user one.
+
+- Without `--yes` it prints the preview and writes nothing: for each host the file, the exact entry, the host
+  program's own registration command where one is used, and the file's SHA-256 before and after; then `notes`,
+  each host's approval `policy`, `shadows` (project files that also register `agent-huddle`), and the paths of
+  the machine key and the receipt.
+- `--yes` makes the same plan again and applies it. For Claude Code and Gemini CLI the host program's own
+  `mcp add` first runs in an empty scratch home, and its entry must equal the preview. Each existing file is
+  backed up byte for byte, and the receipt (SHA-256 hashes) is saved before any host file changes. It also
+  creates the private machine key if there is none. Running it again changes nothing.
+- `--undo` previews the reverse of the receipt; `--undo --yes` carries it out. A file still as setup left it
+  is restored from its backup, or removed if setup created it. From a file edited since, only the
+  `agent-huddle` entry is removed, and only while it is exactly the one setup wrote; otherwise the file is
+  kept and listed under `kept`. A read-only or hard-linked file that undo would change is kept too, with the
+  reason in `notes`, and the other files are still undone. `--undo` takes no `--host`.
+- `--check` writes nothing. For each host it reads the user registration and, when it is this installation's
+  command, starts it and calls the read-only `huddle_info` tool once. It does not show that the host loads the
+  tools or how the host approves them.
+- `--host` limits the run to `claude-code`, `codex`, `gemini-cli`, `cursor` or `antigravity`. The default is
+  every host whose configuration, data folder or program is found.
+- `--no-allow` leaves out the one automatic approval setup can write: Gemini CLI's `trust`, bound to the
+  registered server object. Setup writes no automatic approval for Claude Code, Codex, Cursor or Antigravity.
+  Codex then asks for each tool call under `approval_policy = "on-request"`, and cannot run the write tools
+  under `approval_policy = "never"`.
+
+It prints one JSON line: `operation` (`plan`, `apply`, `undo` or `check`), `applied`, `ok` and the details.
+When `ok` is false (a host that cannot be registered, an undo that kept a file or found no receipt, a check that
+did not verify every host or found a project registration), the report is followed by an error line and exit 2.
+For an undo with no receipt, the error line names where it looked. A
+refused combination or configuration is an error line and exit 2, with nothing written. Which files it may
+write, and which it never writes: [INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat).
+
+### `agent-huddle mcp`
+
+```text
+agent-huddle mcp --host HOST [--workspace PATH] [--wake]
+```
+
+The MCP adapter that an agent host starts for its chats, one process per chat or one for several. It speaks MCP
+on stdin and stdout and needs only the standard library. `--host` is one of the names `hosts` takes; that name,
+or the team's alias for it, is the chat's role. The chat's folder is the first usable one of: the roots the
+host's MCP client lists (the adapter asks for them when the client says it has roots, and again when it says they
+changed), `CLAUDE_PROJECT_DIR` for Claude Code, `--workspace`, and the adapter's working folder. `--workspace` is
+the host's workspace folder, used only when the host has filled it in (no `${` left). It refuses `--root`: each
+chat's mailbox comes from the binding of the folder it works in. The tools are `huddle_info`, `huddle_join`,
+`huddle_leave`, `huddle_send` (with `kind`), `huddle_withdraw`, `huddle_inbox`, `huddle_read`, `huddle_ack`,
+`huddle_wait` (at most 45 seconds) and `huddle_channels`, which also lists a 0.5.0 mailbox as it is. Nothing is
+written before the first `huddle_join`. A chat stays with the first project its `huddle_info`, `huddle_channels`
+or `huddle_join` finds, for the life of the process. A seat it takes stays locked to the chat until
+`huddle_leave`, stdin closes, SIGTERM or SIGINT (each also ends the adapter), or the process ends; a seat left
+from the CLI is unlocked at the chat's next call. With `--host codex`, a call that writes and carries no
+`_meta.threadId` is refused, since one Codex process may serve several chats; `huddle_info` says so in
+`identity_problem`. The adapter records each seat it takes in the mailbox, with the chat's role, a fingerprint of
+the machine and the time of the chat's last write. Inbox checks and other read tools leave that time, the
+mailbox and lease files untouched. Once the holder's process releases its lock, another adapter chat of the
+same machine and role may take the seat. A CLI seat stays with its holder until explicitly released.
+
+With `--host claude-code --wake`, the adapter polls its joined seat for unread mail and posts a fixed notice to
+the chat's own inbox socket. This is opt-in. It requires both `CLAUDE_CODE_MESSAGING_SOCKET` and
+`CLAUDE_CODE_MESSAGING_TOKEN`. Message IDs and bodies stay in the mailbox.
+
+### `agent-huddle seats`
+
+```text
+agent-huddle --root MAILBOX seats release --project PROJECT --seat SEAT [--yes]
+```
+
+Preview a stranded seat to see its role, host and last write. Add `--yes` to release it. The next chat
+can join even while the former process holds its lock. Its lease shows `waiting` until a later write acquires
+the lock. The former holder discovers the release on its next call. Mail addressed to the seat is preserved.
 
 ### `bootstrap.py`
 

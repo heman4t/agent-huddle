@@ -16,7 +16,8 @@ class DoctorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name) / "store #100%?"
+        # Characters a SQLite URI must escape; Windows allows no "?" in a file name.
+        self.root = Path(self.tmp.name) / ("store #100%" if os.name == "nt" else "store #100%?")
         self.root.mkdir()
         (self.root / "config.json").write_text(json.dumps({
             "version": 1, "projects": {"demo": ["reader", "writer"]}}), encoding="utf-8")
@@ -38,8 +39,9 @@ class DoctorTests(unittest.TestCase):
     def test_readonly_cli_preserves_due_retention_and_private_identifiers(self):
         self.initialize()
         with closing(sqlite3.connect(self.database)) as db, db:
-            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?)", (
-                "demo", "private-msg-id", "writer", "reader", None, "sensitive-message", 0, 1, "completed", 2))
+            db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
+                "demo", "private-msg-id", "writer", "reader", None, "sensitive-message", 0, 1, "completed", 2,
+                "handoff"))
             db.execute("INSERT INTO seats VALUES (?,?,?,?)", ("demo", "reader-room", "private-session-id", 1))
         db.close()
         before = self.database.read_bytes()
@@ -97,11 +99,42 @@ class DoctorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "schema"):
             self.inspect()
 
+    def test_adapter_seats_must_exist_and_go_with_their_seat(self):
+        # Only a 0.5.0 store (no kind column) may lack the table; once present it must follow its seat row.
+        self.initialize()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DROP TABLE adapter_seats")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "missing table adapter_seats"):
+            self.inspect()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""CREATE TABLE adapter_seats (
+                project TEXT NOT NULL, identity TEXT NOT NULL, session TEXT NOT NULL, role TEXT NOT NULL,
+                host TEXT NOT NULL, machine TEXT NOT NULL, last_seen REAL NOT NULL, locked INTEGER NOT NULL,
+                PRIMARY KEY (project, identity))""")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "adapter_seats has no seat reference"):
+            self.inspect()
+
+    def test_acknowledgments_may_lack_reply_id_only_beside_050_messages(self):
+        # The upgrade that adds kind adds reply_id in the same transaction: kind without reply_id is refused.
+        self.initialize()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("DROP TABLE acknowledgments")
+            db.execute("""CREATE TABLE acknowledgments (
+                event_id INTEGER PRIMARY KEY, project TEXT NOT NULL, message_id TEXT NOT NULL, agent TEXT NOT NULL,
+                state TEXT NOT NULL, at REAL NOT NULL,
+                FOREIGN KEY (project, message_id) REFERENCES messages(project, message_id))""")
+        db.close()
+        with self.assertRaisesRegex(ValueError, "columns or primary key of acknowledgments"):
+            self.inspect()
+
     def test_reports_fk_fault_without_exposing_orphan_contents(self):
         self.initialize()
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("PRAGMA foreign_keys=OFF")
-            db.execute("INSERT INTO acknowledgments VALUES(NULL,'demo','private-orphan','reader','received',1)")
+            db.execute("INSERT INTO acknowledgments(project, message_id, agent, state, at) "
+                       "VALUES('demo','private-orphan','reader','received',1)")
         db.close()
         with self.assertRaisesRegex(ValueError, "foreign key") as failure:
             self.inspect()

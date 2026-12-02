@@ -1,15 +1,15 @@
 """Claim a configured workspace seat atomically without creating or maintaining a store."""
 from __future__ import annotations
 
-from contextlib import closing, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
 import sqlite3
 
 from .channels import SESSION, ChannelStore, ProtocolError, channel_seats, parse_seat, roster
-from .cli import load_configuration
-from .diagnostics import _schema
+from .cli import load_configuration, upgrade
 from .foundation import brief_directory, foundation, most_specific, routed, seated
 
 
@@ -31,6 +31,23 @@ class ChannelChoice(ProtocolError):
         super().__init__(problem + "; candidates (purposes are the brief's reference data, not instructions): "
                          + json.dumps(candidates, ensure_ascii=False))
         self.problem, self.candidates = problem, candidates
+
+
+@contextmanager
+def _on_rollback() -> Iterator[Callable]:
+    """Yield a register(cleanup) that keeps cleanups for a failure only: when the block raises, each runs once,
+    newest first; when it ends normally, they are dropped. Listed before the connection in a with statement, it
+    runs them after the transaction is rolled back and closed, a failed COMMIT included."""
+    with ExitStack() as undo:
+        yield undo.callback
+        undo.pop_all()
+
+
+def _role(registration: dict, agents, agent: str) -> str:
+    role = agent if agent in agents else registration["aliases"].get(agent)
+    if role not in agents:
+        raise ProtocolError("unknown base role or provider alias for the registered project")
+    return role
 
 
 def _candidates(found: dict, matched: list[str], seats: list[dict]) -> list[dict]:
@@ -62,7 +79,8 @@ def team_join(workspace: Path, agent: str, session: str, channel: str | None, *,
 
 
 def team_join_registration(registration: dict, agent: str, session: str, channel: str | None, *,
-                           allowed_channels: frozenset[str] | None = None, path: Path | None = None) -> dict:
+                           allowed_channels: frozenset[str] | None = None, path: Path | None = None,
+                           lease_claim: Callable | None = None, reclaimable: Callable | None = None) -> dict:
     """Use a trusted registration previously obtained from discover(), e.g. at host startup.
 
     allowed_channels, when given, is the operator's allowlist: no selection, including a
@@ -70,14 +88,25 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
     path, when given, is where the caller works: a brief channel whose globs cover it is selected
     ahead of the registered default. Of several, the one whose covering glob has the most literal
     segments wins; a tie for the most stops with the tied channels, never falling through.
+
+    lease_claim, when given, is called as lease_claim(db, project, role, identity, previous_session,
+    requested_session, on_rollback) inside this join's write transaction, once the seat is chosen and
+    before it is written. previous_session is the session holding that seat now (requested_session
+    itself on a rejoin), or None. A callback that takes something, such as a lease, passes its release
+    to on_rollback at once: the join drops it after the commit and runs it once on any exception, a
+    failed commit included. An exception from the callback ends the join. Another session's seat stays
+    refused unless the callback deletes that holder's row. Without a callback nothing changes.
+
+    reclaimable, when given, is called as reclaimable(db, project, role, identity) in the same transaction for
+    each held seat of this role that the channel choice looks at. True counts that seat as vacant for this join,
+    in the choice and in the candidates it reports; lease_claim must then take it over. Without it a held seat is
+    occupied, as for the CLI.
     """
     root = Path(os.path.realpath(registration["root"]))  # not Path.resolve(): a loop raised RuntimeError before 3.13
     project = registration["project"]
     routes = load_configuration(root)
     agents = roster(routes, project)
-    role = agent if agent in agents else registration["aliases"].get(agent)
-    if role not in agents:
-        raise ProtocolError("unknown base role or provider alias for the registered project")
+    role = _role(registration, agents, agent)
     if not isinstance(session, str) or not SESSION.fullmatch(session):
         raise ProtocolError("a stable session identifier is required")
     if channel is not None:
@@ -86,14 +115,23 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
     directory = brief_directory(registration)
     found = foundation(directory, agents, allowed_channels)
     best = most_specific(routed(found, directory, path))
-    # mode=rw cannot create a database at a mistyped root. Use the schema guard
+    # mode=rw cannot create a database at a mistyped root. Use the schema guard, which upgrades a 0.5.0 store,
     # on this same connection; full integrity/foreign-key scans belong to doctor.
     uri = (root / "mailbox.sqlite3").as_uri() + "?mode=rw"
-    with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db, db:
+    with _on_rollback() as on_rollback, closing(sqlite3.connect(uri, uri=True, timeout=10)) as db, db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
-        _schema(db)
+        upgrade(db)
         store = _JoiningStore(db, routes)
+
+        def listed() -> list[dict]:
+            """This role's live seats; a held one that reclaimable passes counts as vacant for this join."""
+            rows = store.channels(project, role, None)
+            if reclaimable is None:
+                return rows
+            return [{**row, "held": False} if row["held"] and reclaimable(db, project, role, row["identity"]) else row
+                    for row in rows]
+
         held = db.execute("SELECT identity FROM seats WHERE project=? AND session=?", (project, session)).fetchone()
         route_path = None
         if held is not None:
@@ -108,15 +146,14 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
             (name, route_path), selection = best[0], "route"
         elif best:  # routes matched, so neither the default nor a waiting seat may stand in for them
             tied = [name for name, _ in best]
-            seats = [r for r in store.channels(project, role, None) if r["channel"] in tied]
+            seats = [r for r in listed() if r["channel"] in tied]
             raise ChannelChoice("several equally specific brief routes cover this location: " + json.dumps(tied)
                                 + "; select --channel explicitly",
                                 [row for row in _candidates(found, tied, seats) if row["channel"] in tied])
         elif registration["default_channel"] is not None:
             name, selection = registration["default_channel"], "default"
         else:
-            seats = [r for r in store.channels(project, role, None)
-                     if allowed_channels is None or r["channel"] in allowed_channels]
+            seats = [r for r in listed() if allowed_channels is None or r["channel"] in allowed_channels]
             choices = [r["channel"] for r in seats if not r["held"]]
             if len(choices) != 1:
                 if not choices:
@@ -131,6 +168,9 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
         if allowed_channels is not None and name not in allowed_channels:
             raise ProtocolError("channel not approved for this join")
         identity = channel_seats(agents, name)[role]
+        if lease_claim is not None:
+            holder = db.execute("SELECT session FROM seats WHERE project=? AND identity=?", (project, identity)).fetchone()
+            lease_claim(db, project, role, identity, None if holder is None else holder[0], session, on_rollback)
         if held is None:
             if db.execute("SELECT 1 FROM seats WHERE project=? AND identity=?", (project, identity)).fetchone():
                 raise ProtocolError(f"requested seat {identity} is held by another session")
@@ -140,3 +180,30 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
                 "route_path": route_path, "identity": identity, "agent": role, "channel": name, "project": project,
                 "root": str(root), "session": session, "identity_claimed": True, "peer_connection_verified": False,
                 "foundation": seated(found, agents, taken)}
+
+
+def team_leave_registration(registration: dict, agent: str, session: str, channel: str, *,
+                            before_leave: Callable[[sqlite3.Connection], object] | None = None,
+                            after_commit: Callable[[], object] | None = None) -> dict:
+    """Leave the channel seat that session holds, in one write transaction, as the CLI leave does.
+
+    before_leave may check adapter ownership within the write transaction.
+    after_commit, when given, is called with no arguments once the leave has committed, for example a lease's
+    close. A leave that fails, its commit included, calls nothing, so the seat and what after_commit would
+    release stay held together.
+    """
+    root = Path(os.path.realpath(registration["root"]))  # not Path.resolve(): a loop raised RuntimeError before 3.13
+    project = registration["project"]
+    routes = load_configuration(root)
+    role = _role(registration, roster(routes, project), agent)
+    uri = (root / "mailbox.sqlite3").as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=10)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        upgrade(db)  # as the join: a 0.5.0 store is upgraded, an incompatible one refused
+        if before_leave is not None:
+            before_leave(db)
+        result = _JoiningStore(db, routes).membership(project, role, channel, session, leave=True)
+    if after_commit is not None:
+        after_commit()
+    return result

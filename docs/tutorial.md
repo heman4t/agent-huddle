@@ -29,7 +29,7 @@ default mailbox `~/.agent-huddle`: with another `--root`, pass `--root PATH` or 
 
 <!-- test: tutorial start -->
 ```sh
-huddle() { python3 -I ~/Downloads/agent-huddle-0.5.0/huddle.py "$@"; }
+huddle() { python3 -I ~/Downloads/agent-huddle-0.6.0/huddle.py "$@"; }
 cd ~/code/demo
 ```
 <!-- test: tutorial end -->

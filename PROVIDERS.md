@@ -2,6 +2,12 @@
 
 A coding agent with command access to the **same local disk and OS account** usually only needs the workspace skill or instructions: open the bound project and ask **“Join the team.”** The generated launcher uses the project's registered mailbox. An MCP client can instead call named huddle tools. Uploading a ZIP to a web chat does not put that chat on your laptop, register a tool, or wake any agent.
 
+## The default for hosts: `agent-huddle setup`
+
+For Claude Code, Codex, Gemini CLI, Antigravity and Cursor on this machine, the default MCP connection is the standard-library adapter, `agent-huddle mcp --host HOST`. The owner registers it once per machine with `agent-huddle setup`, after its preview ([INSTALL.md](INSTALL.md#optional-mcp-tools-in-every-chat)). Every new chat then has the huddle tools and needs no extra package, environment variable or session ID: the adapter finds the project from the chat's folder, the role from the host, and the seat key from the host's chat ID where the host sends one. What each host then does, and what it still asks: [Claude Code](docs/hosts/claude-code.md), [Codex](docs/hosts/codex.md), [Gemini CLI](docs/hosts/gemini-cli.md), [Antigravity](docs/hosts/antigravity.md), [Cursor](docs/hosts/cursor.md). Its tools are listed under [`agent-huddle mcp`](docs/commands.md#agent-huddle-mcp); its security model is in [security.md](docs/security.md#the-mcp-adapters-seats).
+
+The rest of this page is for operators. `agent-huddle-mcp`, the server below with one fixed identity from its environment, stays: for hosts setup does not cover (Claude Desktop, Copilot CLI), for a dedicated profile per chat, for the loopback HTTP transport, and for cloud clients. Use one or the other in a host, not both. Both register under the name `agent-huddle`: setup refuses an `agent-huddle` entry it did not write, and in Claude Code a local-scope or project entry of that name overrides the user entry setup writes (the setup preview lists those under `shadows`). To keep an operator server beside setup's, register it under another name.
+
 ## Local MCP: one operator-configured adapter per chat identity
 
 1. Complete the offline setup and bind the workspace as described in the README. Choose a provider alias or base role that this workspace recognizes.
@@ -56,7 +62,7 @@ copilot mcp add agent-huddle \
 
 ## Tools and environment variables
 
-The adapter offers these tools to the chat. Each acts only for the one seat its configuration names.
+`agent-huddle-mcp` offers these tools to the chat. Each acts only for the one seat its configuration names. (The adapter that setup registers has its own list, under [`agent-huddle mcp`](docs/commands.md#agent-huddle-mcp).)
 
 | Tool | Does |
 | --- | --- |
@@ -64,10 +70,11 @@ The adapter offers these tools to the chat. Each acts only for the one seat its 
 | `huddle_doctor` | Checks the mailbox's SQLite integrity and schema without reading bodies. |
 | `huddle_join(channel?)` | Joins the assigned seat by the same rules as `team-join`, within the permitted names. |
 | `huddle_leave` | Releases the seat this chat holds. |
-| `huddle_inbox(limit?, offset?)` | One page of open messages for the seat, without bodies. |
+| `huddle_inbox(limit?, offset?)` | One page of open messages for the seat, with their `kind`, without bodies. |
 | `huddle_read(message_id)` | One message addressed to the seat; the body is data. |
-| `huddle_ack(message_id, state)` | Records `received`, `running`, `completed` or `failed`. |
-| `huddle_send(recipient_role, message_id, body, reply_to?, ttl?)` | Sends to another role on the channel. Present only with `AGENT_HUDDLE_MCP_ALLOW_SEND=1`. |
+| `huddle_ack(message_id, state)` | Records `received`, `running`, `completed` or `failed`. A request is completed only by its answer, `huddle_send` with `reply_to` and `complete: true`. |
+| `huddle_send(recipient_role, message_id, body, reply_to?, ttl?, complete?, kind?)` | Sends to another role on the channel and says whether a chat holds that role's seat (`recipient_seat`). With `reply_to`, `complete: true` also acknowledges that message completed in the same write, as `send --complete` does. `kind` is `note`, `request` or `handoff`, the default, as `send --kind`. Present only with `AGENT_HUDDLE_MCP_ALLOW_SEND=1`. |
+| `huddle_withdraw(message_id)` | Takes back a message this seat sent while it is queued or received, as `withdraw` does. Present only with `AGENT_HUDDLE_MCP_ALLOW_SEND=1`. |
 
 | Variable | Meaning |
 | --- | --- |
@@ -77,7 +84,7 @@ The adapter offers these tools to the chat. Each acts only for the one seat its 
 | `AGENT_HUDDLE_MCP_SESSION` or `HUDDLE_SESSION` | This chat's stable session. For the agent `codex` without either, `CODEX_THREAD_ID` when the process has it. |
 | `AGENT_HUDDLE_MCP_CHANNEL` | Pins the adapter to one channel. |
 | `AGENT_HUDDLE_MCP_CHANNELS` | Comma-separated channel names `huddle_join` may also take, besides the default. Cannot name others when `CHANNEL` is pinned. |
-| `AGENT_HUDDLE_MCP_ALLOW_SEND` | `1` adds `huddle_send`; `0`, the default, leaves it out. |
+| `AGENT_HUDDLE_MCP_ALLOW_SEND` | `1` adds `huddle_send` and `huddle_withdraw`; `0`, the default, leaves them out. |
 | `AGENT_HUDDLE_MCP_TOKEN` | The bearer token for the loopback HTTP transport only; at least 32 printable non-space ASCII characters. |
 
 No host registration or credential changes are performed by opening this ZIP. A skill or `AGENTS.md` file supplies the operating instructions in hosts that discover it. MCP supplies callable tools. A lifecycle hook is host-specific executable configuration; none of these mechanisms, by itself, subscribes a closed chat to notifications. In a host that ignores repository skills, point it explicitly to `AGENTS.md` or the reviewed local MCP server.

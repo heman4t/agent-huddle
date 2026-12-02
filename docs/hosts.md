@@ -5,12 +5,22 @@ Each one can get up to three things from Agent Huddle:
 
 1. **The skill**: the instructions that turn "Join the team" into the right command. A bound project has
    its own copy; `agent-huddle hosts install` or a plugin puts one where the host looks in every project.
-2. **MCP tools** (optional): `huddle_info`, `huddle_join` and the inbox tools, for a chat that cannot run
-   commands. Set-up and limits are in [PROVIDERS.md](../PROVIDERS.md).
+2. **MCP tools** (optional): `huddle_info`, `huddle_join` and the inbox tools, so a chat joins without a
+   command or a session ID. `agent-huddle setup` registers them for every chat, once per machine
+   ([INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat)); the server an operator configures by hand is
+   in [PROVIDERS.md](../PROVIDERS.md).
 3. **A notice hook** (optional): a host hook that tells the chat when mail is waiting for its seat.
 
-Agent Huddle never writes a host's settings or MCP configuration. `hosts install --yes` writes skill files
-and nothing else. Hooks and MCP registrations are written by you, by hand or with the host's own command.
+**One page per host** says what `agent-huddle setup` does there, what a new chat then does, what still asks you
+and what cannot be done: [Claude Code](hosts/claude-code.md), [Codex](hosts/codex.md),
+[Gemini CLI](hosts/gemini-cli.md), [Antigravity](hosts/antigravity.md) and [Cursor](hosts/cursor.md). Setup does
+not register Copilot CLI.
+
+`hosts install --yes` writes skill files and nothing else. `setup --yes` writes each host's user-level MCP
+configuration, and only after you have read its preview: it adds one `agent-huddle` entry per host, keeps a
+byte-for-byte backup and a SHA-256 receipt, and `setup --undo --yes` takes it back. It writes no sandbox,
+approval-policy, permission or network setting, and no automatic approval except Gemini CLI's trust on its own
+entry (`--no-allow` leaves that out). Hooks are written by you.
 
 Host behaviour below was read on each vendor's official page on 2026-11-30; the page is linked at each
 claim. Hosts change, so check the page before you rely on a detail. Where a step says "checked", it was run
@@ -207,7 +217,9 @@ Sources: [hooks](https://code.claude.com/docs/en/hooks), [skills](https://code.c
 - **Instructions.** Claude Code reads `CLAUDE.md`. With both `CLAUDE.md` and `AGENTS.md` present it reads
   only `CLAUDE.md`, so a `CLAUDE.md` should import the other with the line `@AGENTS.md`. Binding with
   `--add-agent-guidance` creates a missing `CLAUDE.md` as exactly that line.
-- **MCP.** `claude mcp add agent-huddle --scope local --transport stdio -e
+- **MCP.** `agent-huddle setup` registers the adapter for every chat ([claude-code.md](hosts/claude-code.md)).
+  For an operator's fixed identity instead ([PROVIDERS.md](../PROVIDERS.md)), not beside it:
+  `claude mcp add agent-huddle --scope local --transport stdio -e
   "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" -e "HUDDLE_AGENT=$ROLE" -e "HUDDLE_SESSION=$CHAT_ID" --
   "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server`. The server name must come before `-e`: `-e` takes several
   values and would swallow it (checked with Claude Code 2.1.252). Check with `/mcp`.
@@ -268,7 +280,9 @@ Sources: [hooks](https://learn.chatgpt.com/docs/hooks), [skills](https://learn.c
 - **Skill and instructions.** Codex reads `AGENTS.md`, and skills in `.agents/skills` of the launch
   directory, the folder above it and the repository root, and in `~/.agents/skills`. Two skills of one name
   are both listed, not merged.
-- **MCP.** `codex mcp add agent-huddle --env "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" --env
+- **MCP.** `agent-huddle setup` registers the adapter for every chat ([codex.md](hosts/codex.md)). For an
+  operator's fixed identity instead ([PROVIDERS.md](../PROVIDERS.md)), not beside it:
+  `codex mcp add agent-huddle --env "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" --env
   "HUDDLE_AGENT=$ROLE" --env "HUDDLE_SESSION=$CHAT_ID" -- "$ADAPTER_PYTHON" -I -B -m agent_huddle.mcp_server`
   (checked with Codex CLI 0.167.0). It answers "Added global MCP server": the entry goes into
   `~/.codex/config.toml` and every Codex chat of your account then acts as that one seat. Check with `codex mcp
@@ -324,7 +338,9 @@ Sources: [hooks](https://geminicli.com/docs/hooks/) and its
   line. Workspace skills are in `.gemini/skills` or the `.agents/skills` alias, user skills in
   `~/.gemini/skills` or `~/.agents/skills`; a workspace skill wins over a user skill of the same name.
 - **Plugin.** `gemini extensions install "$BUNDLE/plugins/agent-huddle"` (not run here).
-- **MCP.** `gemini mcp add -s user -e "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" -e "HUDDLE_AGENT=$ROLE" -e
+- **MCP.** `agent-huddle setup` registers the adapter for every chat ([gemini-cli.md](hosts/gemini-cli.md)).
+  For an operator's fixed identity instead ([PROVIDERS.md](../PROVIDERS.md)), not beside it:
+  `gemini mcp add -s user -e "AGENT_HUDDLE_MCP_WORKSPACE=$PROJECT_PATH" -e "HUDDLE_AGENT=$ROLE" -e
   "HUDDLE_SESSION=$CHAT_ID" agent-huddle "$ADAPTER_PYTHON" -- -I -B -m agent_huddle.mcp_server`, written from
   the documented syntax and not run here. `-s user` writes `~/.gemini/settings.json`, so every Gemini CLI chat
   of your account acts as that seat.
@@ -381,8 +397,10 @@ Sources: [hooks](https://antigravity.google/docs/hooks), [skills](https://antigr
   the guidance block twice, which is harmless. Unlike Claude Code and Gemini CLI, `@file` does not inline a
   file's contents in Antigravity: it only resolves the path.
 - **Plugin.** `agy plugin install "$BUNDLE/plugins/agent-huddle"` (not run here).
-- **MCP.** The [CLI reference](https://antigravity.google/docs/cli/reference) lists `agy mcp add`, but
-  documents no flags for a local server's command and environment: add the `agent-huddle` entry of
+- **MCP.** `agent-huddle setup` registers the adapter for every chat ([antigravity.md](hosts/antigravity.md)).
+  For an operator's fixed identity instead ([PROVIDERS.md](../PROVIDERS.md)), not beside it: the
+  [CLI reference](https://antigravity.google/docs/cli/reference) lists `agy mcp add`, but documents no flags
+  for a local server's command and environment, so add the `agent-huddle` entry of
   `examples/provider-mcp.json` to `~/.gemini/config/mcp_config.json` yourself, or use Antigravity CLI's
   interactive MCP manager. Remote servers use `serverUrl`.
 - **Hook.** Use the workspace file `.agents/hooks.json` (not the skill folder `.agents/skills`) and keep it
@@ -418,8 +436,9 @@ Sources: [skills](https://cursor.com/docs/context/skills), [plugins](https://cur
   skills of one name is not documented.
 - **Plugin.** Copy `"$BUNDLE/plugins/agent-huddle"` to `~/.cursor/plugins/local/agent-huddle` and reload the
   window (not run here).
-- **MCP.** No add command is documented: add the `agent-huddle` entry of `examples/provider-mcp.json` to
-  `~/.cursor/mcp.json` yourself.
+- **MCP.** `agent-huddle setup` registers the adapter ([cursor.md](hosts/cursor.md)). For an operator's fixed
+  identity instead ([PROVIDERS.md](../PROVIDERS.md)), not beside it: no add command is documented, so add the
+  `agent-huddle` entry of `examples/provider-mcp.json` to `~/.cursor/mcp.json` yourself.
 - **Hook.** No recipe yet: Cursor's hooks page has not been checked.
 
 ### Copilot CLI

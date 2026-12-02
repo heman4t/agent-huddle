@@ -17,7 +17,15 @@ built distributions.
 | `src/agent_huddle/notice_state.py` | The caller-side state of `notices --cooldown`. |
 | `src/agent_huddle/hosts.py` | `hosts plan|install|uninstall` and the user-level skill text (`SKILL`). |
 | `src/agent_huddle/diagnostics.py`, `snapshot.py` | `doctor` and `backup`. |
-| `src/agent_huddle/mcp_server.py` | The optional MCP adapter. |
+| `src/agent_huddle/mcp_server.py` | The optional env-bound MCP server, `agent-huddle-mcp` (needs the `mcp` extra). |
+| `src/agent_huddle/mcp_stdio.py` | MCP over stdio with the standard library only: the JSON-RPC wire, version negotiation, the client's roots and shutdown. The caller passes the tool table. |
+| `src/agent_huddle/hostconfig.py` | `setup`: the preview, apply, undo and check of the user-level MCP registrations, with the receipt, backups and machine key. |
+| `src/agent_huddle/adapter.py` | `agent-huddle mcp`: the MCP adapter's tools, and the seat and lease each chat holds. |
+| `src/agent_huddle/mailbox_ops.py` | Reading and writing the mailbox as one joined seat, and what a tool says when it refuses a call, for both MCP servers. |
+| `src/agent_huddle/chatseat.py` | Each chat's secret seat key, from the host's chat ID and the machine key. |
+| `src/agent_huddle/leases.py` | Seat leases: a lock per seat that a running adapter holds and its death frees. |
+| `src/agent_huddle/workspace.py` | Which folder and project an adapter's chat works in, kept to its first project. |
+| `src/agent_huddle/wake.py` | The opt-in Claude Code wake: one fixed, body-free notice to the chat's own inbox socket, auth line first, with a cooldown. |
 | `bootstrap.py` | Verified install, the workspace launcher (`LAUNCHER`) and the project skill (`BOUND_SKILL`). |
 
 The SQLite indexes are still named `bridge_*`, from the project's first name. Renaming them would change the
@@ -30,7 +38,7 @@ From the source or the extracted ZIP:
 ```sh
 uv build --offline --no-cache
 PYTHONPATH=src python3 -B -m unittest discover -s tests -v
-python3 bundle.py --output /absolute/path/agent-huddle-0.5.0-release.zip
+python3 bundle.py --output /absolute/path/agent-huddle-0.6.0-release.zip
 ```
 
 Use uv with its compatible 0.13 build backend, or make the declared build dependency available offline. The

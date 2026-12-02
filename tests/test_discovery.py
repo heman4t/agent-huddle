@@ -77,6 +77,22 @@ class DiscoveryTests(unittest.TestCase):
             self.skipTest('needs a case-insensitive file system')
         return alias
 
+    @staticmethod
+    def realpath_as_on_windows():
+        """os.path.realpath as Windows has it (GetFinalPathNameByHandle): each name spelled as the disk spells it."""
+        native = os.path.realpath
+        def realpath(path, *args, **kwargs):
+            found = Path(native(path, *args, **kwargs))
+            spelled = Path(found.anchor)
+            for name in found.parts[1:]:
+                try:
+                    name = next(entry for entry in os.listdir(spelled) if entry.casefold() == name.casefold())
+                except (OSError, StopIteration):  # a name not there keeps its spelling
+                    pass
+                spelled /= name
+            return str(spelled)
+        return patch('os.path.realpath', realpath)
+
     def test_relocation_aliases_and_bind_are_nonmutating(self):
         db = self.mail / 'mailbox.sqlite3'
         before = db.read_bytes()
@@ -520,8 +536,11 @@ class DiscoveryTests(unittest.TestCase):
             'symlinked gitfile': symlinked_gitfile,
             'symlinked commondir': symlinked_commondir,
             'symlinked main checkout': symlinked_main,
-            'relative pointer through a symlink': relative_through_symlink,
         }
+        # Not on Windows: its path functions drop each '..' with the name before it, as text, before any link is
+        # followed, and git for Windows opens the pointer that way too. There it names the entry it spells.
+        if os.name != 'nt':
+            cases['relative pointer through a symlink'] = relative_through_symlink
         for index, (case, breaks) in enumerate(cases.items()):
             lane, entry = self.worktree(name=f'lane{index}')
             breaks(lane, entry)
@@ -545,13 +564,15 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(linked_worktree(other), (other, self.project, self.project / '.git'))
         (entry / 'commondir').write_bytes(f'{main / ".git"}\n'.encode())  # absolute, and spelled unlike the gitfile
         self.assertEqual(linked_worktree(lane), (lane, self.project, self.project / '.git'))
-        # The same file under another name is not what git writes there: .git is named exactly.
+        # The same file under another name is not what git writes there: .git is named exactly, also where realpath()
+        # spells the name as the disk does.
         for name, text in (('commondir', f'{main / ".GIT"}\n'), ('gitdir', f'{other / ".GIT"}\n')):
             saved = (entry / name).read_bytes()
             (entry / name).write_bytes(text.encode())
-            with self.subTest(name=name), \
-                    self.assertRaisesRegex(ValueError, f'invalid linked worktree binding.*{name}'):
-                linked_worktree(lane)
+            for realpath, spelling in (('native', nullcontext()), ('as on Windows', self.realpath_as_on_windows())):
+                with self.subTest(name=name, realpath=realpath), spelling, \
+                        self.assertRaisesRegex(ValueError, f'invalid linked worktree binding.*{name}'):
+                    linked_worktree(lane)
             (entry / name).write_bytes(saved)
 
     def test_linked_worktree_refuses_every_broken_or_redirected_pointer(self):
@@ -611,10 +632,21 @@ class DiscoveryTests(unittest.TestCase):
         loop.symlink_to('loop')
         with self.assertRaisesRegex(ValueError, 'symlink is not allowed'):  # checked from the root down, so no ELOOP
             self.discover(loop / 'below')
-        real = discovery._mode
-        with patch.object(discovery, '_mode', lambda path, follow=False: stat.S_IFDIR if path == loop else real(path, follow)):
-            with self.assertRaisesRegex(ProtocolError, 'invalid linked worktree binding'):
-                discovery.linked_worktree(loop)
+        real, lstat = discovery._mode, Path.lstat
+
+        def as_on_windows(error, code):  # Windows reports the .git below a loop as missing, where POSIX raises ELOOP
+            def reported(path):
+                if path == loop / '.git':
+                    raise error(code, 'simulated report of a symlink loop', str(path))
+                return lstat(path)
+            return patch.object(Path, 'lstat', reported)
+        for system, report in (('native', nullcontext()),
+                               ('Windows: not found', as_on_windows(FileNotFoundError, errno.ENOENT)),
+                               ('Windows: not a directory', as_on_windows(NotADirectoryError, errno.ENOTDIR))):
+            with self.subTest(system=system), report, \
+                    patch.object(discovery, '_mode', lambda path, follow=False: stat.S_IFDIR if path == loop else real(path, follow)):
+                with self.assertRaisesRegex(ProtocolError, 'invalid linked worktree binding'):
+                    discovery.linked_worktree(loop)
 
     def test_linked_worktree_refuses_a_bare_or_undecidable_repository(self):
         from agent_huddle.discovery import linked_worktree
@@ -908,7 +940,8 @@ class DiscoveryTests(unittest.TestCase):
             (checkout / '.agents' / 'huddle' / 'brief.json').write_text(json.dumps({'version': 1, 'purpose': channel,
                 'channels': [{'name': channel, 'purpose': channel, 'paths': ['src']}]}))
         self.assertEqual(brief_directory({**self.discover(main), 'via_worktree': str(lane)}), lane)
-        self.assertEqual(self.discover(other / 'src'), {**result, 'via_worktree': str(other)})
+        # The worktree as realpath() spells it: as typed here, and as the disk spells it on Windows.
+        self.assertEqual(self.discover(other / 'src'), {**result, 'via_worktree': str(Path(os.path.realpath(other)))})
         for role, workspace, place in (('codex', main, lane), ('reviewer', self.project, other)):
             with self.subTest(workspace=workspace, place=place):
                 joined = team_join(workspace, role, role + '-spelled', None, path=place / 'src')
