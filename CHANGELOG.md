@@ -27,15 +27,16 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
   "waiting"` until then. A `huddle_join` without a channel counts such a seat as vacant when it picks one. A seat
   with no record, which is every seat joined from the CLI whatever its session looks like, is never taken over;
   nor is the seat of a chat that made a call in the last 10 minutes. The record goes with the seat when it is
-  left. The same chat starting again waits up to 5 seconds for its old process to end. On Windows, which frees a
-  dead process's lock only after a while, a takeover waits up to 3 seconds for it. A chat stays with the first
-  project and mailbox it finds, whether by `huddle_info`, `huddle_channels` or `huddle_join`, for the life of
-  the adapter process; a look before the join creates no machine key. A mailbox folder reached under another
-  spelling (letter case on a case-insensitive disk) is the same mailbox. With `--host codex`, a call that writes
-  (`huddle_join`, `huddle_leave`, `huddle_send`, `huddle_ack`) and carries no `_meta.threadId` is refused, as
-  one Codex process may serve several chats; `huddle_info` says so in `identity_problem`. Its tools are
-  `huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send`, `huddle_withdraw`, `huddle_inbox`, `huddle_read`,
-  `huddle_ack`, `huddle_wait` (up to 45 seconds) and `huddle_channels`. `agent-huddle-mcp` is unchanged.
+  left; a seat left from the CLI frees its lock at the chat's next call. The same chat starting again waits up to
+  5 seconds for its old process to end. On Windows, which frees a dead process's lock only after a while, a
+  takeover waits up to 3 seconds for it. A chat stays with the first project and mailbox it finds, whether by
+  `huddle_info`, `huddle_channels` or `huddle_join`, for the life of the adapter process; a look before the join
+  creates no machine key. A mailbox folder reached under another spelling (letter case on a case-insensitive
+  disk) is the same mailbox. With `--host codex`, a call that writes (`huddle_join`, `huddle_leave`,
+  `huddle_send`, `huddle_ack`, `huddle_withdraw`) and carries no `_meta.threadId` is refused, as one Codex
+  process may serve several chats; `huddle_info` says so in `identity_problem`. Its tools are `huddle_info`,
+  `huddle_join`, `huddle_leave`, `huddle_send`, `huddle_withdraw`, `huddle_inbox`, `huddle_read`, `huddle_ack`,
+  `huddle_wait` (up to 45 seconds) and `huddle_channels`. `agent-huddle-mcp` is unchanged.
 - `send` and the MCP `huddle_send` report `recipient_seat`: `held` when a chat holds the recipient's seat,
   `vacant` when none does, `not_a_seat` for a base agent. A sender can tell "nobody is there" from "not read
   yet". The other fields are unchanged.

@@ -450,7 +450,12 @@ class Adapter:
                     chat.seat = None
             self._release(seat.lease_file, seat.session)
 
-        return team_leave_registration(seat.registration, seat.role, seat.session, seat.channel, after_commit=left)
+        try:
+            return team_leave_registration(seat.registration, seat.role, seat.session, seat.channel,
+                                           after_commit=left)
+        except ProtocolError:  # the seat may have gone meanwhile (a CLI leave, say), its record with it
+            self._active(chat)  # which then lets the lease go too; a seat still held keeps it
+            raise
 
     def send(self, arguments: dict, meta: dict) -> dict:
         given = _take(arguments, {"recipient_role": (str, _REQUIRED), "message_id": (str, _REQUIRED),

@@ -391,24 +391,24 @@ write, and which it never writes: [INSTALL.md](../INSTALL.md#optional-mcp-tools-
 agent-huddle mcp --host HOST [--workspace PATH]
 ```
 
-The MCP adapter that an agent host starts for its chats, one process per chat or one for several. It speaks
-MCP on stdin and stdout and needs only the standard library. `--host` is one of the names `hosts` takes; that
-name, or the team's alias for it, is the chat's role. The chat's folder is the first usable one of: the roots
-the host's MCP client lists (the adapter asks for them when the client says it has roots, and again when it
-says they changed), `CLAUDE_PROJECT_DIR` for Claude Code, `--workspace`, and the adapter's working folder.
-`--workspace` is the host's workspace folder, used only when the host has filled it in (no `${` left). It
-refuses `--root`: each chat's mailbox comes from the binding of the folder it works in. The tools are
-`huddle_info`, `huddle_join`, `huddle_leave`, `huddle_send` (with `kind`), `huddle_withdraw`, `huddle_inbox`,
-`huddle_read`, `huddle_ack`, `huddle_wait` (at most 45 seconds) and `huddle_channels`, which also lists a 0.5.0
-mailbox as it is. Nothing is written before the first `huddle_join`. A
-chat stays with the first project its `huddle_info`, `huddle_channels` or `huddle_join` finds, for the life of
-the process. A seat it takes stays locked to the chat until `huddle_leave`, stdin closes, SIGTERM or SIGINT
-(each also ends the adapter), or the process ends. With `--host codex`, a call that writes and carries no
+The MCP adapter that an agent host starts for its chats, one process per chat or one for several. It speaks MCP
+on stdin and stdout and needs only the standard library. `--host` is one of the names `hosts` takes; that name,
+or the team's alias for it, is the chat's role. The chat's folder is the first usable one of: the roots the
+host's MCP client lists (the adapter asks for them when the client says it has roots, and again when it says they
+changed), `CLAUDE_PROJECT_DIR` for Claude Code, `--workspace`, and the adapter's working folder. `--workspace` is
+the host's workspace folder, used only when the host has filled it in (no `${` left). It refuses `--root`: each
+chat's mailbox comes from the binding of the folder it works in. The tools are `huddle_info`, `huddle_join`,
+`huddle_leave`, `huddle_send` (with `kind`), `huddle_withdraw`, `huddle_inbox`, `huddle_read`, `huddle_ack`,
+`huddle_wait` (at most 45 seconds) and `huddle_channels`, which also lists a 0.5.0 mailbox as it is. Nothing is
+written before the first `huddle_join`. A chat stays with the first project its `huddle_info`, `huddle_channels`
+or `huddle_join` finds, for the life of the process. A seat it takes stays locked to the chat until
+`huddle_leave`, stdin closes, SIGTERM or SIGINT (each also ends the adapter), or the process ends; a seat left
+from the CLI is unlocked at the chat's next call. With `--host codex`, a call that writes and carries no
 `_meta.threadId` is refused, since one Codex process may serve several chats; `huddle_info` says so in
-`identity_problem`. The adapter records each seat it takes in the mailbox, with the
-chat's role, a fingerprint of the machine and the time of the chat's last call. Once the holder's process has
-ended, or the holder has made no call for 10 minutes, another chat of the same role on the same machine may take
-that seat; a seat joined from the CLI has no such record and is never taken over.
+`identity_problem`. The adapter records each seat it takes in the mailbox, with the chat's role, a fingerprint of
+the machine and the time of the chat's last call. Once the holder's process has ended, or the holder has made no
+call for 10 minutes, another chat of the same role on the same machine may take that seat; a seat joined from the
+CLI has no such record and is never taken over.
 
 ### `bootstrap.py`
 

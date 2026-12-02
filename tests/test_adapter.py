@@ -521,6 +521,53 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("huddle_join", self.failure(adapter, "huddle_inbox", meta={"threadId": "thread-a"}))
         self.assertIn("huddle_join", self.failure(adapter, "huddle_leave", meta={"threadId": "thread-a"}))
 
+    def test_leave_frees_the_lease_of_a_seat_removed_outside_the_adapter(self):
+        # Found by Codex: a leave that found its seat row gone kept the lease, so no other chat could take the seat.
+        from agent_huddle import adapter as module
+        adapter, thread = self.adapter(), {"threadId": "thread-a"}
+        path = lease_path(self.root, "demo", "codex-build")
+
+        def cli_leave(*_):  # as `agent-huddle leave` with the chat's session
+            box = Mailbox(self.root, load_configuration(self.root))
+            try:
+                box.membership("demo", "codex", "build", derived(self.key_file.read_bytes(), "codex", "thread-a"),
+                               leave=True)
+            finally:
+                box.close()
+
+        real = module.team_leave_registration
+        for when in ("before the call", "during the call"):
+            with self.subTest(when=when):
+                self.call(adapter, "huddle_join", meta=thread)
+                self.assertIsNone(Lease.try_acquire(path))
+                if when == "before the call":
+                    cli_leave()
+                    self.failure(adapter, "huddle_leave", meta=thread)
+                else:  # after huddle_leave has found its seat, before its own leave runs
+                    with mock.patch.object(module, "team_leave_registration",
+                                           lambda *args, **kwargs: cli_leave() or real(*args, **kwargs)):
+                        self.failure(adapter, "huddle_leave", meta=thread)
+                self.assertEqual(self.seats(), {})
+                lease = Lease.try_acquire(path)
+                self.assertIsNotNone(lease, "the lease outlived its seat")
+                lease.close()
+                self.assertIn("huddle_join", self.failure(adapter, "huddle_inbox", meta=thread))
+
+    def test_a_join_that_meets_the_shutdown_takes_no_seat_and_keeps_no_lease(self):
+        adapter = self.adapter()
+        real = Lease.try_acquire.__func__
+
+        def closing_meanwhile(cls, path):  # the adapter closes while the join is taking the lease
+            adapter.close()
+            return real(cls, path)
+
+        with mock.patch.object(Lease, "try_acquire", classmethod(closing_meanwhile)):
+            self.assertIn("shutting down", self.failure(adapter, "huddle_join", meta={"threadId": "thread-a"}))
+        self.assertEqual((self.seats(), self.owners()), ({}, {}))
+        lease = Lease.try_acquire(lease_path(self.root, "demo", "codex-build"))
+        self.assertIsNotNone(lease, "the join kept the lease after the adapter closed")
+        lease.close()
+
     def test_serve_releases_every_lease_when_stdin_ends(self):
         adapter = self.adapter()
         read, write = os.pipe()
@@ -568,6 +615,15 @@ class AdapterTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(([m["message_id"] for m in woken["messages"]], woken["timed_out"]), (["m-1"], False))
         self.assertNotIn("hello", json.dumps(woken))
+
+    def test_wait_skips_queued_mail_that_has_expired(self):
+        adapter = self.adapter()
+        self.call(adapter, "huddle_join", meta={"threadId": "thread-a"})
+        self.message("m-1", "cursor-build", "codex-build")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:  # it can no longer be claimed
+            db.execute("UPDATE messages SET expires_at=? WHERE message_id='m-1'", (time.time() - 1,))
+        quiet = self.call(adapter, "huddle_wait", {"seconds": 0.3}, {"threadId": "thread-a"})
+        self.assertEqual((quiet["messages"], quiet["timed_out"]), ([], True))
 
     def test_read_is_one_escaped_json_line_with_no_structured_copy(self):
         from agent_huddle.mcp_stdio import _Server
