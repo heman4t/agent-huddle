@@ -377,8 +377,8 @@ mailbox. The current directory is only read, for project registrations that woul
 - `--undo` previews the reverse of the receipt; `--undo --yes` carries it out. A file still as setup left it
   is restored from its backup, or removed if setup created it. From a file edited since, only the
   `agent-huddle` entry is removed, and only while it is exactly the one setup wrote; otherwise the file is
-  kept and listed under `kept`. A read-only or hard-linked file is kept too, with the reason in `notes`, and the
-  other files are still undone. `--undo` takes no `--host`.
+  kept and listed under `kept`. A read-only or hard-linked file that undo would change is kept too, with the
+  reason in `notes`, and the other files are still undone. `--undo` takes no `--host`.
 - `--check` writes nothing. For each host it reads the user registration and, when it is this installation's
   command, starts it and calls the read-only `huddle_info` tool once. It does not show that the host loads the
   tools or how the host approves them.

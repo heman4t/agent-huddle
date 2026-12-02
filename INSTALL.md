@@ -216,6 +216,9 @@ the same options and check it:
 "$HUDDLE_PYTHON" -I -B -m agent_huddle setup --check
 ```
 
+After upgrading the runtime, repeat the preview and apply with the new interpreter. Setup updates entries that
+still match its receipt and keeps the original backups for undo.
+
 `--check` writes nothing: where a host's user entry is this installation's command, it starts that adapter and
 calls its read-only `huddle_info` tool once. It does not show that the host loads the tools. Any of these
 commands exits 2 when its report says `"ok": false`, for example when Claude Code or Gemini CLI is found but
@@ -261,8 +264,8 @@ To take it back, preview, then undo:
 Undo works from the receipt. A file still as setup left it is restored from its backup, or removed if setup
 created it, the machine key included. In a file edited since, only the `agent-huddle` entry is removed, and
 only while it is exactly the one setup wrote; otherwise the file is kept, listed under `kept`, and the command
-exits 2. A read-only or hard-linked file is kept too, with the reason in `notes`, and the other files are still
-undone. An undo that finds no receipt also exits 2, and names where it looked.
+exits 2. A read-only or hard-linked file that undo would change is kept too, with the reason in `notes`, and the
+other files are still undone. An undo that finds no receipt also exits 2, and names where it looked.
 
 ## Optional: `agent-huddle` on PATH
 

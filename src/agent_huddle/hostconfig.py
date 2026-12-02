@@ -142,27 +142,33 @@ def _staged_twin(path, info, data, row):
     return twins[0] if len(twins) == 1 else None
 
 
-def _config_bytes(path, *, private=False, row=None, recover=False):
-    """Read one ordinary file and its mode, or return (None, None) at an unused name. A second name is refused
-    unless it is the staged name a killed first install of `row` left; `recover`, under the lock, removes that name."""
+def _read_config(path, *, private=False, row=None, recover=False):
+    """Read one ordinary file: its bytes, mode and number of names, or (None, None, 0) at an unused name. The
+    staged name a killed first install of `row` left does not count; `recover`, under the lock, removes that name."""
     (_private_state_entry if private else _setup_path)(path)
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                      | getattr(os, "O_BINARY", 0))
     except FileNotFoundError:
-        return None, None
+        return None, None, 0
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"setup needs a regular file: {path}")
         data = stream.read()
         twin = _staged_twin(path, info, data, row)
-        if twin is None:
-            _one_link(path, info.st_nlink)
-        elif recover:
+        if twin is not None and recover:
             twin.unlink()
             _sync_dir(path.parent)
-        return data, stat.S_IMODE(info.st_mode)
+        return data, stat.S_IMODE(info.st_mode), info.st_nlink - (twin is not None)
+
+
+def _config_bytes(path, **options):
+    """Read one ordinary file and its mode, or return (None, None) at an unused name. A second name is refused
+    unless it is the staged name a killed first install of `row` left."""
+    data, mode, links = _read_config(path, **options)
+    _one_link(path, links)
+    return data, mode
 
 
 def _setup_dir(directory):
@@ -278,6 +284,10 @@ def read_receipt(state: Path) -> dict:
             )
         ):
             raise ValueError("invalid backup reference in setup receipt")
+        if "entry_sha256" in row and "previous" in row and row["previous"] == row["before"]:
+            # Early schema-1 receipts left the previous entry implicit before the first publication.
+            # Materialize its absence in memory so a retry can journal it even if unrelated host bytes change.
+            row.setdefault("previous_entry_sha256", None)
     return receipt
 
 
@@ -339,11 +349,19 @@ def apply_edits(state: Path, edits: list, *, home: Path, allowed_paths: set[Path
             key = names.get(target, str(target))
             planned_names[target] = key
             row = rows.get(key)
-            current, mode = _config_bytes(path, row=row, recover=True)
+            current, mode, links = _read_config(path, row=row, recover=True)
             old, new = _file_hash(current), _file_hash(edit.after)
-            if current == edit.after and (row["after"] == new if row else current == edit.before):
-                report["unchanged"].append(str(path))
-                continue
+            if current == edit.after:
+                published = row["after"] == new if row else current == edit.before
+                if not published and row and "previous" in row and current == edit.before:
+                    # The host may have saved other settings after publication but before we cleared the journal.
+                    published = _entry_matches(row, edit.host, current, allow_previous=False)
+                if published:
+                    if edit.host not in _HOST_CLIENTS:
+                        _one_link(path, links)
+                    report["unchanged"].append(str(path))
+                    continue
+            _one_link(path, links)
             # A newly generated key is intentionally never stored in the journal. A new process can
             # generate fresh bytes only while both the original and pending key names are still unused.
             fresh_key = (row and edit.host == row["host"] == "machine" and path.name == "machine.key"
@@ -430,28 +448,30 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
                 continue
             original = _original_bytes(state, row)
             try:
-                current, mode = _config_bytes(path, row=row, recover=yes)
+                current, mode, links = _read_config(path, row=row, recover=yes)
                 digest = _file_hash(current)
                 if digest == row["before"]:
-                    operation = None  # Already undone, or interrupted before the apply.
+                    operation = "already_absent"  # Already undone, or interrupted before the apply.
                 elif row.get("entry_only") or digest != row["after"] and not ("previous" in row and digest == row["previous"]):
                     operation, original = _undo_changed_entry(row, current, original)
                 else:
                     operation = "removed" if original is None else "restored"
                 if operation in ("removed", "restored", "unregistered"):
+                    # Only a change needs a plain, writable file. A file undo leaves as it is may have other names.
+                    _one_link(path, links)
                     _writable(path, mode)
             except _LeaveAlone as error:  # A read-only or hard-linked file: keep this row, undo the others.
                 report["kept"].append(name)
                 report["notes"].append(str(error))
                 continue
-            if operation is not None:
-                report[operation].append(name)
+            report[operation].append(name)
             if operation == "kept":
                 continue
             todo.append((path, operation, original, mode if operation == "unregistered" else row["mode"], digest))
         if yes:
             for path, operation, original, mode, digest in todo:
-                if _file_hash(_config_bytes(path)[0]) != digest:
+                current = (_read_config(path) if operation == "already_absent" else _config_bytes(path))[0]
+                if _file_hash(current) != digest:
                     raise ValueError(f"config changed before setup could undo it: {path}")
                 if operation == "removed":
                     path.unlink()
@@ -576,12 +596,12 @@ def _codex_fingerprint(block):
     return _file_hash((text if text.endswith("\n") else text + "\n").encode())
 
 
-def _entry_matches(row, host, data):
+def _entry_matches(row, host, data, *, allow_previous=True):
     """Other bytes changed, but our own entry is exactly as setup recorded it."""
     if row is None or host not in _HOST_CLIENTS or "entry_sha256" not in row:
         return False
     accepted = {row["entry_sha256"]}
-    if "previous" in row and "previous_entry_sha256" in row:
+    if allow_previous and "previous" in row and "previous_entry_sha256" in row:
         # An interrupted apply leaves the entry recorded before it: none (null) when it was the first install.
         accepted.add(row["previous_entry_sha256"])
     try:
@@ -653,7 +673,20 @@ def _entry_removal(host, data, original):
     return fingerprint, (text[:start] + text[end:]).encode("utf-8")
 
 
-def _json_server(path, before, entry, owned):
+def _prior_runtime_entry(existing, desired, *, may_change_trust=False):
+    """A receipt-owned stdio registration may move to the new interpreter; its other settings must match."""
+    if not isinstance(existing, dict) or not isinstance(existing.get("command"), str):
+        return False
+    old = existing.copy()
+    old["command"] = desired["command"]
+    if may_change_trust:
+        old.pop("trust", None)
+        if "trust" in desired:
+            old["trust"] = desired["trust"]
+    return old == desired
+
+
+def _json_server(path, before, entry, owned, *, may_change_trust=False):
     snippet = json.dumps({"mcpServers": {"agent-huddle": entry}}, ensure_ascii=False, indent=2)
     try:
         if before is None:
@@ -675,9 +708,7 @@ def _json_server(path, before, entry, owned):
             existing = servers["agent-huddle"]
             if existing == entry:
                 return before
-            if (not isinstance(existing, dict) or
-                    {k: v for k, v in existing.items() if k != "trust"} !=
-                    {k: v for k, v in entry.items() if k != "trust"}):
+            if not _prior_runtime_entry(existing, entry, may_change_trust=may_change_trust):
                 raise ValueError("the existing server uses a different registration")
             start = _json_member(text, table, "agent-huddle")[0]
             _, end = json.JSONDecoder().raw_decode(text, start)
@@ -706,12 +737,19 @@ def _codex_server(path, before, entry, owned):
         if not isinstance(servers, dict):
             raise ValueError("mcp_servers must be a table")
         if "agent-huddle" in servers:
-            if owned and servers["agent-huddle"] == entry:
+            existing = servers["agent-huddle"]
+            if not owned or not _prior_runtime_entry(existing, entry):
+                raise ValueError("agent-huddle table already exists")
+            if existing == entry:
                 return before
-            raise ValueError("agent-huddle table already exists")
-        if _CODEX_MARK in text or _CODEX_END in text:
-            raise ValueError("an incomplete agent-huddle setup block exists")
-        after = text + ("\n" if text and not text.endswith("\n") else "") + block
+            # A verified owned block can be replaced in place. Removing it must preserve all other TOML meanings.
+            _entry_removal("codex", before, None)
+            old = _codex_block(text)
+            after = text[:old.start()] + block + text[old.end():]
+        else:
+            if _CODEX_MARK in text or _CODEX_END in text:
+                raise ValueError("an incomplete agent-huddle setup block exists")
+            after = text + ("\n" if text and not text.endswith("\n") else "") + block
         if _parse_toml(after)["mcp_servers"]["agent-huddle"] != entry:
             raise ValueError("generated TOML registration did not round-trip")
         return after.encode("utf-8")
@@ -804,7 +842,10 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
                     and any(re.search(r'["%!^&|<>\r\n]', part) for part in command)):
                 raise ValueError(f"{host}: {command[0]} is a batch file, and cmd.exe would misread a character in "
                                  f"{python}. Install under a path without \" % ! ^ & | < >, or register by hand.")
-        after = (_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
+        if host == "codex":
+            after = _codex_server(path, before, entry, recorded is not None)
+        else:
+            after = _json_server(path, before, entry, recorded is not None, may_change_trust=host == "gemini-cli")
         if pending and (hashlib.sha256(after).hexdigest() != recorded["after"] if exact
                         else _entry_removal(host, after, None)[0] != recorded["entry_sha256"]):
             raise ValueError(f"setup was interrupted for {path}. Repeat with the same settings to finish it.")

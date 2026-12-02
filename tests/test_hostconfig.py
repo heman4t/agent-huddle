@@ -996,6 +996,33 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertEqual(path.stat().st_nlink, 2)
         self.assertEqual(dotfile.read_bytes(), b'{"theme": "dot"}\n')
 
+    def test_undo_leaves_a_hard_linked_file_it_has_nothing_to_write_to_and_finishes(self):
+        # Found in review: undo refused such a file even with no change to make, so it kept the machine key and
+        # exited 2 on every run.
+        path = self.home / ".cursor" / "mcp.json"
+        path.parent.mkdir()
+        dotfile = self.home.parent / "dotfiles-mcp.json"
+        original = b'{"theme": "dark"}\n'
+        # The file as it was before setup, or without the entry and with another change by the owner.
+        for left in (original, b'{"theme": "light"}\n'):
+            with self.subTest(left=left):
+                path.write_bytes(original)
+                key = Path(self.setup_command(yes=True)["machine_key"]["path"])
+                path.write_bytes(left)
+                os.link(path, dotfile)
+                try:
+                    for yes in (False, True):
+                        report = self.setup_command(None, undo=True, yes=yes)
+                        self.assertTrue(report["ok"], report)
+                        result = report["result"]
+                        self.assertEqual((result["already_absent"], result["removed"], result["kept"]),
+                                         ([str(path)], [str(key)], []))
+                    self.assertFalse(key.exists())
+                    self.assertEqual((path.read_bytes(), path.stat().st_nlink, dotfile.read_bytes()), (left, 2, left))
+                    self.assertFalse(hostconfig.read_receipt(Path(report["result"]["receipt"]).parent)["files"])
+                finally:
+                    dotfile.unlink()
+
     @unittest.skipIf(os.name == "nt", "Windows publishes a new file by renaming it, which leaves no second name")
     def test_setup_and_undo_recover_the_second_name_a_killed_first_install_left(self):
         cursor = self.home / ".cursor" / "mcp.json"
@@ -1171,7 +1198,8 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
         self.assertIn(str(path), hostconfig.read_receipt(state)["files"])
         result = self.setup_command(None, undo=True, yes=True)
         self.assertTrue(result["ok"])
-        self.assertEqual(result["result"]["already_absent"], [str(path)])
+        # The interrupted run had already removed the machine key too.
+        self.assertEqual(result["result"]["already_absent"], [str(path), done["machine_key"]["path"]])
         self.assertEqual(path.read_bytes(), prefix + suffix)
         self.assertFalse(hostconfig.read_receipt(state)["files"])
 
@@ -1399,6 +1427,114 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
                 self.assertEqual(undone["result"]["unregistered"], [str(path)])
                 self.assertEqual(json.loads(path.read_bytes()), {"theme": "solarized"})
                 path.unlink()
+
+    def test_resume_does_not_replace_an_already_published_config_with_another_link(self):
+        path = self.home / ".cursor/mcp.json"
+        other = self.home / "owner-copy"
+        save = hostconfig._save_setup_receipt
+
+        def stop_before_finishing(state, receipt):
+            if "previous" not in receipt["files"][str(path)]:
+                raise OSError("interrupted after publication")
+            save(state, receipt)
+
+        for host_rewrite in (False, True):
+            with self.subTest(host_rewrite=host_rewrite):
+                with mock.patch.object(hostconfig, "_save_setup_receipt", side_effect=stop_before_finishing), \
+                        self.assertRaisesRegex(OSError, "after publication"):
+                    self.setup_command(yes=True)
+                if host_rewrite:
+                    path.write_bytes(path.read_bytes().replace(b"{", b'{"theme":"owner",', 1))
+                os.link(path, other)
+                data, previous_mtime = path.read_bytes(), path.stat().st_mtime_ns
+                resumed = self.setup_command(yes=True)
+                self.assertTrue(resumed["ok"], resumed)
+                self.assertIn(str(path), resumed["result"]["unchanged"])
+                self.assertEqual((other.read_bytes(), path.stat().st_mtime_ns), (data, previous_mtime))
+                self.assertTrue(other.samefile(path))
+                other.unlink()
+                self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+                if path.exists():
+                    path.unlink()
+
+    def test_legacy_first_install_receipt_remembers_absence_on_the_next_interruption(self):
+        path = self.home / ".cursor/mcp.json"
+        path.parent.mkdir()
+        path.write_bytes(b'{"owner":1}')
+        receipt = Path(self.setup_command()["receipt"])
+        write = hostconfig._setup_write
+
+        def interrupt(target, *args, **kwargs):
+            if target == path:
+                raise OSError("interrupted")
+            return write(target, *args, **kwargs)
+
+        with mock.patch.object(hostconfig, "_setup_write", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.setup_command(yes=True)
+            journal = json.loads(receipt.read_bytes())
+            row = journal["files"][str(path)]
+            self.assertEqual(row["previous"], row["before"])
+            del row["previous_entry_sha256"]  # Earlier schema-1 writers omitted this field on first install.
+            receipt.write_text(json.dumps(journal), encoding="utf-8")
+            path.write_bytes(b'{"owner":2}')
+            self.assertTrue(self.setup_command()["ok"])
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.setup_command(yes=True)
+        path.write_bytes(b'{"owner":3}')
+        self.assertTrue(self.setup_command(yes=True)["ok"])
+        self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+        self.assertEqual(json.loads(path.read_bytes()), {"owner": 3})
+
+    def test_runtime_upgrade_updates_only_the_owned_registration_and_keeps_the_first_backup(self):
+        old = self.home / "runtime one" / "python"
+        new = self.home / "runtime two" / "python"
+        names = ("codex", "claude-code", "cursor", "gemini-cli", "antigravity")
+        antigravity = self.home / ".gemini/config/mcp_config.json"
+        antigravity.parent.mkdir(parents=True)
+        antigravity.write_bytes(b'{"theme":"original"}')
+        which, verify = self.native_hosts()
+        with which, verify:
+            installed = self.setup_command(names, yes=True, python=old)
+            self.assertTrue(installed["ok"], installed)
+            receipt = Path(installed["receipt"])
+            old_rows = json.loads(receipt.read_bytes())["files"]
+            for edit in installed["edits"]:
+                path = Path(edit["path"])
+                data = path.read_bytes()
+                path.write_bytes(b'# owner update\r\n' + data if edit["host"] == "codex"
+                                 else data.replace(b'{', b'{"ownerNumber":  1.00000000000000001, ', 1))
+            preview = self.setup_command(names, python=new)
+            self.assertTrue(preview["ok"], preview)
+            self.assertCountEqual((e["entry"]["command"] for e in preview["edits"]), [str(new)] * len(names))
+            self.assertEqual(json.loads(receipt.read_bytes())["files"], old_rows)
+            updated = self.setup_command(names, yes=True, python=new)
+            self.assertTrue(updated["ok"], updated)
+            self.assertEqual(self.setup_command(names, python=new)["edits"], [])
+            rows = json.loads(receipt.read_bytes())["files"]
+            for edit in updated["edits"]:
+                path = Path(edit["path"])
+                self.assertEqual(hostconfig._check_entry(path)["command"], str(new))
+                self.assertEqual(rows[str(path)]["backup"], old_rows[str(path)]["backup"])
+                self.assertIn(b'# owner update' if edit["host"] == "codex" else b'"ownerNumber":  1.00000000000000001',
+                              path.read_bytes())
+            self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+            for edit in updated["edits"]:
+                path = Path(edit["path"])
+                self.assertIsNone(hostconfig._check_entry(path))
+                self.assertIn(b'# owner update' if edit["host"] == "codex" else b'"ownerNumber":  1.00000000000000001',
+                              path.read_bytes())
+
+    def test_runtime_upgrade_refuses_an_owner_edited_command(self):
+        old, new = self.home / "runtime-A", self.home / "runtime-B"
+        installed = self.setup_command(("codex", "cursor"), yes=True, python=old)
+        for edit in installed["edits"]:
+            path = Path(edit["path"])
+            foreign = path.read_bytes().replace(b"runtime-A", b"foreign-command")
+            path.write_bytes(foreign)
+            report = self.setup_command((edit["host"],), yes=True, python=new)
+            self.assertFalse(report["ok"], report)
+            self.assertEqual(path.read_bytes(), foreign)
 
     def test_applying_a_registration_preserves_unrelated_json_bytes(self):
         path = self.home / ".cursor/mcp.json"
