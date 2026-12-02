@@ -26,10 +26,31 @@ built distributions.
 | `src/agent_huddle/leases.py` | Seat leases: a lock per seat that a running adapter holds and its death frees. |
 | `src/agent_huddle/workspace.py` | Which folder and project an adapter's chat works in, kept to its first project. |
 | `src/agent_huddle/wake.py` | The opt-in Claude Code wake: one fixed, body-free notice to the chat's own inbox socket, auth line first, with a cooldown. |
+| `src/agent_huddle/pairing.py` | Network pairing: the invite code, its Crockford base32 alphabet, and how a typed code is read and shown. |
 | `bootstrap.py` | Verified install, the workspace launcher (`LAUNCHER`) and the project skill (`BOUND_SKILL`). |
 
 The SQLite indexes are still named `bridge_*`, from the project's first name. Renaming them would change the
 mailbox format for no gain, so they stay.
+
+## Send contract for `POST /v1/send`
+
+`agent_huddle.netapi.send_v1(raw_bytes, *, authorized_mail)` implements the request body and receipt. Pass
+a UTF-8 JSON object with `id`, `sender`, `recipient` and `body`. Use full seat names for both addresses.
+The 0.6 defaults apply when optional fields are omitted. A send has no `reply_to` by default,
+`ttl` is a JSON number in seconds (default 86400), `kind` is `handoff` and `complete` is false.
+The JSON envelope is limited to 512 KiB and the message body to 64 KiB of UTF-8. Invalid fields or
+schema yield 400, a sender different from the authorized seat yields 403, and an oversized envelope
+yields 413. If the mailbox finds the seat is no longer held, the call yields 409.
+
+The caller supplies `authorized_mail`, a context manager that yields the mailbox and trusted seat in one
+write transaction. After commit, the receipt contains `message_id`, `state`, `kind`, `recipient` and
+`recipient_seat`, plus the stored `created_at`, `updated_at` and `expires_at` timestamps. A client can
+show the original expiry after a retry. If the response is lost, delivery is unknown. Retry the same
+message with the same ID.
+To compare lifetimes on retry, the mailbox checks `created_at + ttl` against the expiry stored in SQLite.
+Very close fractional lifetimes can round to the same timestamp.
+This library entry point installs no listener. Header negotiation, authentication, grants, immutable message
+origin, wait, the hub and the client are pending.
 
 ## Build and test
 
