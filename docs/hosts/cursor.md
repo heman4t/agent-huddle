@@ -3,9 +3,8 @@
 What `agent-huddle setup` does for Cursor, what a new chat then does, what still asks you, and what cannot be
 done. The skill is in [hosts.md](../hosts.md#cursor); the security side is in [security.md](../security.md).
 
-Facts about Cursor were checked on 2 December 2026. Cursor's MCP page is now part of the Grok Build
-documentation ([MCP](https://docs.grok.com/build/agents-window/mcp)). It says little about MCP server processes,
-so much here is **UNVERIFIED**: no official page or test here has shown it.
+On 2 December 2026, Cursor's official MCP documentation link redirected to the Grok Build MCP guide.
+[Cursor MCP documentation](https://cursor.com/docs/mcp)
 
 ## Once per machine
 
@@ -38,16 +37,14 @@ takes it back.
 
 - Cursor starts `agent-huddle mcp --host cursor`. When you say "Join the team", the chat calls `huddle_info`,
   then `huddle_join`. You give no session ID.
-- Cursor sends no chat ID to an MCP server; its page lists none. So the adapter makes a random seat key that
-  lasts as long as the process, and `huddle_info` reports `identity_source: random`.
-- A forum reply of 27 September 2026 says Cursor runs local MCP servers in one background process shared by
-  all Cursor windows
-  ([forum](https://forum.cursor.com/t/changes-in-mcp-server-not-detected-until-cursor-restart/173112);
-  UNVERIFIED). If so, **all Cursor chats on this machine share one adapter, one key and so one seat**, across
-  windows and projects, and the adapter refuses every project but the first one they used.
-- Cursor staff have called it a known issue that a reload or restart can leave MCP servers running
-  ([forum](https://forum.cursor.com/t/mcp-process-leak-orphaned-children-on-restart/156478)). The adapter ends
-  when its stdin closes, which frees the seat for the next Cursor chat of the same role on this machine.
+- Cursor documents `conversation_id` for hook events. Its stdio MCP guide documents the server command,
+  arguments and environment. A per-chat ID supplied to an MCP server is **UNVERIFIED**. The Huddle adapter
+  uses a random key for each Cursor adapter process and reports `identity_source: random`.
+  [Cursor hooks](https://cursor.com/docs/hooks) · [Cursor MCP](https://cursor.com/docs/mcp)
+- The MCP guide does not specify whether Cursor starts one server per chat, shares one across windows, or
+  stops a server when its chat ends. Chats sharing a Huddle adapter process share its key, its seat and its
+  first bound project. Closing the adapter's stdin or ending its process releases its seat lock.
+  [Cursor MCP](https://cursor.com/docs/mcp)
 
 ## What still asks
 
@@ -56,9 +53,8 @@ takes it back.
 
 ## What cannot be done
 
-- A seat for each Cursor chat. With no chat ID, chats that share an adapter process share its seat, and by the
-  report above every Cursor chat on the machine does. For separate seats, use the workspace launcher with each
-  chat's own ID ([INSTALL.md](../../INSTALL.md) step 6).
+- Independent seats for chats sharing one adapter process. To give those chats separate seats, use the
+  workspace launcher with each chat's own session ID. [Join instructions](../../INSTALL.md#6-join)
 - Setup approving the tools for you: a server name does not prove which program is registered under it.
 - Waking an idle chat. 0.6.0 has no wake for Cursor, and no notice hook recipe for Cursor has been checked.
 - Seat ownership enforced against other programs of your OS account: it is cooperative
