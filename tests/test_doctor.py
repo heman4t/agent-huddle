@@ -16,7 +16,8 @@ class DoctorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name) / "store #100%?"
+        # Characters a SQLite URI must escape; Windows allows no "?" in a file name.
+        self.root = Path(self.tmp.name) / ("store #100%" if os.name == "nt" else "store #100%?")
         self.root.mkdir()
         (self.root / "config.json").write_text(json.dumps({
             "version": 1, "projects": {"demo": ["reader", "writer"]}}), encoding="utf-8")
