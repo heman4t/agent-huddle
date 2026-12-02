@@ -1428,6 +1428,56 @@ Path(__file__).with_name("invocation.json").write_text(json.dumps(sys.argv))
                 self.assertEqual(json.loads(path.read_bytes()), {"theme": "solarized"})
                 path.unlink()
 
+    def test_runtime_upgrade_updates_only_the_owned_registration_and_keeps_the_first_backup(self):
+        old = self.home / "runtime one" / "python"
+        new = self.home / "runtime two" / "python"
+        names = ("codex", "claude-code", "cursor", "gemini-cli", "antigravity")
+        antigravity = self.home / ".gemini/config/mcp_config.json"
+        antigravity.parent.mkdir(parents=True)
+        antigravity.write_bytes(b'{"theme":"original"}')
+        which, verify = self.native_hosts()
+        with which, verify:
+            installed = self.setup_command(names, yes=True, python=old)
+            self.assertTrue(installed["ok"], installed)
+            receipt = Path(installed["receipt"])
+            old_rows = json.loads(receipt.read_bytes())["files"]
+            for edit in installed["edits"]:
+                path = Path(edit["path"])
+                data = path.read_bytes()
+                path.write_bytes(b'# owner update\r\n' + data if edit["host"] == "codex"
+                                 else data.replace(b'{', b'{"ownerNumber":  1.00000000000000001, ', 1))
+            preview = self.setup_command(names, python=new)
+            self.assertTrue(preview["ok"], preview)
+            self.assertCountEqual((e["entry"]["command"] for e in preview["edits"]), [str(new)] * len(names))
+            self.assertEqual(json.loads(receipt.read_bytes())["files"], old_rows)
+            updated = self.setup_command(names, yes=True, python=new)
+            self.assertTrue(updated["ok"], updated)
+            self.assertEqual(self.setup_command(names, python=new)["edits"], [])
+            rows = json.loads(receipt.read_bytes())["files"]
+            for edit in updated["edits"]:
+                path = Path(edit["path"])
+                self.assertEqual(hostconfig._check_entry(path)["command"], str(new))
+                self.assertEqual(rows[str(path)]["backup"], old_rows[str(path)]["backup"])
+                self.assertIn(b'# owner update' if edit["host"] == "codex" else b'"ownerNumber":  1.00000000000000001',
+                              path.read_bytes())
+            self.assertTrue(self.setup_command(None, undo=True, yes=True)["ok"])
+            for edit in updated["edits"]:
+                path = Path(edit["path"])
+                self.assertIsNone(hostconfig._check_entry(path))
+                self.assertIn(b'# owner update' if edit["host"] == "codex" else b'"ownerNumber":  1.00000000000000001',
+                              path.read_bytes())
+
+    def test_runtime_upgrade_refuses_an_owner_edited_command(self):
+        old, new = self.home / "runtime-A", self.home / "runtime-B"
+        installed = self.setup_command(("codex", "cursor"), yes=True, python=old)
+        for edit in installed["edits"]:
+            path = Path(edit["path"])
+            foreign = path.read_bytes().replace(b"runtime-A", b"foreign-command")
+            path.write_bytes(foreign)
+            report = self.setup_command((edit["host"],), yes=True, python=new)
+            self.assertFalse(report["ok"], report)
+            self.assertEqual(path.read_bytes(), foreign)
+
     def test_applying_a_registration_preserves_unrelated_json_bytes(self):
         path = self.home / ".cursor/mcp.json"
         path.parent.mkdir()

@@ -661,7 +661,20 @@ def _entry_removal(host, data, original):
     return fingerprint, (text[:start] + text[end:]).encode("utf-8")
 
 
-def _json_server(path, before, entry, owned):
+def _prior_runtime_entry(existing, desired, *, may_change_trust=False):
+    """A receipt-owned stdio registration may move to the new interpreter; its other settings must match."""
+    if not isinstance(existing, dict) or not isinstance(existing.get("command"), str):
+        return False
+    old = existing.copy()
+    old["command"] = desired["command"]
+    if may_change_trust:
+        old.pop("trust", None)
+        if "trust" in desired:
+            old["trust"] = desired["trust"]
+    return old == desired
+
+
+def _json_server(path, before, entry, owned, *, may_change_trust=False):
     snippet = json.dumps({"mcpServers": {"agent-huddle": entry}}, ensure_ascii=False, indent=2)
     try:
         if before is None:
@@ -683,9 +696,7 @@ def _json_server(path, before, entry, owned):
             existing = servers["agent-huddle"]
             if existing == entry:
                 return before
-            if (not isinstance(existing, dict) or
-                    {k: v for k, v in existing.items() if k != "trust"} !=
-                    {k: v for k, v in entry.items() if k != "trust"}):
+            if not _prior_runtime_entry(existing, entry, may_change_trust=may_change_trust):
                 raise ValueError("the existing server uses a different registration")
             start = _json_member(text, table, "agent-huddle")[0]
             _, end = json.JSONDecoder().raw_decode(text, start)
@@ -714,12 +725,19 @@ def _codex_server(path, before, entry, owned):
         if not isinstance(servers, dict):
             raise ValueError("mcp_servers must be a table")
         if "agent-huddle" in servers:
-            if owned and servers["agent-huddle"] == entry:
+            existing = servers["agent-huddle"]
+            if not owned or not _prior_runtime_entry(existing, entry):
+                raise ValueError("agent-huddle table already exists")
+            if existing == entry:
                 return before
-            raise ValueError("agent-huddle table already exists")
-        if _CODEX_MARK in text or _CODEX_END in text:
-            raise ValueError("an incomplete agent-huddle setup block exists")
-        after = text + ("\n" if text and not text.endswith("\n") else "") + block
+            # A verified owned block can be replaced in place. Removing it must preserve all other TOML meanings.
+            _entry_removal("codex", before, None)
+            old = _codex_block(text)
+            after = text[:old.start()] + block + text[old.end():]
+        else:
+            if _CODEX_MARK in text or _CODEX_END in text:
+                raise ValueError("an incomplete agent-huddle setup block exists")
+            after = text + ("\n" if text and not text.endswith("\n") else "") + block
         if _parse_toml(after)["mcp_servers"]["agent-huddle"] != entry:
             raise ValueError("generated TOML registration did not round-trip")
         return after.encode("utf-8")
@@ -812,7 +830,10 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
                     and any(re.search(r'["%!^&|<>\r\n]', part) for part in command)):
                 raise ValueError(f"{host}: {command[0]} is a batch file, and cmd.exe would misread a character in "
                                  f"{python}. Install under a path without \" % ! ^ & | < >, or register by hand.")
-        after = (_codex_server if host == "codex" else _json_server)(path, before, entry, recorded is not None)
+        if host == "codex":
+            after = _codex_server(path, before, entry, recorded is not None)
+        else:
+            after = _json_server(path, before, entry, recorded is not None, may_change_trust=host == "gemini-cli")
         if pending and (hashlib.sha256(after).hexdigest() != recorded["after"] if exact
                         else _entry_removal(host, after, None)[0] != recorded["entry_sha256"]):
             raise ValueError(f"setup was interrupted for {path}. Repeat with the same settings to finish it.")

@@ -216,6 +216,9 @@ the same options and check it:
 "$HUDDLE_PYTHON" -I -B -m agent_huddle setup --check
 ```
 
+After upgrading the runtime, repeat the preview and apply with the new interpreter. Setup updates entries that
+still match its receipt and keeps the original backups for undo.
+
 `--check` writes nothing: where a host's user entry is this installation's command, it starts that adapter and
 calls its read-only `huddle_info` tool once. It does not show that the host loads the tools. Any of these
 commands exits 2 when its report says `"ok": false`, for example when Claude Code or Gemini CLI is found but
