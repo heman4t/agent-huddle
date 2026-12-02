@@ -100,7 +100,8 @@ moment of the send or retry, never the holder's session.
 agent-huddle --root ROOT inbox --project P --agent SEAT
 ```
 
-The seat's open messages (not completed, failed or retired), oldest first, with their bodies and kinds.
+The seat's open messages (not completed, failed, withdrawn or retired), oldest first, with their bodies and
+kinds.
 Reading needs no session and changes nothing. A base name reads the base mailbox, which is empty for a channel
 workflow: use the seat (`codex-release`).
 
@@ -146,8 +147,9 @@ refuse it. Its body is retired 24 hours after the withdrawal. Prints the message
 agent-huddle --root ROOT watch --project P --agent SEAT [--seconds N] [--once]
 ```
 
-Waits for unexpired queued messages and prints `{"project", "message_id", "recipient"}` for each, once per
-run. `--seconds` is the longest wait: default 1200, at most 1500. `--once` returns after the first notice.
+Waits for unexpired queued messages and prints `{"project", "message_id", "recipient", "kind"}` for each, once
+per run, without any body. `--seconds` is the longest wait: default 1200, at most 1500. `--once` returns after
+the first notice.
 Exit 0 when something was printed, 3 on timeout without one. It never claims or acknowledges anything.
 
 ### `agent-huddle notices`

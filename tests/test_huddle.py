@@ -143,10 +143,11 @@ class HuddleTests(unittest.TestCase):
                                       "--id", ident, "--body", "hello", ok=False)
                 self.assertEqual(json.loads(result.stderr)["error"], f"message {ended} and {retired}")
         # Another sender's ID is not its message, and the sender's own send to another recipient, with another reply
-        # link or another lifetime is new content under a reused ID: each learns only that the ID is taken.
+        # link, lifetime or kind is new content under a reused ID: each learns only that the ID is taken.
         for sender, recipient, extra in (("gemini", "claude", ()), ("codex", "gemini", ()),
                                          ("codex", "claude", ("--reply-to", "error")),
-                                         ("codex", "claude", ("--ttl", "60"))):
+                                         ("codex", "claude", ("--ttl", "60")),
+                                         ("codex", "claude", ("--kind", "note"))):
             with self.subTest(sender=sender, recipient=recipient, extra=extra):
                 result = self.run_cli("send", "--project", "demo", "--sender", sender, "--recipient", recipient,
                                       "--id", "done", "--body", "hello", *extra, ok=False)
@@ -995,6 +996,10 @@ class HuddleTests(unittest.TestCase):
         seat = ("--project", "demo", "--agent", "claude")
         self.assertEqual({row["message_id"]: row["kind"] for row in self.run_cli("inbox", *seat)}, kinds)
         self.assertEqual({row["id"]: row["kind"] for row in self.run_cli("notices", *seat)["notices"]}, kinds)
+        # watch too, and still without a body: the kind is one of three words, never text from the sender.
+        watched = [json.loads(line) for line in self.run_text("watch", *seat, "--seconds", "0.5").splitlines()]
+        self.assertEqual({notice["message_id"]: notice["kind"] for notice in watched}, kinds)
+        self.assertEqual({tuple(notice) for notice in watched}, {("project", "message_id", "recipient", "kind")})
         self.assertEqual(self.run_cli("show", *seat, "--id", "request")["kind"], "request")
         self.assertEqual(self.run_cli("ack", *seat, "--id", "note", "--state", "received")["kind"], "note")
         # The kind is part of the payload: a retry repeats it, and leaving it out says handoff.
@@ -1019,12 +1024,12 @@ class HuddleTests(unittest.TestCase):
         ack = ("ack", "--project", "demo", "--agent", "claude", "--id")
         for state in ("received", "running"):
             self.run_cli(*ack, "ask", "--state", state)
-        for ident in ("ask", "refuse"):  # started or not, a plain completed says how to answer instead
+        for ident in ("ask", "refuse"):  # started or not, a plain completed says how to answer instead, in either form
             with self.subTest(ident=ident):
                 result = self.run_cli(*ack, ident, "--state", "completed", ok=False)
                 self.assertEqual(json.loads(result.stderr)["error"],
-                                 f"message {ident} is a request: answer it with send --reply-to {ident} --complete, "
-                                 "or ack failed")
+                                 f"message {ident} is a request: answer it with send --reply-to ID --complete (MCP: "
+                                 "huddle_send with reply_to and complete=true), or acknowledge it failed")
         self.assertEqual(self.history("ask"), [("claude", "received"), ("claude", "running")])
         self.assertEqual(self.run_cli(*ack, "refuse", "--state", "failed")["state"], "failed")
         # A plain answer leaves the request open; the same answer with --complete closes it.

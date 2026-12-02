@@ -483,8 +483,13 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.call(reviewer, "huddle_read", {"message_id": "ask"})["kind"], "request")
         for state in ("received", "running"):
             self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": state})
-        with self.assertRaisesRegex(ToolError, "message ask is a request: answer it with send --reply-to ask --complete"):
+        # The CLI's refusal and this tool's description share one text, which names both ways to answer.
+        from agent_huddle.cli import REQUEST_ANSWER
+        self.assertIn("huddle_send with reply_to and complete=true", REQUEST_ANSWER)
+        with self.assertRaisesRegex(ToolError, re.escape(f"message ask is a request: {REQUEST_ANSWER}")):
             self.call(reviewer, "huddle_ack", {"message_id": "ask", "state": "completed"})
+        described = {tool.name: tool.description for tool in asyncio.run(reviewer.list_tools())}
+        self.assertIn(REQUEST_ANSWER, described["huddle_ack"])
         self.call(reviewer, "huddle_send", {"recipient_role": "author", "message_id": "re-ask", "body": "because",
                                             "reply_to": "ask", "complete": True})
         with closing(sqlite3.connect(self.root/"mailbox.sqlite3")) as db:

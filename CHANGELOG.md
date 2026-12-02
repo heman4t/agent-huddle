@@ -38,10 +38,12 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
 - CI also runs the tests on Windows with Python 3.12 and the MCP extra.
 - `send --kind` (MCP: `huddle_send` with `kind`) says what the recipient owes. A `note` asks nothing: one
   `ack --state completed` may close it from queued or received. A `request` needs an answer: `ack --state
-  completed` is refused with a hint to answer with `send --reply-to ID --complete`, which completes it; `ack
-  --state failed` stays allowed. A `handoff` is acknowledged step by step. A send without `--kind` is a
-  `handoff`, so it behaves as before. `inbox`, `show`, `notices`, the MCP `huddle_inbox` and `huddle_read`, and
-  every JSON message show the kind. The kind is part of the payload: a retry must repeat it.
+  completed` is refused with a hint naming both ways to answer, `send --reply-to ID --complete` and the MCP
+  `huddle_send` with `reply_to` and `complete: true`, which complete it; `ack --state failed` stays allowed. The
+  MCP `huddle_ack` description and the `prompt` hand-off text say so too. A `handoff` is acknowledged step by
+  step. A send without `--kind` is a `handoff`, so it behaves as before. `inbox`, `show`, `notices`, `watch`, the
+  MCP `huddle_inbox` and `huddle_read`, and every JSON message show the kind. The kind is part of the payload: a
+  retry must repeat it.
 - `withdraw --id ID` (MCP: `huddle_withdraw`, offered with `huddle_send`) lets a sender take back its message
   before work starts: a queued or received message becomes `withdrawn`, a new final state. Only the sender can,
   with its seat's session; a running, completed or failed message, or another seat's, is refused, and a repeat is
@@ -77,9 +79,9 @@ refuses it. Switch every chat of a mailbox together ([upgrading](docs/upgrading.
 - A sender's retry of a message whose body was retired now says how that message ended, for example
   `message finished (completed) and its body was retired after 24-hour retention; this id cannot be reused`,
   so a lost reply to a send is not taken for a failed send. Only a send that matches that message's sender,
-  recipient, reply link and lifetime gets this; any other send reusing the ID, from another sender or with
-  another recipient, reply link or lifetime, still gets only `message retired after retention; id cannot be
-  reused`.
+  recipient, reply link, lifetime and kind gets this; any other send reusing the ID, from another sender or with
+  another recipient, reply link, lifetime or kind, still gets only `message retired after retention; id cannot
+  be reused`.
 
 - [docs/ALTERNATIVES.md](docs/ALTERNATIVES.md) adds a re-check of the rival tools on 2026-12-02 and status notes
   for 0.5.0. The README lists Python 3.14 among the CI platforms.

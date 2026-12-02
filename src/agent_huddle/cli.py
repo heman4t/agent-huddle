@@ -38,6 +38,10 @@ WITHDRAWABLE = ("queued", "received")
 KINDS = ("note", "request", "handoff")
 # What every message was before kinds existed: it is acknowledged step by step.
 DEFAULT_KIND = "handoff"
+# How a request is answered, in the CLI's form and the MCP tools', as a chat may use either: the one text for the
+# refusal of ack completed and for the MCP tool descriptions.
+REQUEST_ANSWER = ("answer it with send --reply-to ID --complete (MCP: huddle_send with reply_to and complete=true), "
+                  "or acknowledge it failed")
 
 
 @dataclass(frozen=True)
@@ -67,6 +71,7 @@ class Notice:
     project: str
     message_id: str
     recipient: str
+    kind: str
 
 
 @dataclass(frozen=True)
@@ -310,7 +315,7 @@ class Mailbox(ChannelStore):
     def notices(self, project: str, agent: str) -> list[Notice]:
         validate_route(self.routes, project, agent)
         return [Notice(*row) for row in self.db.execute(
-            """SELECT project, message_id, recipient FROM messages
+            """SELECT project, message_id, recipient, kind FROM messages
                WHERE project = ? AND recipient = ? AND state = 'queued'
                AND expires_at > ? ORDER BY created_at, message_id""",
             (project, agent, time.time()),
@@ -368,8 +373,7 @@ class Mailbox(ChannelStore):
         if not message.body:
             raise ProtocolError("message retired after retention; cannot acknowledge")
         if state == "completed" and message.kind == "request" and not answered:
-            raise ProtocolError(f"message {message.message_id} is a request: answer it with send --reply-to "
-                                f"{message.message_id} --complete, or ack failed")
+            raise ProtocolError(f"message {message.message_id} is a request: {REQUEST_ANSWER}")
         allowed = TRANSITIONS[message.state]
         if message.kind == "note" and message.state in ("queued", "received"):
             allowed = allowed | {"completed"}  # A note asks nothing, so one acknowledgement may close it.

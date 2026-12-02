@@ -15,7 +15,7 @@ from typing import Literal
 
 from . import __version__
 from .channels import ProtocolError, SESSION, channel_seats, roster
-from .cli import RETENTION_SECONDS, json_line, load_configuration, validate_id
+from .cli import REQUEST_ANSWER, RETENTION_SECONDS, json_line, load_configuration, validate_id
 from .diagnostics import doctor
 from .discovery import discover
 from .mailbox_ops import _UNAVAILABLE, _ExistingMailbox, _mail  # noqa: F401  all stay importable from here
@@ -99,7 +99,7 @@ def build(env):
 
     calls = RLock()  # A single dedicated chat may still issue overlapping tool calls.
 
-    def tool(annotations):
+    def tool(annotations, description=None):  # without a description, the function's docstring is the tool's
         def register(func):
             @wraps(func)
             def guarded(*args, **kwargs):
@@ -112,7 +112,7 @@ def build(env):
                 except (sqlite3.Error, OSError):
                     raise ToolError("Cannot access the bound mailbox. Check the local doctor and permissions.") from None
             # Text only: no structured copy beside it, so huddle_read's escaped JSON line is all a body travels in.
-            return server.tool(annotations=annotations, structured_output=False)(guarded)
+            return server.tool(annotations=annotations, description=description, structured_output=False)(guarded)
         return register
 
     @tool(read)
@@ -180,10 +180,9 @@ def build(env):
             # As the CLI prints it: the body cannot pose as another line, a notice or a frame of this result.
             return json_line(message.payload(), readable=True)
 
-    @tool(write)
+    @tool(write, description="Record the actual lifecycle transition on one message addressed to your joined seat. "
+          f"A note may be completed at once. A request cannot be acknowledged completed: {REQUEST_ANSWER}.")
     def huddle_ack(message_id: str, state: Literal["received","running","completed","failed"]) -> dict:
-        """Record the actual lifecycle transition on one message addressed to your joined seat.
-        A note may be completed at once; a request is completed only by huddle_send with reply_to and complete=true."""
         with _mail(bound, read_only=False) as box:
             message = box.ack(bound.project, bound.identity, message_id, state, bound.session)
         return {"message_id": message.message_id, "state": message.state}

@@ -207,7 +207,7 @@ shows the kind, so the recipient knows what it owes:
 | Kind | The recipient owes | What the mailbox checks |
 | --- | --- | --- |
 | `handoff` | Each acknowledgement: received, running, then completed or failed. | The machine above, as for every message before kinds. |
-| `request` | An answer. | Only the answer closes it: `send --reply-to ID --complete`. `ack --state completed` is refused and says so; `failed` stays allowed. |
+| `request` | An answer. | Only the answer closes it: `send --reply-to ID --complete` (MCP: `huddle_send` with `reply_to` and `complete: true`). `ack --state completed` is refused and says so; `failed` stays allowed. |
 | `note` | Nothing. | One `ack --state completed` may close it from queued or received. Left alone, it expires and is retired like any message. |
 
 A send without `--kind` is a `handoff`, so it behaves exactly as before kinds existed: a handoff asks for each
