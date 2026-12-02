@@ -11,8 +11,8 @@ before running it.
 
 ## Where we start
 
-After the quickstart, `~/code/demo` is a throwaway Git checkout bound to the mailbox `~/.agent-huddle`, the
-project `demo` has the roles `claude` and `codex`, and both chats have joined the default channel `general`:
+After the quickstart, `~/code/demo` is bound to `~/.local/share/agent-huddle-demo/mailbox`.
+Both chats have joined the default channel `general` in project `demo`.
 
 | Chat | Session | Seat |
 | --- | --- | --- |
@@ -22,14 +22,14 @@ project `demo` has the roles `claude` and `codex`, and both chats have joined th
 A real chat uses its own conversation ID as its session (Codex: `CODEX_THREAD_ID`), or one made with
 `--new-session`. The short names here are only for reading.
 
-To keep the commands short, define a shell function that runs the unpacked folder's `huddle.py` with the
-default mailbox `~/.agent-huddle`: with another `--root`, pass `--root PATH` or use the join receipt's
-`command_prefix`, and keep the unpacked folder (or point `huddle()` at the installed runtime's
-`agent-huddle`).
+Define this shell function in each terminal you use for the tutorial. It runs the CLI against the demo
+mailbox. For another project, use the `command_prefix` from that project's join receipt.
 
 <!-- test: tutorial start -->
 ```sh
-huddle() { python3 -I ~/Downloads/agent-huddle-0.6.0/huddle.py "$@"; }
+huddle() {
+  python3 -I ~/Downloads/agent-huddle-0.6.0/huddle.py --root "$HOME/.local/share/agent-huddle-demo/mailbox" "$@"
+}
 cd ~/code/demo
 ```
 <!-- test: tutorial end -->
@@ -133,7 +133,7 @@ cat > .agents/huddle/brief.json <<'EOF'
   "roles": {"claude": "Writes the change.", "codex": "Reviews it."}
 }
 EOF
-huddle team-info
+python3 -I ~/Downloads/agent-huddle-0.6.0/huddle.py team-info
 ```
 <!-- test: tutorial end -->
 

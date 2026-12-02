@@ -34,7 +34,8 @@ for it, not your project: that `git init` is for the demo only.
 cd ~/Downloads
 unzip -q agent-huddle-0.6.0-release.zip -d agent-huddle-0.6.0
 git init -q ~/code/demo
-python3 -I agent-huddle-0.6.0/bootstrap.py --install-dir ~/.local/share/agent-huddle --root ~/.agent-huddle \
+demo_state="$HOME/.local/share/agent-huddle-demo"
+python3 -I agent-huddle-0.6.0/bootstrap.py --install-dir "$demo_state/runtime" --root "$demo_state/mailbox" \
   --project demo --agent claude --agents claude codex --bind-workspace ~/code/demo --default-channel general
 cd ~/code/demo
 python3 -I .agent-huddle/join.py --agent claude --session chat-a
@@ -44,15 +45,15 @@ python3 -I .agent-huddle/join.py --agent codex --session chat-b
 
 The bootstrap checks the unpacked files against the `SHA256SUMS.txt` that came in the ZIP (which catches a
 damaged unpack, not a tampered release; see [INSTALL.md](INSTALL.md) step 2 to compare with the release
-page's `SHA256SUMS.txt`), installs a private runtime in `~/.local/share/agent-huddle` without downloading
-anything, creates the mailbox `~/.agent-huddle` for the project `demo` with the roles `claude` and `codex`,
-and binds `~/code/demo` with `general` as its default channel. Its JSON output is the context of the base
+page's `SHA256SUMS.txt`). It installs the runtime and creates the mailbox in separate folders under
+`~/.local/share/agent-huddle-demo`. It binds `~/code/demo` to project `demo` with the roles `claude` and
+`codex` and the default channel `general`. Its JSON output is the context of the base
 role it was run as (`--agent claude`) with the full command prefix; the two joins below give the channel
 seats `claude-general` and `codex-general`.
 
 The two joins stand in for two chats: each prints a receipt such as
 `{"status": "joined", "selection": "default", "identity": "claude-general", ...}`. In real use you bind your
-own project the same way, with `--bind-workspace` naming it and no `git init`, then open a chat in it and say
+own project with its own mailbox, roster and `--bind-workspace` path, then open a chat in it and say
 **"Join the team"**; the project skill tells it to check the launcher, then run it with its own chat ID. A real
 project is usually a Git checkout already. If yours is not, nothing shows that Git does not track the launcher,
 so the chat asks you to confirm the launcher before running it. Keep `.agent-huddle/` out of git: it names

@@ -62,11 +62,18 @@ class DocumentTests(unittest.TestCase):
                if not key.startswith(("HUDDLE_", "AGENT_HUDDLE_", "XDG_", "GIT_")) and key != "CODEX_THREAD_ID"}
         env.update(HOME=str(home), PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""),
                    XDG_STATE_HOME=str(home / ".local" / "state"), LOCALAPPDATA=str(home / ".local" / "state"))
+        # The demo must also work for an operator who already uses the default mailbox.
+        default_mail = home / ".agent-huddle"
+        subprocess.run([sys.executable, "-I", str(ROOT / "huddle.py"), "--root", str(default_mail), "init",
+                        "--project", "existing", "--agents", "builder", "reviewer"],
+                       cwd=home, env=env, check=True, capture_output=True, timeout=30)
+        original = {p.name: p.read_bytes() for p in default_mail.iterdir()}
         quickstart, tutorial = blocks(ROOT / "README.md", "quickstart"), blocks(ROOT / "docs" / "tutorial.md", "tutorial")
         self.assertTrue(quickstart and tutorial)
         script = "set -e\n" + "\n".join(quickstart + tutorial)
         run = subprocess.run(["sh", "-c", script], cwd=home, env=env, capture_output=True, text=True, timeout=300)
         self.assertEqual(run.returncode, 0, run.stdout[-4000:] + run.stderr[-4000:])
+        self.assertEqual({p.name: p.read_bytes() for p in default_mail.iterdir()}, original)
         receipts = [json.loads(line) for line in run.stdout.splitlines() if line.startswith('{"status"')]
         self.assertEqual([(r["identity"], r["selection"]) for r in receipts],
                          [("claude-general", "default"), ("codex-general", "default"), ("codex-website", "route")])
