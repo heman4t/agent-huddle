@@ -629,10 +629,21 @@ class DiscoveryTests(unittest.TestCase):
         loop.symlink_to('loop')
         with self.assertRaisesRegex(ValueError, 'symlink is not allowed'):  # checked from the root down, so no ELOOP
             self.discover(loop / 'below')
-        real = discovery._mode
-        with patch.object(discovery, '_mode', lambda path, follow=False: stat.S_IFDIR if path == loop else real(path, follow)):
-            with self.assertRaisesRegex(ProtocolError, 'invalid linked worktree binding'):
-                discovery.linked_worktree(loop)
+        real, lstat = discovery._mode, Path.lstat
+
+        def as_on_windows(error, code):  # Windows reports the .git below a loop as missing, where POSIX raises ELOOP
+            def reported(path):
+                if path == loop / '.git':
+                    raise error(code, 'simulated report of a symlink loop', str(path))
+                return lstat(path)
+            return patch.object(Path, 'lstat', reported)
+        for system, report in (('native', nullcontext()),
+                               ('Windows: not found', as_on_windows(FileNotFoundError, errno.ENOENT)),
+                               ('Windows: not a directory', as_on_windows(NotADirectoryError, errno.ENOTDIR))):
+            with self.subTest(system=system), report, \
+                    patch.object(discovery, '_mode', lambda path, follow=False: stat.S_IFDIR if path == loop else real(path, follow)):
+                with self.assertRaisesRegex(ProtocolError, 'invalid linked worktree binding'):
+                    discovery.linked_worktree(loop)
 
     def test_linked_worktree_refuses_a_bare_or_undecidable_repository(self):
         from agent_huddle.discovery import linked_worktree

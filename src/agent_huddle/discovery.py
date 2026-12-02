@@ -221,6 +221,14 @@ def linked_worktree(root: Path) -> tuple[Path, Path, Path] | None:
             if stat.S_ISDIR(git.lstat().st_mode):
                 return None
         except (FileNotFoundError, NotADirectoryError):
+            # Windows reports the .git below a symlink loop as missing, where POSIX raises ELOOP: a root that became a
+            # symlink after _plain() looked is refused, never taken for a folder without a .git.
+            try:
+                redirected = stat.S_ISLNK(worktree.lstat().st_mode)
+            except (FileNotFoundError, NotADirectoryError):  # no folder, so no .git either
+                redirected = False
+            if redirected:
+                raise ProtocolError(f"symlink is not allowed in the team path: {worktree}") from None
             return None
         entry = _follow(worktree, _line(git, "gitfile", "gitdir: "))
         common = entry.parent.parent

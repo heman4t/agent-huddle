@@ -54,6 +54,9 @@ The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
 - Windows: a linked worktree whose `commondir` or `gitdir` back link spells `.git` another way, such as `.GIT`, is
   refused as on other systems; git never writes that. Windows reports every name as the disk spells it, so the
   check passed there.
+- Windows: a folder that turns into a symlink loop while it is read as a linked worktree is refused as `invalid
+  linked worktree binding`, as on other systems. Windows reports the `.git` below a loop as missing, so the folder
+  passed for one with no `.git`.
 
 **Tests**
 
