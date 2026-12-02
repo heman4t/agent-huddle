@@ -15,7 +15,8 @@ How to run the CLI:
 - **Output.** A successful command prints one JSON line on stdout and exits 0. The exceptions:
   `notices --text` prints one plain line or nothing; `watch` prints one JSON line per notice;
   `hosts`, `bootstrap.py` and `--help` print their own formats. Non-ASCII text is escaped when stdout is not
-  UTF-8.
+  UTF-8. DEL, the C1 controls (NEL among them) and U+2028 and U+2029 are always escaped, so a JSON line stays
+  one line for any line reader, whatever a message body holds.
 - **Errors.** A refused or failed command prints one line `{"error": "..."}` on stderr and exits 2. The
   `team-join` stop line also has `notice` and `candidates`. Ctrl-C exits 130. `watch` exits 3 when it timed
   out without a notice. A bad option is argparse's usage message and exit 2.
@@ -57,20 +58,32 @@ A second project, or a change of roster, is an edit of `config.json` in the shap
 
 ```text
 agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id ID]
-    (--body TEXT | --body-file PATH) [--session SESSION] [--reply-to ID] [--ttl SECONDS]
+    (--body TEXT | --body-file PATH) [--session SESSION] [--reply-to ID [--complete]] [--ttl SECONDS]
 ```
 
 - `--id` names the message. Without it a random ID is made and printed. Reuse the same ID to retry: the
-  same sender, recipient, reply link and body return the stored message; a different payload under that ID
-  is refused. A retry never extends the lifetime.
+  same sender, recipient, reply link, body and lifetime (`--ttl`, or the default when it is left out) return
+  the stored message; a different payload under that ID is refused. A retry never extends the lifetime. Once a
+  message's body is retired its ID is refused for good; when the sender, recipient, reply link and lifetime
+  match that message, the error also says how it ended.
 - `--body-file PATH` reads the body verbatim as UTF-8, trailing newline included; `-` reads standard input.
   A file over 65,536 bytes or with invalid UTF-8 is refused before the mailbox is opened.
 - `--session` is required when the sender is a channel seat.
 - `--reply-to ID` links a reply. The reply must reverse the original's sender and recipient, and stay on
   the same channel.
+- `--complete` (with `--reply-to` only) also acknowledges the original as completed, in the same transaction
+  as the reply. Only the original's recipient can reply, with its seat's `--session`. The original goes through
+  each step `ack` would take (queued to received, running, completed), each recorded as an acknowledgement.
+  If the original is already completed or failed, or has expired (running work included), the command is
+  refused and nothing is sent. Expired running work can still be marked completed with `ack`, as a step of its
+  own. A retry of the same reply with `--complete` returns the stored reply and completes the original if it
+  is still open; if it cannot, the error says the reply was already stored.
 - `--ttl SECONDS` is the lifetime, more than 0 and at most 86,400, the default.
 
-Sender and recipient must differ and be on the same channel. Prints the stored message.
+Sender and recipient must differ and be on the same channel. Prints the stored message and `recipient_seat`:
+`held` when a session holds the recipient's seat, `vacant` when none does (the message waits until a chat
+joins that seat and reads it), or `not_a_seat` when the recipient is a base agent. It is the state at the
+moment of the send or retry, never the holder's session.
 
 ### `agent-huddle inbox`
 

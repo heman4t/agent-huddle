@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+The mailbox format is unchanged: a 0.5.0 mailbox works as it is.
+
+**Added**
+
+- `send` and the MCP `huddle_send` report `recipient_seat`: `held` when a chat holds the recipient's seat,
+  `vacant` when none does, `not_a_seat` for a base agent. A sender can tell "nobody is there" from "not read
+  yet". The other fields are unchanged.
+- `send --reply-to ID --complete` (MCP: `huddle_send` with `reply_to` and `complete: true`) stores the reply and
+  acknowledges the original received, running and completed in one transaction. Only the original's recipient
+  can do it, with its seat's session. An original that is already completed or failed, or has expired (running
+  work included), is refused and nothing is sent; `ack` still records how expired running work ended. When a
+  retry of a reply that was already stored cannot complete the original, the error says the reply is stored.
+
+**Changed**
+
+- Retention keeps a retired message's acknowledgements. It still clears the body 24 hours after the message
+  finished (or after a never-claimed message expired), but the record of who set which state and when stays.
+  The acknowledgements never held a body. The `retention` field of `init` keeps `removed_acknowledgments`, now
+  always 0.
+- A retry with the same message ID must repeat the lifetime too: a different `--ttl` (or MCP `ttl`), or leaving
+  it out when the first send gave one, is refused as `duplicate id has different payload`. An identical retry
+  still returns the stored message.
+- JSON output always escapes DEL, the C1 controls (NEL among them), U+2028 and U+2029, also on a UTF-8
+  stdout. JSON left them raw, so a message body holding one could split the one-line output for a reader that
+  breaks lines on them and pose as a second line. The values are unchanged. Message bodies are printed only
+  inside JSON; no text-mode output carries one ([security.md](docs/security.md)).
+- The MCP `huddle_read` returns the message as the same one escaped JSON line, instead of the SDK's indented
+  JSON, which left those characters raw in the text the model reads. The values are unchanged. No tool returns
+  structured content, as before; this is now set explicitly.
+- A sender's retry of a message whose body was retired now says how that message ended, for example
+  `message finished (completed) and its body was retired after 24-hour retention; this id cannot be reused`,
+  so a lost reply to a send is not taken for a failed send. Only a send that matches that message's sender,
+  recipient, reply link and lifetime gets this; any other send reusing the ID, from another sender or with
+  another recipient, reply link or lifetime, still gets only `message retired after retention; id cannot be
+  reused`.
+
+**Tests**
+
+- Regression tests for failure modes other agent mailboxes have hit ([ALTERNATIVES.md](docs/ALTERNATIVES.md)): no
+  body text changes any state, a sender is bound to its seat's session, a body posing as JSON rows or output
+  lines stays one value, reading never consumes a message (CLI and MCP), an idle `watch` and the read commands
+  write nothing to the mailbox, acknowledgement state and history survive `backup` and a restore, and the HTTP
+  MCP transport refuses a missing or wrong token and any `Origin` before a tool runs.
+
 ## 0.5.0 (2026-12-02)
 
 Upgrade notes: [docs/upgrading.md](docs/upgrading.md#04-to-05). The mailbox format is unchanged.

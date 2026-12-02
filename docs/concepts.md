@@ -176,11 +176,16 @@ queued ──> received ──> running ──> completed
 
 `received` means "I have read it". `running` means "I have started the work". `completed` and `failed` record
 the actual outcome. A plain reply that needs no work still goes received, running, completed to close it.
+`send --reply-to ID --complete` closes the original you are answering as you reply: the reply is stored and the
+original is acknowledged received, running and completed in the same transaction. The reply is a new message,
+which its own recipient acknowledges as usual. If the original is already completed or failed, or has expired
+(running work included), nothing happens at all; `ack` still records how expired running work ended.
 Sending a message, a notice, `watch` or reading the inbox changes no state. Acknowledging never runs anything:
 whether a message's request is authorized is for the owner to say, not the message.
 
-Retries are safe: sending again with the same ID and the same payload returns the stored message, and
-repeating an acknowledgement is harmless. A message ID cannot be reused for different content.
+Retries are safe: sending again with the same ID and the same payload (sender, recipient, reply link, body and
+lifetime) returns the stored message, and repeating an acknowledgement is harmless. A message ID cannot be
+reused for different content.
 
 ## Message lifetime
 
@@ -188,16 +193,18 @@ repeating an acknowledgement is harmless. A message ID cannot be reused for diff
   extend it.
 - An expired message cannot be received or started. Work already running may finish, and a queued or received
   message can still be marked failed.
-- Ordinary commands retire bodies: a completed or failed message's body and acknowledgements 24 hours after its
-  last change, and a never-claimed queued body 24 hours after it expired. Received or running work is kept
-  even when expired. A retired message leaves a small record so its ID cannot be replayed and replies keep
-  their link.
+- Ordinary commands retire bodies: a completed or failed message's body 24 hours after its last change, and a
+  never-claimed queued body 24 hours after it expired. Received or running work is kept even when expired. A
+  retired message leaves a small record so its ID cannot be replayed and replies keep their link. Its
+  acknowledgements are kept too: they hold no body, only who set which state and when.
 
 ## Delivery is pull, not push
 
 Agent Huddle never wakes a chat. A chat sees mail when it reads its inbox, when `watch` returns, or when a host
 hook runs `notices --text` and the host puts that line in front of the model ([hosts.md](hosts.md)). A join
-receipt shows that a seat is held, not that the other chat is listening; only a reply shows that.
+receipt shows that a seat is held, not that the other chat is listening; only a reply shows that. A send says
+the same from the other side: `recipient_seat` is `vacant` when no chat holds the recipient's seat, so the
+message waits for one to join.
 
 ## Design references
 

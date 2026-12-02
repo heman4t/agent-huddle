@@ -88,6 +88,15 @@ class ChannelStore:
         if held is None or held[0] != session:
             raise ProtocolError("channel seat requires its joined --session")
 
+    def seat_holding(self, project, identity):
+        """held or vacant for a channel seat now, not_a_seat for a base agent; never the session.
+
+        A hint for a sender, true when read: a chat can join or leave the next moment.
+        """
+        if self.db.execute("SELECT 1 FROM seats WHERE project=? AND identity=?", (project, identity)).fetchone():
+            return "held"
+        return "not_a_seat" if parse_seat(roster(self.routes, project), identity)[1] is None else "vacant"
+
     def membership(self, project, agent, channel, session, *, leave):
         agents = roster(self.routes, project)
         if agent not in agents:

@@ -65,6 +65,57 @@ class ChannelTests(unittest.TestCase):
                          {"artist-design": False, "builder-design": True, "reviewer-design": False})
         self.assertTrue(all("session" not in r for r in rows))
 
+    def test_send_says_whether_a_session_holds_the_recipient_seat(self):
+        self.join("builder", "design", "builder-session")
+        vacant = self.send("one", "builder-design", "reviewer-design", "--session", "builder-session")
+        self.assertEqual(vacant["recipient_seat"], "vacant")
+        stored = self.cli("show", "--project", "demo", "--agent", "builder-design", "--id", "one")
+        self.assertEqual({k: v for k, v in vacant.items() if k != "recipient_seat"}, stored)  # additive only
+        self.join("reviewer", "design", "reviewer-session")
+        retry = self.send("one", "builder-design", "reviewer-design", "--session", "builder-session")
+        self.assertEqual(retry, {**vacant, "recipient_seat": "held"})  # a retry tells the state now
+        self.join("reviewer", "design", "reviewer-session", cmd="leave")
+        self.assertEqual(self.send("two", "builder-design", "reviewer-design", "--session", "builder-session")
+                         ["recipient_seat"], "vacant")
+        # A base agent has no seat to hold: its mailbox is read without joining.
+        self.assertEqual(self.send("base", "builder", "reviewer")["recipient_seat"], "not_a_seat")
+        self.assertNotIn("reviewer-session", json.dumps(retry))
+
+    def test_send_reads_the_recipient_seat_before_its_write_commits(self):
+        # Output follows committed writes, so nothing after the commit may fail: a read there that finds the store
+        # busy (simulated here) would report an error for a message that was stored.
+        self.join("builder", "design", "builder-session")
+        busy_after_commit = (
+            "import sqlite3, sys\n"
+            "from agent_huddle import channels, cli\n"
+            "real = channels.ChannelStore.seat_holding\n"
+            "def seat_holding(store, *args):\n"
+            "    if not store.db.in_transaction:\n"
+            "        raise sqlite3.OperationalError('database is locked')\n"
+            "    return real(store, *args)\n"
+            "channels.ChannelStore.seat_holding = seat_holding\n"
+            "raise SystemExit(cli.entrypoint())\n")
+        run = subprocess.run([sys.executable, "-B", "-c", busy_after_commit, "--root", str(self.root), "send",
+                              "--project", "demo", "--sender", "builder-design", "--recipient", "reviewer-design",
+                              "--id", "one", "--body", "hello", "--session", "builder-session"],
+                             env={**os.environ, "PYTHONPATH": str(SRC)}, cwd=self.scratch.name,
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["recipient_seat"], "vacant")
+
+    def test_reply_complete_needs_the_recipient_seat_session(self):
+        self.join("builder", "design", "builder-session")
+        self.join("reviewer", "design", "reviewer-session")
+        self.send("ask", "builder-design", "reviewer-design", "--session", "builder-session")
+        for session in ([], ["--session", "builder-session"]):
+            self.send("answer", "reviewer-design", "builder-design", "--reply-to", "ask", "--complete", *session, code=2)
+        ask = self.cli("show", "--project", "demo", "--agent", "builder-design", "--id", "ask")
+        self.assertEqual(ask["state"], "queued")
+        self.send("answer", "reviewer-design", "builder-design", "--reply-to", "ask", "--complete",
+                  "--session", "reviewer-session")
+        ask = self.cli("show", "--project", "demo", "--agent", "builder-design", "--id", "ask")
+        self.assertEqual(ask["state"], "completed")
+
     def test_dynamic_seats_bind_writes_to_session_and_isolate_channels(self):
         self.join("builder", "topic-1", "a")
         self.join("builder", "topic-1", "a")

@@ -117,10 +117,26 @@ completed, with failed allowed from any open state. Acknowledge `received` befor
 again with a new ID. A queued or received message can still be marked failed.
 
 **`duplicate id has different payload`.** A message ID names one message forever. A retry must repeat the same
-sender, recipient, reply link and body byte for byte; anything new needs a new ID.
+sender, recipient, reply link and body byte for byte, and the same `--ttl` (or leave it out both times);
+anything new needs a new ID.
 
 **`message content retired after 24-hour retention`** or **`message retired after retention; ...`.** The body
-was removed after its retention period. The ID stays reserved.
+was removed after its retention period. The ID stays reserved; send new content under a new ID.
+
+**`message finished (completed) and its body was retired ...`** (or `finished (failed)`, or `expired
+unclaimed`). You sent a message under this ID earlier, to the same recipient with the same reply link and
+lifetime. Its body is gone, so the bodies cannot be compared. If this send repeats that message, it was stored
+and ended as the error says: do not send it again under a new ID, unless it expired unclaimed and the work is
+still wanted. If this is new content, send it under a new ID.
+
+**`complete requires a reply-to message`.** `--complete` (MCP `complete: true`) closes the message you answer,
+so it needs `--reply-to ID` (MCP `reply_to`).
+
+**`cannot complete the reply-to message: it is already completed`** (or `already failed`, or `it has expired`).
+The message you answer is closed already, or outlived its lifetime, so nothing was sent. Send the reply without
+`--complete`. For expired work you were running, record how it ended with `ack --state completed` (or
+`failed`). When the error ends `the reply under this id was already stored and is unchanged`, your reply landed
+with an earlier send: do not send it again.
 
 **`body must contain text and be at most 65536 bytes`.** Send long text in parts, or point to a file in the
 project instead of pasting it.

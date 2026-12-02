@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import Counter
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 from .channels import MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting, parse_seat, prompt, roster
@@ -29,6 +29,8 @@ TRANSITIONS = {
 }
 ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 RETENTION_SECONDS = 86400
+# The states a retired message can have, as a retry is told how it ended.
+RETIRED_OUTCOMES = {"completed": "finished (completed)", "failed": "finished (failed)", "queued": "expired unclaimed"}
 
 
 @dataclass(frozen=True)
@@ -146,10 +148,13 @@ class Mailbox(ChannelStore):
             raise
 
     def retire_finished(self, *, project: str | None = None) -> RetentionResult:
-        """Drop content after 24h terminal age; retain routing/ID tombstones.
+        """Drop content after 24h terminal age; retain routing/ID tombstones and the ack history.
 
         Empty body is reserved for retirement: send never accepts an empty
         message. Keeping the row preserves foreign keys and prevents replay.
+        Acknowledgments hold no body, so they stay as the record of who moved
+        the message to which state and when; removed_acknowledgments is always 0
+        and stays in the result for callers that read it.
         A never-claimed queued message is retired 24h after it expired (it can
         no longer be claimed); received/running work is never retired.
         A project limits the pass to that project; None covers the whole store.
@@ -168,17 +173,12 @@ class Mailbox(ChannelStore):
                    WHERE state = 'queued' AND body != '' AND expires_at <= ? {scope}""",
                 (cutoff, *scoped),
             ).fetchall()
-            removed = 0
             for project, message_id in targets:
-                removed += self.db.execute(
-                    "DELETE FROM acknowledgments WHERE project = ? AND message_id = ?",
-                    (project, message_id),
-                ).rowcount
                 self.db.execute(
                     "UPDATE messages SET body = '' WHERE project = ? AND message_id = ?",
                     (project, message_id),
                 )
-            return RetentionResult(len(targets), removed)
+            return RetentionResult(len(targets), 0)
 
     def get(self, project: str, message_id: str) -> Message:
         validate_id(message_id)
@@ -190,7 +190,8 @@ class Mailbox(ChannelStore):
             raise ProtocolError("message not found")
         return Message(*row)
 
-    def send(self, args: argparse.Namespace) -> Message:
+    def send(self, args: argparse.Namespace) -> tuple[Message, str]:
+        """The stored message and its recipient's seat_holding, read in the same write transaction."""
         validate_route(self.routes, args.project, args.sender, args.recipient)
         agents = self.routes[args.project]
         if parse_seat(agents, args.sender)[1] != parse_seat(agents, args.recipient)[1]:
@@ -205,6 +206,9 @@ class Mailbox(ChannelStore):
             raise ProtocolError("sender and recipient must differ")
         if args.reply_to is not None:
             validate_id(args.reply_to)
+        complete = getattr(args, "complete", False)  # Programmatic callers may leave it out.
+        if complete and args.reply_to is None:
+            raise ProtocolError("complete requires a reply-to message")
         with self.transaction():
             self.require_session(args.project, args.sender, args.session)
             row = self.db.execute(
@@ -214,12 +218,24 @@ class Mailbox(ChannelStore):
             if row is not None:
                 existing = Message(*row)
                 if not existing.body:
+                    # A retry of the sender's own message (the body is gone, so all but the body must match) learns
+                    # it landed and how it ended; anything else, new content under a reused ID included, only that
+                    # the ID is taken.
+                    retry = (existing.sender, existing.recipient, existing.reply_to, existing.expires_at) == (
+                        args.sender, args.recipient, args.reply_to, existing.created_at + ttl)
+                    if retry and existing.state in RETIRED_OUTCOMES:
+                        raise ProtocolError(f"message {RETIRED_OUTCOMES[existing.state]} and its body was retired "
+                                            "after 24-hour retention; this id cannot be reused")
                     raise ProtocolError("message retired after retention; id cannot be reused")
-                if (existing.sender, existing.recipient, existing.reply_to, existing.body) != (
-                    args.sender, args.recipient, args.reply_to, args.body
+                # The lifetime is part of the payload. The stored expiry is created_at + ttl computed once,
+                # so the same ttl gives the same float again.
+                if (existing.sender, existing.recipient, existing.reply_to, existing.body, existing.expires_at) != (
+                    args.sender, args.recipient, args.reply_to, args.body, existing.created_at + ttl
                 ):
                     raise ProtocolError("duplicate id has different payload")
-                return existing
+                if complete:
+                    self._complete(existing, time.time(), new=False)
+                return existing, self.seat_holding(args.project, existing.recipient)
             if args.reply_to is not None:
                 original = self.get(args.project, args.reply_to)
                 if (args.sender, args.recipient) != (original.recipient, original.sender):
@@ -229,7 +245,9 @@ class Mailbox(ChannelStore):
                               args.reply_to, args.body, now, now + ttl, "queued", now)
             self.db.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             tuple(asdict(message).values()))
-            return message
+            if complete:  # A refusal rolls the reply back with it: both happen, or neither.
+                self._complete(message, now, new=True)
+            return message, self.seat_holding(args.project, message.recipient)
 
     def inbox(self, project: str, agent: str) -> list[Message]:
         validate_route(self.routes, project, agent)
@@ -283,27 +301,63 @@ class Mailbox(ChannelStore):
         validate_route(self.routes, project, agent)
         with self.transaction():
             self.require_session(project, agent, session)
-            message = self.get(project, message_id)
-            if message.recipient != agent:
-                raise ProtocolError("only recipient may acknowledge")
-            if state == message.state:  # Repeating a state stays harmless, even once retired.
-                return message
-            if not message.body:
-                raise ProtocolError("message retired after retention; cannot acknowledge")
-            if state not in TRANSITIONS[message.state]:
-                raise ProtocolError(f"invalid transition {message.state} -> {state}")
-            if time.time() >= message.expires_at and state in ("received", "running"):
-                raise ProtocolError("expired message cannot be claimed or started")
-            now = time.time()
-            self.db.execute(
-                "UPDATE messages SET state = ?, updated_at = ? WHERE project = ? AND message_id = ?",
-                (state, now, project, message_id),
-            )
-            self.db.execute(
-                "INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?, ?, ?, ?, ?)",
-                (project, message_id, agent, state, now),
-            )
-            return self.get(project, message_id)
+            return self._acknowledge(self.get(project, message_id), agent, state, time.time())
+
+    def _acknowledge(self, message: Message, agent: str, state: str, now: float) -> Message:
+        """One step of the acknowledgement machine, inside the caller's write transaction."""
+        if message.recipient != agent:
+            raise ProtocolError("only recipient may acknowledge")
+        if state == message.state:  # Repeating a state stays harmless, even once retired.
+            return message
+        if not message.body:
+            raise ProtocolError("message retired after retention; cannot acknowledge")
+        if state not in TRANSITIONS[message.state]:
+            raise ProtocolError(f"invalid transition {message.state} -> {state}")
+        if now >= message.expires_at and state in ("received", "running"):
+            raise ProtocolError("expired message cannot be claimed or started")
+        self.db.execute(
+            "UPDATE messages SET state = ?, updated_at = ? WHERE project = ? AND message_id = ?",
+            (state, now, message.project, message.message_id),
+        )
+        self.db.execute(
+            "INSERT INTO acknowledgments(project, message_id, agent, state, at) VALUES (?, ?, ?, ?, ?)",
+            (message.project, message.message_id, agent, state, now),
+        )
+        return replace(message, state=state, updated_at=now)
+
+    def _complete(self, reply: Message, now: float, *, new: bool) -> None:
+        """Step the message a reply answers to completed, as its recipient, inside the reply's transaction.
+
+        Only an open message that has not expired: an expired one's sender stopped waiting, and how expired running
+        work ended is for ack alone to record. A new reply never completes a message twice; a retry of the reply that
+        completed it is harmless.
+        """
+        original = self.get(reply.project, reply.reply_to)
+        problem = None
+        if original.state == "failed" or (new and original.state == "completed"):
+            problem = f"it is already {original.state}"
+        elif original.state != "completed" and now >= original.expires_at:
+            problem = "it has expired"
+        if problem is not None:
+            # A retry's reply was stored by an earlier send: say so, or its sender may send it again under a new ID.
+            stored = "" if new else "; the reply under this id was already stored and is unchanged"
+            raise ProtocolError(f"cannot complete the reply-to message: {problem}{stored}")
+        steps = ("queued", "received", "running", "completed")
+        for state in steps[steps.index(original.state) + 1:]:
+            original = self._acknowledge(original, reply.sender, state, now)
+
+
+# What readable JSON leaves raw that line readers and terminals act on: DEL, the C1 controls (NEL among them)
+# and the Unicode line and paragraph separators. Outside its strings JSON is ASCII, so escaping them changes no value.
+RAW_BREAKS = re.compile("[\x7f-\x9f\u2028\u2029]")
+
+
+def json_line(value, *, readable: bool) -> str:
+    """One line of JSON that no line splitter or terminal can break; readable keeps other non-ASCII text as is.
+
+    A peer body leaves the store only inside this: the CLI's output and the MCP huddle_read result.
+    """
+    return RAW_BREAKS.sub(lambda match: f"\\u{ord(match.group()):04x}", json.dumps(value, ensure_ascii=not readable))
 
 
 def emit(value) -> None:
@@ -313,7 +367,7 @@ def emit(value) -> None:
         readable = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name == "utf-8"
     except LookupError:
         readable = False
-    print(json.dumps(value, ensure_ascii=not readable), flush=True)
+    print(json_line(value, readable=readable), flush=True)
 
 
 def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
@@ -440,6 +494,8 @@ def parser() -> argparse.ArgumentParser:
     body.add_argument("--body-file", help="read the body verbatim as UTF-8 from PATH, or '-' for standard input")
     send.add_argument("--session", help="holding session for a channel seat")
     send.add_argument("--reply-to")
+    send.add_argument("--complete", action="store_true",
+                      help="with --reply-to: also acknowledge that message completed, in the same transaction")
     send.add_argument("--ttl", type=float, help="seconds until the message expires (default and maximum: 86400)")
     for name in ("inbox", "show", "ack", "watch", "notices"):
         sub = commands.add_parser(name)
@@ -595,7 +651,8 @@ def main() -> int:
         elif args.command == "send":
             if args.id is None:  # An explicit empty --id is a validation error, not a fresh id.
                 args.id = str(uuid.uuid4())
-            emit(mailbox.send(args).payload())
+            message, seat = mailbox.send(args)
+            emit({**message.payload(), "recipient_seat": seat})
         elif args.command in ("join", "leave"):
             emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
         elif args.command == "channels":
