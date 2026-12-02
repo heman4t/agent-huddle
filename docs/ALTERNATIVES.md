@@ -120,6 +120,7 @@ Finally, one maintainer writes nearly all of it, and the codebase is huge for wh
 - **[small]** Turn rivals' open security issues into agent-bridge regression tests. No reserved body text changes state (agmsg #514 ctrl:despawn). Sender provenance is bound to the seat (#515). Forged delimiters are rendered inertly (#1087). Reading a body never consumes it (hcom #198). There is no write-per-heartbeat WAL growth (hcom #192). Ack state survives backup and restore (Agent Mail #404). The HTTP MCP rejects a missing token and any Origin header.  
   From: agmsg issues #373/#514/#515/#516/#1087; hcom #192/#198; Agent Mail #404/#405/#418 and its CORS default. Why: Pins the safety contract with tests that fail if it regresses, using failure modes real peers have already hit.  
   Status (0.5.0): not done as a set. Existing tests cover two of these and part of a third: the HTTP MCP refuses a missing token and an Origin header, `watch` never executes a body, and a message `watch` reported and `show` then read is still queued.
+  0.6.0 added checks for each of these cases, including an idle watch leaving the mailbox untouched and acknowledgement history surviving backup and restore. [Release notes](../CHANGELOG.md)
 - **[small]** Send-path hygiene: accept `--body-file PATH` and `--body -` (stdin) as alternatives to `--body`, and refuse bodies that look like flags.  
   From: agmsg send.sh (--body-file, --body -, #1101, argv-length limits). Why: Bodies stop passing through the caller's shell quoting and argv. That avoids quoting accidents and length limits for long handoffs. Today `--body` is required on argv (cli.py line 342).  
   Status (0.4.0): done as `--body-file PATH` and `--body-file -` for standard input. Flag-like bodies are not refused: a body read from a file or standard input never passes through argv.
@@ -133,15 +134,19 @@ Finally, one maintainer writes nearly all of it, and the codebase is huge for wh
 - **[small]** Make `reply` set the original message to completed in the same transaction, unless the caller passes an explicit terminal state.  
   From: ACC (reply and acknowledge are atomic). Why: Removes a common forgotten second step and keeps thread state consistent.  
   Status (0.5.0): not done.
+  In 0.6.0 the recipient can opt into atomic completion with `send --reply-to ID --complete` or MCP `huddle_send` with `reply_to` and `complete: true`. An identical retry uses the same reply ID and completes the original only once. [Send](commands.md#agent-huddle-send)
 - **[small]** Show the sender whether a message is stored but undelivered: the recipient seat is vacant, the message is still queued after N minutes, or it expired unread. Report this in send results and in the channels and inbox views.  
   From: agmsg down-notice records; Agent Mail receipts (persisted/signaled/acknowledged); ACC attention rule recipient_unavailable. Why: A sender can tell 'nobody is there' from 'not yet picked up', so silent expiry stops looking like success.  
   Status (0.5.0): not done.
+  In 0.6.0 `send` and `huddle_send` report the recipient’s seat at send time as `held`, `vacant` or `not_a_seat`. A vacant seat can receive the queued message once a chat joins it. [Send](commands.md#agent-huddle-send)
 - **[small]** Fence peer bodies on every path that renders text to a model, not only JSON: CHANNEL.md, prompt output and any future hook output. Escape code fences, control characters, NEL/U+2028/U+2029 and frame labels, label the content as untrusted and attributed, and add forged-frame tests.  
   From: ACC peer-text.mjs and its forged-frame tests; agmsg #516/#1087 as the counter-example. Why: Keeps 'bodies are data' true once text-rendering paths such as hooks exist.  
   Status (0.5.0): not done. The 0.5.0 notice hook recipes print no body at all.
+  In 0.6.0 message bodies reach CLI and MCP readers as escaped JSON. The text notices carry no body. Tests exercise forged frame and line delimiters. [Security](security.md)
 - **[medium]** Add message kinds with built-in obligations: note (none), question or request (reply required), decision or handoff (ack required). Plain `ack completed` refuses a reply-required message. Add sender-side `withdraw`, which moves a pending request to a withdrawn terminal state.  
   From: ACC message kinds, attention rules and withdraw. Why: Turns implicit etiquette into checked state, and lets a sender cancel stale asks cleanly.  
   Status (0.5.0): not done.
+  0.6.0 ships `note`, `request` and `handoff`. Completing a request requires a reply. A sender can withdraw a queued or received message unless it is a reply that completed another message. [Message kinds](concepts.md#message-kinds) · [Withdraw](commands.md#agent-huddle-withdraw)
 - **[medium]** Structured handoff on `leave`: status (complete, partial or blocked), what is done, what remains, blockers and verification. Store it on the seat so the next holder reads it at join.  
   From: ACC `acc finish`. Why: Long-lived chats that compact, or hand a seat to a new chat, keep continuity without retyping context.  
   Status (0.5.0): not done.
@@ -160,6 +165,7 @@ Finally, one maintainer writes nearly all of it, and the codebase is huge for wh
 - **[medium]** An opt-in, off-by-default wake through Claude Code's documented cross-session messaging socket that carries only fixed text and the message ID, never peer bytes.  
   From: ACC fixed-text Claude Code wake; Claude Code first-party cross-session messaging. Why: Wakes an idle Claude chat in near real time. It is allowed only if the owner rules that a vendor-documented channel is not 'hidden IPC'.  
   Status (0.5.0): not done. The question it depended on was decided on 2026-12-02; see the open questions.
+  0.6.0 ships the opt-in Claude Code socket notice. Its fixed text names only the recipient and channel. The sender’s message ID and body stay out of the notice. Whether the notice starts an idle Claude Desktop turn remains unverified. [Claude Code](hosts/claude-code.md#what-still-asks)
 
 ## Open questions for the owner
 

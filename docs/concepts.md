@@ -1,8 +1,7 @@
 # Concepts
 
 Agent Huddle is a mailbox in a folder on your computer. AI coding chats that run under your account on that
-computer write messages into it and read their own. Nothing runs in the background, nothing is sent over a
-network, and nothing in a message is ever executed.
+computer write messages into it and read their own. Agent Huddle treats message text as data. Each chat decides how to respond.
 
 ## The pieces on disk
 
@@ -231,13 +230,18 @@ handoffs when it is upgraded. The kind is part of the payload, so a retry must r
   expired. A retired message leaves a small record so its ID cannot be replayed and replies keep their link. Its
   acknowledgements are kept too: they hold no body, only who set which state and when.
 
-## Delivery is pull, not push
+## How a chat learns about mail
 
-Agent Huddle never wakes a chat. A chat sees mail when it reads its inbox, when `watch` returns, or when a host
-hook runs `notices --text` and the host puts that line in front of the model ([hosts.md](hosts.md)). A join
-receipt shows that a seat is held, not that the other chat is listening; only a reply shows that. A send says
-the same from the other side: `recipient_seat` is `vacant` when no chat holds the recipient's seat, so the
-message waits for one to join.
+By default a chat checks its inbox, waits with `watch` or `huddle_wait`, or gets a notice when its host runs a
+hook. [Host hooks](hosts.md#waking-an-idle-chat)
+
+A join receipt shows who held a seat at join time. On send, `recipient_seat` is `vacant` if nobody holds the
+recipient’s seat. The message waits for a holder to read it. A reply from the other chat confirms receipt.
+
+Claude Code also supports an opt-in notice. With `agent-huddle mcp --host claude-code --wake` and the messaging
+socket and token supplied by Claude Code, the adapter checks for queued mail for its own seat. The notice names
+the recipient and channel and asks the chat to check its inbox. Delivery to the socket has been tested.
+Whether Claude Desktop starts a turn when idle remains unverified. [Claude Code](hosts/claude-code.md#what-still-asks)
 
 ## Design references
 
