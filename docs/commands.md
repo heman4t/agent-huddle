@@ -437,6 +437,9 @@ the chat's own inbox socket. This is opt-in. It requires both `CLAUDE_CODE_MESSA
 ```text
 agent-huddle serve [--bind ADDRESS] [--port PORT]
 agent-huddle --root MAILBOX serve [--bind ADDRESS] [--port PORT]
+agent-huddle [--root MAILBOX] serve --install [--bind ADDRESS] [--port PORT] [--yes]
+agent-huddle [--root MAILBOX] serve --uninstall [--yes]
+agent-huddle [--root MAILBOX] serve --rotate-cert [--yes]
 ```
 
 Run the foreground HTTPS hub for a bound checkout or an explicitly named private mailbox.
@@ -446,6 +449,11 @@ The first JSON line reports the advertised endpoint once all listeners are ready
 128 simultaneous connections overall and 16 per source IP. Across accepted connections on all listeners,
 a paired machine can have 16 authenticated requests in flight. A request over this limit receives HTTP 429.
 Press Ctrl+C to stop.
+
+Use `--install` on macOS (launchd LaunchAgent) or Linux (systemd `--user` unit) to preview a user login
+service unit without writing anything, and add `--yes` to write the unit inside your user unit directory and
+activate it. Use `--uninstall` (preview first, `--yes` to apply) to remove only the exact unit Agent Huddle
+wrote. `--rotate-cert` plans or applies explicit hub certificate rotation with `--yes`.
 
 The hub keeps its certificate and private key in `hub/cert.pem` and `hub/key.pem` under the mailbox root.
 It saves a changed address or port in `hub/listen.json` after binding succeeds. The next start and the next

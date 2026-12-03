@@ -32,8 +32,14 @@ def add_commands(commands):
     serve = commands.add_parser("serve", help="run the foreground TLS pairing endpoint")
     serve.add_argument("--bind", metavar="ADDRESS", help="numeric loopback, LAN or private overlay address")
     serve.add_argument("--port", type=int, help="listen port (initial default: 8770)")
-    serve.add_argument("--rotate-cert", action="store_true", help="preview replacing this stopped hub's TLS identity")
-    serve.add_argument("--yes", action="store_true", help="apply the requested owner operation")
+    serve_action = serve.add_mutually_exclusive_group()
+    serve_action.add_argument("--install", action="store_true",
+                              help="plan or install a user login service for this hub")
+    serve_action.add_argument("--uninstall", action="store_true",
+                              help="plan or remove the installed user login service")
+    serve_action.add_argument("--rotate-cert", action="store_true",
+                              help="plan or rotate the hub TLS certificate")
+    serve.add_argument("--yes", action="store_true", help="apply serve --install, --uninstall or --rotate-cert")
     remote = commands.add_parser("remote", help="manage machine pairing on the local hub",
                                  epilog="To watch a remote chat seat, call huddle_wait in its joined host chat.")
     actions = remote.add_subparsers(dest="action", required=True)
@@ -272,8 +278,13 @@ def run(args):
                 raise ValueError("certificate rotation uses the existing hub identity; omit --bind and --port")
             emit(rotate_certificate(root, yes=args.yes))
             return 0
+        if args.install or args.uninstall:
+            from . import service
+            action = "install" if args.install else "uninstall"
+            emit(service.manage_service(root, hub, action=action, bind=args.bind, port=args.port, yes=args.yes))
+            return 0
         if args.yes:
-            raise ValueError("name the owner operation to apply with --yes")
+            raise ValueError("--yes applies only to serve --install, --uninstall or --rotate-cert")
         _serve(args, hub, store)
     else:
         agents = roster(routes, project)
