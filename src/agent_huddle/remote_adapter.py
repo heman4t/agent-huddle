@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 import threading
 
@@ -77,10 +78,49 @@ class RemoteProject:
         return {"project": self.project, "role": self.role, "default_channel": self.channels["default_channel"],
                 "joined": self.joined, "channels": listing, "notice": NOTICE}
 
+    def _ambiguity(self, best):
+        """Return a local-style choose_channel payload when a 409 came from tied routes or ambiguous waiting channels."""
+        if len(best) == 1 or (not best and self.channels["default_channel"] is not None):
+            return None
+        rows = remote.remote_channels(self.hub_id, role=self.role, home=self.home,
+                                      expected_project=self.project)["channels"]
+        if len(best) > 1:
+            tied = list(best)
+            seats = [row for row in rows if row["channel"] in tied]
+            candidates = [row for row in _candidates(self.brief, tied, seats) if row["channel"] in tied]
+            if not candidates:
+                return None
+            problem = ("several equally specific brief routes cover this location: " + json.dumps(tied)
+                       + "; select --channel explicitly")
+        else:
+            choices = [row["channel"] for row in rows if not row["held"]]
+            if len(choices) == 1:
+                return None
+            if not choices:
+                occupied = [row["channel"] for row in rows if row["held"]]
+                problem = ("no vacant channel found for this role; occupied channels: "
+                           + json.dumps(occupied) + "; obtain an assigned --channel")
+            else:
+                problem = "multiple vacant channels: " + json.dumps(choices) + "; select --channel explicitly"
+            candidates = _candidates(self.brief, [], rows)
+            if not candidates and len(choices) > 1:
+                candidates = [{**row, "purpose": None, "path_match": False} for row in rows]
+            if not candidates:
+                return None
+        return {"status": "choose_channel", "problem": problem, "candidates": candidates, "notice": NOTICE,
+                "next": "Ask the owner which channel to join, then call huddle_join with it."}
+
     def join(self, key, channel, attachment):
         best = dict(most_specific(self.routes))
-        reply = remote.remote_join(self.hub_id, home=self.home, expected_project=self.project, key=key.key,
-                                   role=self.role, channel=channel, routes=list(best), attachment=attachment)
+        try:
+            reply = remote.remote_join(self.hub_id, home=self.home, expected_project=self.project, key=key.key,
+                                       role=self.role, channel=channel, routes=list(best), attachment=attachment)
+        except ValueError as error:
+            if channel is None and "(HTTP 409)" in str(error):
+                choice = self._ambiguity(best)
+                if choice is not None:
+                    return None, choice
+            raise
         seat = RemoteSeat(self.hub_id, self.project, self.role, reply["channel"], reply["identity"],
                           self.roles, key.key, self.home, attachment)
         receipt = {k: v for k, v in reply.items() if k != "agent"}

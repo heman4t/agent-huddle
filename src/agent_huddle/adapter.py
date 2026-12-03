@@ -415,6 +415,8 @@ class Adapter:
                 if chat.attachment is None:
                     chat.attachment = secrets.token_hex(16)
                 seat, result = project.join(key, given["channel"], chat.attachment)
+                if seat is None:
+                    return result
                 with self._lock:
                     if self._closing.is_set():
                         threading.Thread(target=seat.idle, daemon=True).start()
