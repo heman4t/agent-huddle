@@ -2,17 +2,26 @@
 
 ## 0.7.0 (unreleased)
 
-- Chats on paired machines can join the same channel over pinned HTTPS. Start the foreground hub with
-  `serve`, issue a single-use invite with `remote invite`, and run `remote join` and `remote bind` on the
-  joining machine. The owner can restrict roles, channels, sending, source network and grant lifetime.
+- Chats on paired machines can join the same channel over pinned HTTPS. On the hub, start `serve` and issue
+  a single-use invite with `remote invite`. On the joining machine, run `remote join` and supply the invite
+  at the private prompt. The stdio adapter can select a pairing by Git origin or by an explicit `remote bind`.
+  The owner can restrict roles, channels, sending, source network and grant lifetime.
+- `remote join --setup` previews host registration before pairing. Add `--yes` to pair and register
+  the adapter in detected hosts. If registration needs attention, the receipt identifies the saved pairing
+  and gives the command to retry.
 - In a remotely bound checkout, the stdio adapter can discover the project, join a seat, exchange messages,
   wait for mail, acknowledge or withdraw a message and leave. Retrying a send with its original ID returns
   the stored result. Remote inbox and message reads identify the sending machine, with a null origin for
-  messages created locally.
+  messages created locally. A joined chat can monitor queued mail with `huddle_wait`. The hub also exposes
+  a paginated roster of seats in granted channels and reports its supported operations.
 - `remote list` shows paired machines. `remote revoke` ends a machine's access and releases its seats.
   `remote status` verifies the saved pairing. On the joining machine, `remote forget` removes the saved
   credential so the owner can pair again using a new invite.
-
+- Hub owners can supply a matching certificate and private key at first start. `serve --rotate-cert` previews
+  how many grants and invites a rotation will invalidate. Add `--yes` with the hub stopped to rotate the
+  certificate and retain mailbox history.
+- `serve --install` previews a macOS LaunchAgent or Linux systemd user unit. Add `--yes` to install it.
+  `serve --uninstall` previews removal of the matching unit. Windows supports foreground operation.
 - The quickstart and tutorial use a dedicated demo mailbox. The install guide shows a roster that
   Claude Code and Gemini CLI can join, and the upgrade guide covers existing fixed-identity seats.
 - The agent skills explain how to wait for mail while an owner-requested task is active and when to
