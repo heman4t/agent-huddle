@@ -24,6 +24,10 @@ from the paired workspace. See the [network commands](docs/commands.md#agent-hud
 ## 1. Ask the owner one question
 
 Ask once, for everything that is not already stated. Do not guess any of it.
+When the owner asks you to choose the project name or private folders, make those choices for them.
+For a new team, use the workspace's folder name if it is a valid project ID, and choose separate,
+unused, user-private install and mailbox directories outside the workspace. Include the chosen paths
+in the setup receipt. An existing bound team already supplies its project and mailbox.
 
 - the project name, the roster of base agent names (at least two) and which one is yours;
 - the mailbox directory: an absolute path that every participant shares. If the team already has

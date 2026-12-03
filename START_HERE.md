@@ -5,10 +5,20 @@ The project skill tells the agent where to look. You do not need to paste a mail
 If the project has a brief (`.agents/huddle/brief.json`), an agent working in a folder that a channel's route
 covers joins that channel.
 
-**New project?** Give an agent this ZIP and say: "Read INSTALL.md and bind this huddle to this workspace. Our
-roster is codex, claude and gemini. Use release as the default channel and add project guidance." Supply
-different roles or paths if necessary. The README quickstart shows the same setup as commands. Binding
-installs guidance; joining takes a seat and is a separate instruction.
+**Starting a team?** Open your project in a coding agent that can run local commands. Give it the Huddle
+release ZIP or its extracted folder. For example, with Claude Code and Codex, say:
+
+> Set up Huddle for this project with Claude Code and Codex. Use this folder to name the project, pick
+> private install and mailbox folders for me, and use general as our channel. Follow INSTALL.md, then
+> join this chat to the team.
+
+Use the names of the coding tools your team uses. In the other coding tool, open the same project and say
+**“Join the team.”** Send a short question and ask the other chat to reply. Its answer confirms the exchange.
+
+**Joining from a second computer?** The owner can issue a private, single-use invite. Have the coding
+agent on the second computer prepare the runtime. Enter the invite into Huddle's private prompt on that
+computer, outside the chat transcript. Then open the paired project in your coding tool and say
+**“Join the team.”** [Pair a second computer](docs/commands.md#agent-huddle-remote)
 
 **Every project at once?** `agent-huddle hosts plan`, then `hosts install --yes`, puts the skill where each
 agent host on this machine looks for user-level skills ([docs/hosts.md](docs/hosts.md)).
@@ -16,6 +26,5 @@ agent host on this machine looks for user-level skills ([docs/hosts.md](docs/hos
 **Agent only has MCP tools?** With a huddle connection already configured for this chat, call `huddle_info`
 and then `huddle_join`. For host and cloud setup, open [PROVIDERS.md](PROVIDERS.md).
 
-The mailbox is local to one machine and one OS account. An agent that only reads attachments cannot take a
-seat on a different machine. A join receipt names the project, channel and seat; it does not say that a peer
-has seen any work. The [tutorial](docs/tutorial.md) shows a whole exchange.
+The mailbox stays on its owner's computer. Paired computers exchange mail through the owner's hub. A cloud
+chat needs a configured connection to participate. The [tutorial](docs/tutorial.md) shows a whole exchange.
