@@ -62,11 +62,12 @@ class RemoteAdapterTests(unittest.TestCase):
     def hub_cli(self, *args):
         return self.cli(self.owner, "--root", str(self.root), *args)
 
-    def pair(self, host, *, no_send=False):
+    def pair(self, host, *, no_send=False, channels="work"):
         home = self.top / host
         work = home / "checkout"
         work.mkdir(parents=True)
-        invite = self.hub_cli("remote", "invite", "--project", "demo", "--name", host, "--channels", "work",
+        invite = self.hub_cli("remote", "invite", "--project", "demo", "--name", host,
+                              *(("--channels", channels) if channels is not None else ()),
                               "--full-pin", *(["--no-send"] if no_send else []))
         paired = self.cli(home, "remote", "join", "--code-stdin", line=invite["join_line"] + "\n")
         binding = self.cli(home, "remote", "bind", paired["hub_id"], "--workspace", str(work))
@@ -170,3 +171,69 @@ class RemoteAdapterTests(unittest.TestCase):
             self.assertTrue(revoked["revoked"])
             self.assertEqual(waiting.result(timeout=5)[0], "error")
         self.assertEqual(reader.proc.call("huddle_inbox", {}, reader.meta)[0], "error")
+
+    def test_ambiguous_remote_join_returns_choose_channel_and_held_seat_resumes_first(self):
+        # 1. Tied brief routes return structured choose_channel without claiming a seat, then held seat resumes first
+        peer = self.pair("codex", channels="api,web")
+        brief_dir = peer.work / ".agents" / "huddle"
+        brief_dir.mkdir(parents=True)
+        brief = {
+            "version": 1,
+            "purpose": "Ambiguous routes fixture.",
+            "channels": [
+                {"name": "api", "purpose": "API work.", "paths": ["src/**"]},
+                {"name": "web", "purpose": "Web work.", "paths": ["src/**"]},
+            ],
+        }
+        (brief_dir / "brief.json").write_text(json.dumps(brief), encoding="utf-8")
+        sub = peer.work / "src"
+        sub.mkdir()
+        proc = _AdapterProcess(self, peer.host, sub, peer.env)
+        self.addCleanup(self.check_privacy, proc, peer)
+
+        stop = proc.call("huddle_join", {}, peer.meta)
+        self.assertIsInstance(stop, dict)
+        self.assertEqual(stop["status"], "choose_channel")
+        self.assertEqual([(c["channel"], c["purpose"], c["held"], c["path_match"]) for c in stop["candidates"]],
+                         [("api", "API work.", False, True), ("web", "Web work.", False, True)])
+        self.assertIn("owner", stop["next"])
+        self.assertEqual([row for row in self.hub_cli("channels", "--project", "demo") if row["held"]], [])
+
+        # Explicit choice claims the seat; restarting the adapter resumes it despite the still-tied routes
+        joined = proc.call("huddle_join", {"channel": "api"}, peer.meta)
+        self.assertEqual((joined["status"], joined["selection"], joined["identity"]),
+                         ("joined", "explicit", "codex-api"))
+        proc.stop()
+
+        restarted = _AdapterProcess(self, peer.host, sub, peer.env)
+        self.addCleanup(self.check_privacy, restarted, peer)
+        resumed = restarted.call("huddle_join", {}, peer.meta)
+        self.assertEqual((resumed["status"], resumed["selection"], resumed["identity"]),
+                         ("already_joined", "existing", "codex-api"))
+
+        # 2. Multiple vacant waiting channels (no brief, no default) return choose_channel and resume after restart
+        waiting = self.pair("claude-code", channels="alpha,beta")
+        # Create two live waiting channels on the hub where claude-code is vacant
+        self.hub_cli("join", "--project", "demo", "--agent", "codex", "--channel", "alpha", "--session", "hub-a")
+        self.hub_cli("join", "--project", "demo", "--agent", "codex", "--channel", "beta", "--session", "hub-b")
+        self.start(waiting)
+        stop_wait = self.call(waiting, "join")
+        self.assertEqual(stop_wait["status"], "choose_channel")
+        self.assertEqual([c["channel"] for c in stop_wait["candidates"]], ["alpha", "beta"])
+        self.assertIn("multiple vacant channels", stop_wait["problem"])
+        self.assertIn("owner", stop_wait["next"])
+
+        chosen = self.call(waiting, "join", channel="beta")
+        self.assertEqual((chosen["status"], chosen["identity"]), ("joined", "claude-code-beta"))
+        waiting.proc.stop()
+
+        waiting_again = _AdapterProcess(self, waiting.host, waiting.work, waiting.env)
+        self.addCleanup(self.check_privacy, waiting_again, waiting)
+        resumed_wait = waiting_again.call("huddle_join", {}, waiting.meta)
+        self.assertEqual((resumed_wait["status"], resumed_wait["selection"], resumed_wait["identity"]),
+                         ("already_joined", "existing", "claude-code-beta"))
+
+        # 3. Explicit conflict on a held seat stays an MCP tool error (never turned into choose_channel)
+        rival_meta = {"threadId": "fixture-rival-codex-thread"}
+        conflict = restarted.call("huddle_join", {"channel": "api"}, rival_meta)
+        self.assertEqual(conflict[0], "error")
