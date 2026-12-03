@@ -15,6 +15,7 @@ import threading
 
 from . import __version__, pairing, tlspin
 from .grants import CREDENTIAL
+from .netlease import lease_v1, valid_attachment
 from .netapi import MAX_FRAME, V1_OPERATIONS, PairRateLimiter, WireError, _json_request, pair_v1
 from .netmail import mail_v1, wait_v1
 from .netseats import channels_v1, join_v1
@@ -195,17 +196,24 @@ class _Request(BaseHTTPRequestHandler):
     def _machine_operation(self, credential):
         body = self._read_body()
         peer = self.client_address[0]
+        attachments = self.headers.get_all("X-Huddle-Attachment", [])
+        if len(attachments) > 1 or attachments and not valid_attachment(attachments[0]):
+            raise WireError(400, "invalid attachment header")
+        attachment = attachments[0] if attachments else None
         if self.path == "/v1/join":
-            return join_v1(body, credential=credential, peer_ip=peer, store=self.server.store)
+            return join_v1(body, credential=credential, peer_ip=peer, store=self.server.store, attachment=attachment)
         if self.path != "/v1/hello":
             keys = self.headers.get_all("X-Huddle-Seat-Key", [])
             if len(keys) > 1:
                 raise WireError(403, "one chat seat key is required")
-            auth = dict(key=keys[0] if keys else None, credential=credential, peer_ip=peer, store=self.server.store)
+            auth = dict(key=keys[0] if keys else None, credential=credential, peer_ip=peer, store=self.server.store,
+                        attachment=attachment)
             if self.path == "/v1/channels":
                 return channels_v1(body, **auth)
             if self.path == "/v1/wait":
                 return wait_v1(body, pause=self._wait_peer, **auth)
+            if self.path == "/v1/lease":
+                return lease_v1(body, **auth)
             return mail_v1(self.path[4:], body, **auth)
         principal = self.server.store.authenticate(credential, peer_ip=peer)
         if _json_request(body) != {}:

@@ -1,0 +1,90 @@
+"""Connect one stdio chat to its pinned hub. The local brief never supplies an address or credential."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import threading
+
+from . import remote
+from .channels import channel_seats
+from .foundation import NOTICE, foundation, most_specific, routed
+from .netlease import remote_lease
+from .team import _candidates, _role
+
+
+@dataclass
+class RemoteSeat:
+    hub_id: str
+    project: str
+    role: str
+    channel: str
+    identity: str
+    roles: tuple[str, ...]
+    session: str = field(repr=False)
+    home: Path | None = field(repr=False)
+    attachment: str = field(repr=False)
+    stopped: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
+
+    def options(self):
+        return dict(home=self.home, expected_project=self.project, key=self.session, attachment=self.attachment)
+
+    def heartbeat(self, interval):
+        while not self.stopped.wait(interval):
+            try:
+                remote_lease(self.hub_id, **self.options(), agent=self.identity, active=True)
+            except (ValueError, OSError):
+                continue  # A restored network can renew this generation if the hub still recognizes it.
+
+    def idle(self):
+        self.stopped.set()
+        try:
+            remote_lease(self.hub_id, **self.options(), agent=self.identity, active=False)
+        except (ValueError, OSError):
+            pass  # An unreachable hub reclaims the last successful heartbeat after its lease expires.
+
+    def send(self, given):
+        fields = given.copy()
+        recipient = channel_seats(self.roles, self.channel).get(fields.pop("recipient_role"))
+        if recipient is None:
+            raise ValueError("unknown recipient role for this channel")
+        receipt = remote.remote_send(self.hub_id, **self.options(), sender=self.identity, recipient=recipient, **fields)
+        return {k: receipt[k] for k in ("message_id", "state", "kind", "recipient", "recipient_seat")}
+
+
+class RemoteProject:
+    """Public grant and roster for this call, verified against the hub pinned to this checkout."""
+
+    def __init__(self, place, host, home, seat=None):
+        self.hub_id, self.project = place["remote_hub_id"], place["project"]
+        self.home = home
+        options = dict(home=home, expected_project=self.project)
+        grant = remote.remote_status(self.hub_id, **options)["grant"]
+        self.role = _role(grant, grant["roles"], host)
+        self.channels = remote.remote_channels(self.hub_id, role=self.role, key=seat.session if seat else None,
+                                              attachment=seat.attachment if seat else None, **options)
+        self.joined = self.channels.get("joined")
+        self.roles = tuple(self.channels["roles"])
+        directory = Path(place["brief_directory"])
+        self.brief = foundation(directory, self.roles, grant["channels"])
+        self.routes = routed(self.brief, directory, Path(place["workspace"]))
+        self.send_enabled = grant["send_allowed"]
+
+    def listing(self):
+        matched = [name for name, _ in self.routes]
+        rows = self.channels["channels"]
+        listing = _candidates(self.brief, matched, rows) or [
+            {**row, "purpose": None, "path_match": False} for row in rows]
+        return {"project": self.project, "role": self.role, "default_channel": self.channels["default_channel"],
+                "joined": self.joined, "channels": listing, "notice": NOTICE}
+
+    def join(self, key, channel, attachment):
+        best = dict(most_specific(self.routes))
+        reply = remote.remote_join(self.hub_id, home=self.home, expected_project=self.project, key=key.key,
+                                   role=self.role, channel=channel, routes=list(best), attachment=attachment)
+        seat = RemoteSeat(self.hub_id, self.project, self.role, reply["channel"], reply["identity"],
+                          self.roles, key.key, self.home, attachment)
+        receipt = {k: v for k, v in reply.items() if k != "agent"}
+        receipt.update(role=self.role, identity_source=key.source, identity_claimed=True,
+                       peer_connection_verified=False, foundation=self.brief,
+                       route_path=best.get(seat.channel) if reply["selection"] == "route" else None)
+        return seat, receipt

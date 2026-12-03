@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import json
 import time
 
-from . import netaudit
+from . import netaudit, netlease
 from .channels import ProtocolError, parse_seat
 from .cli import ID_PATTERN, load_configuration
 from .mailbox_ops import LISTED, _ExistingMailbox, inbox_page, recipient_message, tool_text
@@ -25,7 +25,7 @@ class _Seat:
     channel: str
 
 
-def _held_seat(db, grant, routes, key):
+def _held_seat(db, grant, routes, key, attachment=None):
     if not isinstance(key, str) or not _CHAT_KEY.fullmatch(key):
         raise WireError(403, "a held chat seat is required")
     project, machine = grant["project"], grant["machine_id"]
@@ -42,6 +42,7 @@ def _held_seat(db, grant, routes, key):
     if (role != row[1] or role not in grant["roles"] or channel is None
             or grant["channels"] is not None and channel not in grant["channels"]):
         raise WireError(403, "seat outside the current machine grant")
+    netlease.require_attachment(db, project, row[0], attachment)
     return _Seat(project, row[0], session, channel)
 
 
@@ -105,7 +106,7 @@ def _seat_fields(raw, required, seat):
     return fields
 
 
-def _change(operation, raw, box, seat, grant, key, credential):
+def _change(operation, raw, box, seat, grant, private):
     if operation == "leave":
         _seat_fields(raw, {"agent"}, seat)
         role = parse_seat(box.routes[seat.project], seat.identity)[0]
@@ -113,7 +114,7 @@ def _change(operation, raw, box, seat, grant, key, credential):
         return {"project": seat.project, "identity": seat.identity, "channel": seat.channel, "status": "left"}
     fields = _seat_fields(raw, {"agent", "id"}, seat)
     ident = fields["id"]
-    if key in ident or credential in ident:
+    if any(value in ident for value in private):
         raise WireError(400, "message id contains a private authentication value")
     try:
         if not grant["send_allowed"]:
@@ -127,9 +128,9 @@ def _change(operation, raw, box, seat, grant, key, credential):
     return {"message_id": message.message_id, "state": message.state}
 
 
-def _public(result, key, credential):
+def _public(result, private):
     visible = json.dumps(result)
-    if key in visible or credential in visible:
+    if any(value in visible for value in private):
         raise WireError(403, "mail contains a private authentication value")
     return result
 
@@ -147,11 +148,12 @@ def _queued(db, seat):
     return {"messages": messages, "has_more": len(rows) > 20, "timed_out": not rows}
 
 
-def wait_v1(raw, *, key, credential, peer_ip, store, pause=time.sleep):
+def wait_v1(raw, *, key, credential, peer_ip, store, pause=time.sleep, attachment=None):
     """Release the database between polls. A concurrent local writer or revoker needs no notification socket."""
     started = time.monotonic()
     with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
-        seat = _held_seat(db, grant, load_configuration(store.path.parent), key)
+        seat = _held_seat(db, grant, load_configuration(store.path.parent), key, attachment)
+        private = (key, credential) if attachment is None else (key, credential, attachment)
         fields = _seat_fields(raw, {"agent", "seconds"}, seat)
         seconds = fields["seconds"]
         if type(seconds) not in (int, float) or not 0 < seconds <= 45:
@@ -160,32 +162,33 @@ def wait_v1(raw, *, key, credential, peer_ip, store, pause=time.sleep):
         _renew(db, seat)
         result = _queued(db, seat)
         if result["messages"]:
-            return _public(result, key, credential)
+            return _public(result, private)
     while True:
         pause(max(0, min(0.1, deadline - time.monotonic())))
         with grant_snapshot(store, credential, peer_ip) as (db, grant):
-            active = _held_seat(db, grant, load_configuration(store.path.parent), key)
+            active = _held_seat(db, grant, load_configuration(store.path.parent), key, attachment)
             if active != seat:
                 raise WireError(403, "a held chat seat is required")
             if time.monotonic() < deadline and not _queued(db, seat)["messages"]:
                 continue
         # Serialize the final notice and authorization with revoke, including on a WAL mailbox.
         with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
-            active = _held_seat(db, grant, load_configuration(store.path.parent), key)
+            active = _held_seat(db, grant, load_configuration(store.path.parent), key, attachment)
             if active != seat:
                 raise WireError(403, "a held chat seat is required")
             result = _queued(db, seat)
             if result["messages"] or time.monotonic() >= deadline:
-                return _public(result, key, credential)
+                return _public(result, private)
 
 
-def mail_v1(operation, raw, *, key, credential, peer_ip, store):
+def mail_v1(operation, raw, *, key, credential, peer_ip, store, attachment=None):
     """Recheck machine, grant and current seat together with the mail operation and its provenance."""
     if operation not in ("send", "inbox", "show", "ack", "withdraw", "leave"):
         raise WireError(404, "unknown operation")
     with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
         routes = load_configuration(store.path.parent)
-        seat = _held_seat(db, grant, routes, key)
+        seat = _held_seat(db, grant, routes, key, attachment)
+        private = (key, credential) if attachment is None else (key, credential, attachment)
         machine = grant["machine_id"]
         box = _ExistingMailbox(db, routes)
         if operation == "send":
@@ -194,7 +197,7 @@ def mail_v1(operation, raw, *, key, credential, peer_ip, store):
             fields = _send_fields(raw)
             if fields["sender"] != seat.identity:
                 raise WireError(403, "send requires the bound channel seat")
-            if any(key in value or credential in value for value in fields.values() if isinstance(value, str)):
+            if any(secret in value for value in fields.values() if isinstance(value, str) for secret in private):
                 raise WireError(400, "message fields contain a private authentication value")
             box.retire_finished(project=seat.project)
             netaudit.prepare_send(db, project=seat.project, message_id=fields["id"], machine_id=machine)
@@ -206,7 +209,7 @@ def mail_v1(operation, raw, *, key, credential, peer_ip, store):
             try:
                 result = _ack(raw, box, seat)
             except WireError as error:
-                if key in str(error) or credential in str(error):
+                if any(secret in str(error) for secret in private):
                     raise WireError(400, "message id contains a private authentication value") from None
                 raise
         elif operation in ("inbox", "show"):
@@ -214,8 +217,8 @@ def mail_v1(operation, raw, *, key, credential, peer_ip, store):
         else:
             if operation == "withdraw":
                 box.retire_finished(project=seat.project)
-            result = _change(operation, raw, box, seat, grant, key, credential)
-        _public(result, key, credential)
+            result = _change(operation, raw, box, seat, grant, private)
+        _public(result, private)
         if operation != "leave":
             _renew(db, seat)
     if operation == "send":

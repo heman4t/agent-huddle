@@ -6,6 +6,7 @@ import json
 import re
 import time
 
+from . import netlease
 from .channels import CHANNEL, ProtocolError
 from .cli import ID_PATTERN, load_configuration
 from .diagnostics import _schema
@@ -26,8 +27,10 @@ def grant_snapshot(store, credential, peer_ip):
         yield db, store._principal(db, "net", *identity)
 
 
-def channels_v1(raw, *, key, credential, peer_ip, store):
+def channels_v1(raw, *, key, credential, peer_ip, store, attachment=None):
     with grant_snapshot(store, credential, peer_ip) as (db, grant):
+        if attachment is not None and not netlease.valid_attachment(attachment):
+            raise WireError(400, "invalid attachment")
         fields = _json_request(raw)
         if (not isinstance(fields, dict) or fields.keys() != {"role"} or not isinstance(fields["role"], str)
                 or not ID_PATTERN.fullmatch(fields["role"])):
@@ -57,9 +60,10 @@ def channels_v1(raw, *, key, credential, peer_ip, store):
                     WHERE s.project=? AND s.session=? AND r.machine_id=? AND r.role=?""",
                                  (project, f"r.{machine}.{key}", machine, role)).fetchone()
                 if row and any(item["identity"] == row[0] and item["channel"] in names for item in rows):
+                    netlease.require_attachment(db, project, row[0], attachment)
                     result["joined"] = row[0]
         public = json.dumps(result)
-        if credential in public or key is not None and key in public:
+        if credential in public or key is not None and key in public or attachment is not None and attachment in public:
             raise WireError(403, "channel listing contains a private authentication value")
         return result
 
@@ -84,9 +88,11 @@ def _join_fields(raw):
     return role, key, channel, routes
 
 
-def join_v1(raw: bytes, *, credential, peer_ip, store):
+def join_v1(raw: bytes, *, credential, peer_ip, store, attachment=None):
     """Authenticate the real transport peer and commit its seat and lease together before replying."""
     with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
+        if attachment is not None and not netlease.valid_attachment(attachment):
+            raise WireError(400, "invalid attachment")
         role, key, channel, matched = _join_fields(raw)
         project, machine = grant["project"], grant["machine_id"]
         routes = load_configuration(store.path.parent)
@@ -109,7 +115,7 @@ def join_v1(raw: bytes, *, credential, peer_ip, store):
 
         def reclaimable(_db, _project, _role, identity):
             renewed = last_renewal(identity)
-            return renewed is not None and renewed <= now - _LEASE_SECONDS
+            return renewed is not None and (renewed == 0 or renewed <= now - _LEASE_SECONDS)
 
         def check_holder(_db, _project, _role, identity, holder, requested, _on_rollback):
             nonlocal idle_seconds
@@ -120,10 +126,11 @@ def join_v1(raw: bytes, *, credential, peer_ip, store):
                 raise WireError(409, "channel seat belongs to another holder")
             if holder == requested:
                 return
-            if renewed > now - _LEASE_SECONDS:
+            if renewed and renewed > now - _LEASE_SECONDS:
                 raise WireError(409, "channel seat has an active lease")
+            idle_start = renewed or netlease.idled_at(db, project, identity, now)
             db.execute("DELETE FROM seats WHERE project=? AND identity=? AND session=?", (project, identity, holder))
-            idle_seconds = max(0, int(now - renewed))
+            idle_seconds = max(0, int(now - idle_start))
 
         try:
             result = claim_channel(db, routes=routes, project=project, role=role, session=session, channel=channel,
@@ -135,7 +142,8 @@ def join_v1(raw: bytes, *, credential, peer_ip, store):
             raise WireError(409, "channel seat unavailable or ambiguous; select an authorized channel") from None
 
         receipt = {field: result[field] for field in ("project", "agent", "channel", "identity", "status", "selection")}
-        if any(key in value or credential in value for value in receipt.values()):
+        if any(key in value or credential in value or attachment is not None and attachment in value
+               for value in receipt.values()):
             raise WireError(400, "a public seat identifier conflicts with a private value")
         if idle_seconds is not None:
             receipt.update(selection="takeover", previous_holder_idle_seconds=idle_seconds)
@@ -143,4 +151,5 @@ def join_v1(raw: bytes, *, credential, peer_ip, store):
                    "ON CONFLICT(project, identity) DO UPDATE SET machine_id=excluded.machine_id, "
                    "role=excluded.role, session=excluded.session, renewed_at=excluded.renewed_at",
                    (project, result["identity"], machine, role, session, now))
+        netlease.attach(db, project, result["identity"], attachment, now)
     return receipt

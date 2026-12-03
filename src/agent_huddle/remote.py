@@ -9,6 +9,7 @@ import json
 import math
 import re
 import ssl
+import time
 
 from . import pairing, tlspin
 from .channels import CHANNEL
@@ -247,9 +248,13 @@ def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_projec
     }
     if extra_headers:
         headers.update(extra_headers)
+    deadline = time.monotonic() + timeout
     for address in saved.record["addresses"]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         host, port = pairing.parse_address(address)
-        with closing(HTTPSConnection(host, port, context=context, timeout=timeout)) as conn:
+        with closing(HTTPSConnection(host, port, context=context, timeout=remaining)) as conn:
             conn.auto_open = 0
             cert_mismatch = False
             try:
@@ -261,11 +266,19 @@ def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_projec
                 continue
             if cert_mismatch:
                 raise ValueError("Hub certificate mismatch. No credential sent.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            conn.sock.settimeout(remaining)
             lost = False
             try:
                 conn.request("POST", path, body=body, headers=headers)
                 with closing(conn.getresponse()) as response:
-                    return handle_response(response, saved.record)
+                    result = handle_response(response, saved.record)
+                    attachment = headers.get("X-Huddle-Attachment")
+                    if attachment and attachment in json.dumps(result):
+                        raise ValueError("Invalid response from the paired hub")
+                    return result
             except (OSError, HTTPException):
                 lost = True
             if lost:
@@ -328,7 +341,7 @@ def _checked_join(response, record, *, role: str, key: str, channel: str | None,
 
 
 def remote_join(hub_id, *, role: str, key: str, channel: str | None = None,
-                routes: Sequence[str] | None = None, home=None, expected_project=None) -> dict:
+                routes: Sequence[str] | None = None, home=None, expected_project=None, attachment=None) -> dict:
     """Claim one channel seat on a paired hub over the pinned status TLS path, with no retry after submission."""
     if not isinstance(role, str) or not ID_PATTERN.fullmatch(role):
         raise ValueError("Invalid role for remote join")
@@ -352,6 +365,7 @@ def remote_join(hub_id, *, role: str, key: str, channel: str | None = None,
         payload["routes"] = route_list
     return _post_pinned(
         hub_id, "/v1/join", payload, home=home, expected_project=expected_project, label="join",
+        extra_headers=_seat_headers(key, attachment) if attachment is not None else None,
         handle_response=lambda response, record: _checked_join(
             response, record, role=role, key=key, channel=channel, routes=route_list))
 
@@ -415,7 +429,7 @@ def _checked_send(response, record, *, key: str, recipient: str, message_id: str
 
 def remote_send(hub_id, *, key: str, sender: str, recipient: str, message_id: str, body: str,
                 reply_to: str | None = None, ttl: int | float | None = None, kind: str | None = None,
-                complete: bool = False, home=None, expected_project=None) -> dict:
+                complete: bool = False, home=None, expected_project=None, attachment=None) -> dict:
     """Send one message over POST /v1/send using the pinned TLS path and X-Huddle-Seat-Key.
 
     The caller supplies message_id so explicit retries remain idempotent; never auto-retry after submission.
@@ -457,7 +471,7 @@ def remote_send(hub_id, *, key: str, sender: str, recipient: str, message_id: st
     expected_kind = DEFAULT_KIND if kind is None else kind
     return _post_pinned(
         hub_id, "/v1/send", payload, home=home, expected_project=expected_project, label="send",
-        extra_headers={"X-Huddle-Seat-Key": key},
+        extra_headers=_seat_headers(key, attachment),
         handle_response=lambda response, record: _checked_send(
             response, record, key=key, recipient=recipient, message_id=message_id, expected_kind=expected_kind))
 
@@ -495,7 +509,7 @@ def _checked_inbox(response, record, *, key: str, max_items: int) -> dict:
 
 
 def remote_inbox(hub_id, *, key: str, agent: str, limit: int | None = None, offset: int | None = None,
-                 home=None, expected_project=None) -> dict:
+                 home=None, expected_project=None, attachment=None) -> dict:
     """List one page of unfinished mail for a held remote seat over POST /v1/inbox."""
     _require_seat_key(key, "inbox")
     if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
@@ -512,7 +526,7 @@ def remote_inbox(hub_id, *, key: str, agent: str, limit: int | None = None, offs
     max_items = 20 if limit is None else limit
     return _post_pinned(
         hub_id, "/v1/inbox", payload, home=home, expected_project=expected_project, label="inbox",
-        extra_headers={"X-Huddle-Seat-Key": key},
+        extra_headers=_seat_headers(key, attachment),
         handle_response=lambda response, record: _checked_inbox(response, record, key=key, max_items=max_items))
 
 
@@ -550,7 +564,8 @@ def _checked_show(response, record, *, key: str, agent: str, message_id: str) ->
     return reply
 
 
-def remote_show(hub_id, *, key: str, agent: str, message_id: str, home=None, expected_project=None) -> dict:
+def remote_show(hub_id, *, key: str, agent: str, message_id: str, home=None, expected_project=None,
+                attachment=None) -> dict:
     """Read one message addressed to a held remote seat over POST /v1/show."""
     _require_seat_key(key, "show")
     if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
@@ -560,7 +575,7 @@ def remote_show(hub_id, *, key: str, agent: str, message_id: str, home=None, exp
     payload = {"agent": agent, "id": message_id}
     return _post_pinned(
         hub_id, "/v1/show", payload, home=home, expected_project=expected_project, label="show",
-        extra_headers={"X-Huddle-Seat-Key": key},
+        extra_headers=_seat_headers(key, attachment),
         handle_response=lambda response, record: _checked_show(
             response, record, key=key, agent=agent, message_id=message_id))
 
