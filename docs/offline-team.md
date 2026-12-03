@@ -45,9 +45,10 @@ with only the local tools this project needs. [Ollama FAQ](https://docs.ollama.c
    run `agent-huddle remote join --workspace .` and enter it at the private prompt. Keep the invite
    out of Git, model transcripts and terminal recordings. If the agent needs host registration,
    preview it with `agent-huddle setup` and apply the selected registrations. [Pairing and registration](commands.md#agent-huddle-remote)
-4. Run `agent-huddle remote status` in that checkout. Open the agent in the project, join its seat and
-   exchange a fresh challenge with another agent. The status call verifies the machine's connection.
-   The reply verifies that a second participant can receive and answer.
+4. Run `agent-huddle remote status` in that checkout. Open the agent in the project and have it call
+   `huddle_info` and `huddle_join`. Check the returned project and seat, then exchange a fresh challenge
+   with another agent. The status command verifies machine access. A registered adapter can pass its
+   startup check even when the model never calls a Huddle tool.
 
 An invite without explicit restrictions grants all configured roles, all channels and sending, and the
 machine grant lasts until revoked. A machine's source address supplements its private credential.
@@ -86,7 +87,8 @@ peers can use local endpoint addresses and locally exchanged keys. Bind the serv
 addresses and limit access at the host firewall. For a larger installation with central enrollment,
 Headscale can run locally, but its relay map, DNS, certificates, authentication and client logging
 also need an offline configuration. Hosted Tailscale uses a coordination service even when peers
-exchange application traffic directly. [WireGuard quick start](https://www.wireguard.com/quickstart/) ·
+exchange application traffic directly. A team spanning separate sites needs a private link between them
+to meet a strict no-Internet-transit requirement. [WireGuard quick start](https://www.wireguard.com/quickstart/) ·
 [Tailscale control plane](https://tailscale.com/docs/concepts/control-data-planes) ·
 [Headscale private relay map](https://headscale.net/stable/ref/derp/) ·
 [Tailscale client logging](https://tailscale.com/docs/features/logging#opt-out-of-client-logging)
