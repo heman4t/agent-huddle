@@ -47,10 +47,38 @@ class HubCommandTests(unittest.TestCase):
                          {"local-sqlite": "cooperative", "mcp-stdio": "adapter-held key, leased",
                           "huddle-https": "machine-bound"})
         self.assertEqual(caps["network_operations"], [
-            "pair", "hello", "join", "send", "inbox", "show", "ack", "withdraw", "leave", "channels", "wait", "lease"])
+            "pair", "hello", "join", "send", "inbox", "show", "ack", "withdraw", "leave", "channels", "wait", "lease",
+            "roster", "capabilities"])
         with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
             serving = self.run_cli("serve")
         self.assertEqual(serving["operations"], caps["network_operations"])
+
+    def test_serve_imports_matching_pem_once_and_preserves_hub_identity(self):
+        from agent_huddle import netcli, server, tlspin
+        cert, key = self.top / "owner.crt", self.top / "owner.key"
+        other_cert, other_key = self.top / "other.crt", self.top / "other.key"
+        der = tlspin.create(cert, key)
+        tlspin.create(other_cert, other_key)
+        hub = self.root / "hub"
+        with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
+            for args in (("--cert", str(cert)), ("--key", str(key)), ("--install", "--cert", str(cert), "--key", str(key)),
+                         ("--cert", str(cert), "--key", str(other_key))):
+                self.run_cli("serve", *args, ok=False)
+                self.assertFalse((hub / "cert.pem").exists())
+                self.assertFalse((hub / "key.pem").exists())
+            # An interruption after the private key was published is recoverable with the original pair.
+            tlspin._write_new(hub / "key.pem", key.read_text("ascii"))
+            self.run_cli("serve", "--cert", str(other_cert), "--key", str(other_key), ok=False)
+            self.assertFalse((hub / "cert.pem").exists())
+            for _ in range(2):
+                self.run_cli("serve", "--cert", str(cert), "--key", str(key))
+                self.assertEqual(tlspin.load_certificate(hub / "cert.pem"), der)
+                tlspin.server_context(hub / "cert.pem", hub / "key.pem")
+            self.run_cli("serve", "--cert", str(other_cert), "--key", str(other_key), ok=False)
+            cert.unlink()
+            key.unlink()
+            self.run_cli("serve")
+            self.assertEqual(tlspin.load_certificate(hub / "cert.pem"), der)
 
     def test_forget_is_client_local_and_requires_the_exact_hub_id(self):
         from agent_huddle import clientconf

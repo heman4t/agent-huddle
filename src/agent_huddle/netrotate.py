@@ -81,6 +81,8 @@ def rotate_certificate(root: Path, *, yes: bool):
     """Preview without writing. Apply or resume only while the hub and invite issuer are excluded."""
     store = PairingStore(root / "network.sqlite3")
     hub = root / "hub"
+    if not hub.exists():
+        raise ValueError("start the hub with serve before using --rotate-cert")
     _private(hub, directory=True)
     if not yes:
         with store._connection(read_only=True, operator=True) as db:

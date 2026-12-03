@@ -32,6 +32,8 @@ def add_commands(commands):
     serve = commands.add_parser("serve", help="run the foreground TLS pairing endpoint")
     serve.add_argument("--bind", metavar="ADDRESS", help="numeric loopback, LAN or private overlay address")
     serve.add_argument("--port", type=int, help="listen port (initial default: 8770)")
+    serve.add_argument("--cert", type=Path, metavar="PEM", help="use this TLS certificate with --key on foreground serve")
+    serve.add_argument("--key", type=Path, metavar="PEM", help="unencrypted private key matching --cert")
     serve_action = serve.add_mutually_exclusive_group()
     serve_action.add_argument("--install", action="store_true",
                               help="plan or install a user login service for this hub")
@@ -131,6 +133,35 @@ def _serve_requests(servers):
                 key.fileobj.handle_request()
 
 
+def _import_identity(hub, certificate, private_key):
+    from . import tlspin
+    from .hostconfig import _setup_write
+
+    if not certificate.is_file() or not private_key.is_file():
+        raise ValueError("--cert and --key must name regular PEM files")
+    cert, key = hub / "cert.pem", hub / "key.pem"
+    # Validate the exact bytes to be installed, even if the source paths are updated during startup.
+    with tempfile.TemporaryDirectory(dir=hub) as directory:
+        staged_cert, staged_key = Path(directory) / cert.name, Path(directory) / key.name
+        cert_bytes, key_bytes = certificate.read_bytes(), private_key.read_bytes()
+        tlspin._write_new(staged_key, key_bytes.decode("ascii"))
+        tlspin._write_new(staged_cert, cert_bytes.decode("ascii"))
+        tlspin.server_context(staged_cert, staged_key)
+        pin = pairing.fingerprint(tlspin.load_certificate(staged_cert))
+    if any(os.path.lexists(p) for p in (cert, hub / "listen.json", hub.parent / "network.sqlite3")):
+        if _identity(hub, create=False) != pin:
+            raise ValueError("supplied certificate differs from the saved hub identity")
+        return
+    if os.path.lexists(key):
+        # Resume an interrupted first import only when the operator supplied the same key.
+        _private(key)
+        if key.read_bytes() != key_bytes:
+            raise ValueError("supplied key differs from the saved hub key")
+    else:
+        _setup_write(key, key_bytes, missing=True)
+    _setup_write(cert, cert_bytes, missing=True)
+
+
 def _serve(args, hub, store):
     from . import netaudit, server
     from .netapi import V1_OPERATIONS
@@ -149,6 +180,8 @@ def _serve(args, hub, store):
         host = previous[0] if chosen is None else chosen
         port = previous[1] if args.port is None else args.port
         address = pairing.format_address(host, port)
+        if args.cert is not None:
+            _import_identity(hub, args.cert, args.key)
         _identity(hub, create=True)
         store.initialize()
         netaudit.flush_audit(store)
@@ -272,6 +305,10 @@ def run(args):
     store = PairingStore(root / "network.sqlite3")
     hub = root / "hub"
     if args.command == "serve":
+        if (args.cert is None) != (args.key is None):
+            raise ValueError("supply --cert and --key together")
+        if args.cert is not None and (args.install or args.uninstall or args.rotate_cert):
+            raise ValueError("--cert and --key apply only to foreground serve")
         if args.rotate_cert:
             from .netrotate import rotate_certificate
             if args.bind is not None or args.port is not None:
