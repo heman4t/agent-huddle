@@ -54,12 +54,16 @@ _JOIN_ERRORS = {
     409: "The requested seat is held or channel selection is ambiguous (HTTP 409).",
 }
 _MSG_STATES = frozenset({"queued", "received", "running", "completed", "failed", "withdrawn"})
+_ACK_STATES = frozenset({"received", "running", "completed", "failed"})
 _RECIPIENT_SEATS = frozenset({"held", "vacant", "not_a_seat"})
 _SEND_FIELDS = frozenset({"message_id", "state", "kind", "recipient", "recipient_seat",
                           "created_at", "updated_at", "expires_at"})
 _INBOX_ITEM_FIELDS = frozenset({"message_id", "sender", "state", "kind", "created_at", "expires_at", "from_machine"})
 _SHOW_FIELDS = frozenset({"project", "message_id", "sender", "recipient", "reply_to", "body", "created_at",
                           "expires_at", "state", "updated_at", "kind", "expired", "from_machine"})
+_LEAVE_FIELDS = frozenset({"project", "identity", "channel", "status"})
+_WAIT_FIELDS = frozenset({"messages", "has_more", "timed_out"})
+_CHANNELS_FIELDS = frozenset({"project", "role", "roles", "channels", "default_channel"})
 _SEND_ERRORS = {
     400: "The hub rejected the send request as invalid (HTTP 400).",
     401: "The hub refused the send authentication (HTTP 401).",
@@ -79,6 +83,43 @@ _SHOW_ERRORS = {
     401: "The hub refused the show authentication (HTTP 401).",
     403: "The hub refused the show request for this seat or grant (HTTP 403).",
     404: "Message unavailable (HTTP 404).",
+    503: "The hub is temporarily busy (HTTP 503).",
+}
+_ACK_ERRORS = {
+    400: "The hub rejected the ack request as invalid (HTTP 400).",
+    401: "The hub refused the ack authentication (HTTP 401).",
+    403: "The hub refused the ack request for this seat or grant (HTTP 403).",
+    404: "Message unavailable (HTTP 404).",
+    409: "The seat is no longer held (HTTP 409).",
+    503: "The hub is temporarily busy (HTTP 503).",
+}
+_WITHDRAW_ERRORS = {
+    400: "The hub rejected the withdraw request as invalid (HTTP 400).",
+    401: "The hub refused the withdraw authentication (HTTP 401).",
+    403: "The hub refused the withdraw request for this seat or grant (HTTP 403).",
+    404: "Message unavailable (HTTP 404).",
+    409: "The seat is no longer held (HTTP 409).",
+    503: "The hub is temporarily busy (HTTP 503).",
+}
+_LEAVE_ERRORS = {
+    400: "The hub rejected the leave request as invalid (HTTP 400).",
+    401: "The hub refused the leave authentication (HTTP 401).",
+    403: "The hub refused the leave request for this seat or grant (HTTP 403).",
+    409: "The seat is no longer held (HTTP 409).",
+    503: "The hub is temporarily busy (HTTP 503).",
+}
+_WAIT_ERRORS = {
+    400: "The hub rejected the wait request as invalid (HTTP 400).",
+    401: "The hub refused the wait authentication (HTTP 401).",
+    403: "The hub refused the wait request for this seat or grant (HTTP 403).",
+    409: "The seat is no longer held (HTTP 409).",
+    429: "Too many concurrent wait requests (HTTP 429).",
+    503: "The hub is temporarily busy (HTTP 503).",
+}
+_CHANNELS_ERRORS = {
+    400: "The hub rejected the channels request as invalid (HTTP 400).",
+    401: "The hub refused the channels authentication (HTTP 401).",
+    403: "The hub refused the channels request as outside this machine's grant (HTTP 403).",
     503: "The hub is temporarily busy (HTTP 503).",
 }
 
@@ -185,7 +226,8 @@ def _checked_status(response, record):
 
 
 def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_project=None,
-                 label: str, handle_response, extra_headers: dict[str, str] | None = None):
+                 label: str, handle_response, extra_headers: dict[str, str] | None = None,
+                 timeout: float = 5):
     """POST JSON to a paired hub after TLS verification and exact DER comparison on the same socket.
 
     Only a connection failure before HTTP submission tries the next saved address. Once the request is sent,
@@ -207,7 +249,7 @@ def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_projec
         headers.update(extra_headers)
     for address in saved.record["addresses"]:
         host, port = pairing.parse_address(address)
-        with closing(HTTPSConnection(host, port, context=context, timeout=5)) as conn:
+        with closing(HTTPSConnection(host, port, context=context, timeout=timeout)) as conn:
             conn.auto_open = 0
             cert_mismatch = False
             try:
@@ -509,3 +551,211 @@ def remote_show(hub_id, *, key: str, agent: str, message_id: str, home=None, exp
         extra_headers={"X-Huddle-Seat-Key": key},
         handle_response=lambda response, record: _checked_show(
             response, record, key=key, agent=agent, message_id=message_id))
+
+
+def _valid_inbox_item(item, *, expected_state: str | None = None) -> bool:
+    if (not isinstance(item, dict) or item.keys() != _INBOX_ITEM_FIELDS
+            or not isinstance(item["message_id"], str) or not ID_PATTERN.fullmatch(item["message_id"])
+            or not isinstance(item["sender"], str) or not ID_PATTERN.fullmatch(item["sender"])
+            or not isinstance(item["state"], str) or item["state"] not in _MSG_STATES
+            or expected_state is not None and item["state"] != expected_state
+            or not isinstance(item["kind"], str) or item["kind"] not in KINDS
+            or not _finite_number(item["created_at"]) or not _finite_number(item["expires_at"])
+            or item["expires_at"] < item["created_at"]
+            or not _valid_from_machine(item["from_machine"])):
+        return False
+    return True
+
+
+def _checked_state_reply(response, record, *, key: str, message_id: str, expected_state: str,
+                         errors: dict[int, str], label: str) -> dict:
+    if response.status != 200:
+        raise ValueError(errors.get(response.status, f"The hub refused the {label} request (HTTP {response.status})."))
+    invalid = False
+    try:
+        reply = _json_request(_response_bytes(response))
+        if (not isinstance(reply, dict) or reply.keys() != {"message_id", "state"}
+                or reply["message_id"] != message_id or reply["state"] != expected_state):
+            raise ValueError
+        serialized = json.dumps(reply)
+        if record["credential"] in serialized or key in serialized:
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        invalid = True
+    if invalid:
+        raise ValueError(f"Invalid {label} response from the paired hub")
+    return reply
+
+
+def remote_ack(hub_id, *, key: str, agent: str, message_id: str, state: str,
+               home=None, expected_project=None) -> dict:
+    """Acknowledge one message addressed to a held remote seat over POST /v1/ack."""
+    _require_seat_key(key, "ack")
+    if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
+        raise ValueError("Invalid agent for remote ack")
+    if not isinstance(message_id, str) or not ID_PATTERN.fullmatch(message_id):
+        raise ValueError("Invalid message_id for remote ack")
+    if not isinstance(state, str) or state not in _ACK_STATES:
+        raise ValueError("Invalid state for remote ack")
+    payload = {"agent": agent, "id": message_id, "state": state}
+    return _post_pinned(
+        hub_id, "/v1/ack", payload, home=home, expected_project=expected_project, label="ack",
+        extra_headers={"X-Huddle-Seat-Key": key},
+        handle_response=lambda response, record: _checked_state_reply(
+            response, record, key=key, message_id=message_id, expected_state=state,
+            errors=_ACK_ERRORS, label="ack"))
+
+
+def remote_withdraw(hub_id, *, key: str, agent: str, message_id: str,
+                    home=None, expected_project=None) -> dict:
+    """Withdraw one message sent by a held remote seat over POST /v1/withdraw."""
+    _require_seat_key(key, "withdraw")
+    if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
+        raise ValueError("Invalid agent for remote withdraw")
+    if not isinstance(message_id, str) or not ID_PATTERN.fullmatch(message_id):
+        raise ValueError("Invalid message_id for remote withdraw")
+    payload = {"agent": agent, "id": message_id}
+    return _post_pinned(
+        hub_id, "/v1/withdraw", payload, home=home, expected_project=expected_project, label="withdraw",
+        extra_headers={"X-Huddle-Seat-Key": key},
+        handle_response=lambda response, record: _checked_state_reply(
+            response, record, key=key, message_id=message_id, expected_state="withdrawn",
+            errors=_WITHDRAW_ERRORS, label="withdraw"))
+
+
+def _checked_leave(response, record, *, key: str, agent: str) -> dict:
+    if response.status != 200:
+        raise ValueError(_LEAVE_ERRORS.get(response.status,
+                                           f"The hub refused the leave request (HTTP {response.status})."))
+    invalid = False
+    try:
+        reply = _json_request(_response_bytes(response))
+        if (not isinstance(reply, dict) or reply.keys() != _LEAVE_FIELDS
+                or reply["project"] != record["project"]
+                or reply["identity"] != agent
+                or not isinstance(reply["channel"], str) or not CHANNEL.fullmatch(reply["channel"])
+                or not agent.endswith("-" + reply["channel"])
+                or not ID_PATTERN.fullmatch(agent[:-(len(reply["channel"]) + 1)])
+                or reply["status"] != "left"):
+            raise ValueError
+        serialized = json.dumps(reply)
+        if record["credential"] in serialized or key in serialized:
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        invalid = True
+    if invalid:
+        raise ValueError("Invalid leave response from the paired hub")
+    return reply
+
+
+def remote_leave(hub_id, *, key: str, agent: str, home=None, expected_project=None) -> dict:
+    """Release a held remote seat over POST /v1/leave."""
+    _require_seat_key(key, "leave")
+    if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
+        raise ValueError("Invalid agent for remote leave")
+    return _post_pinned(
+        hub_id, "/v1/leave", {"agent": agent}, home=home, expected_project=expected_project, label="leave",
+        extra_headers={"X-Huddle-Seat-Key": key},
+        handle_response=lambda response, record: _checked_leave(response, record, key=key, agent=agent))
+
+
+def _checked_wait(response, record, *, key: str) -> dict:
+    if response.status != 200:
+        raise ValueError(_WAIT_ERRORS.get(response.status,
+                                          f"The hub refused the wait request (HTTP {response.status})."))
+    invalid = False
+    try:
+        reply = _json_request(_response_bytes(response))
+        if (not isinstance(reply, dict) or reply.keys() != _WAIT_FIELDS
+                or type(reply["has_more"]) is not bool or type(reply["timed_out"]) is not bool
+                or not isinstance(reply["messages"], list)
+                or reply["timed_out"] and (reply["messages"] or reply["has_more"])):
+            raise ValueError
+        if any(not _valid_inbox_item(item, expected_state="queued") for item in reply["messages"]):
+            raise ValueError
+        serialized = json.dumps(reply)
+        if record["credential"] in serialized or key in serialized:
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        invalid = True
+    if invalid:
+        raise ValueError("Invalid wait response from the paired hub")
+    return reply
+
+
+def remote_wait(hub_id, *, key: str, agent: str, seconds: int | float,
+                home=None, expected_project=None) -> dict:
+    """Long-poll for eligible queued mail on a held remote seat over POST /v1/wait."""
+    _require_seat_key(key, "wait")
+    if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
+        raise ValueError("Invalid agent for remote wait")
+    if not _finite_number(seconds) or seconds <= 0 or seconds > 45:
+        raise ValueError("seconds must be a finite number in (0, 45]")
+    return _post_pinned(
+        hub_id, "/v1/wait", {"agent": agent, "seconds": seconds},
+        home=home, expected_project=expected_project, label="wait",
+        extra_headers={"X-Huddle-Seat-Key": key}, timeout=float(seconds) + 5.0,
+        handle_response=lambda response, record: _checked_wait(response, record, key=key))
+
+
+def _checked_channels(response, record, *, role: str, key: str | None) -> dict:
+    if response.status != 200:
+        raise ValueError(_CHANNELS_ERRORS.get(response.status,
+                                              f"The hub refused the channels request (HTTP {response.status})."))
+    invalid = False
+    try:
+        reply = _json_request(_response_bytes(response))
+        expected_keys = _CHANNELS_FIELDS | {"joined"} if key is not None else _CHANNELS_FIELDS
+        if (not isinstance(reply, dict) or reply.keys() != expected_keys
+                or reply["project"] != record["project"] or reply["role"] != role):
+            raise ValueError
+        roles = reply["roles"]
+        if (not isinstance(roles, list) or not roles
+                or any(not isinstance(item, str) or not ID_PATTERN.fullmatch(item) for item in roles)
+                or len(set(roles)) != len(roles) or role not in roles):
+            raise ValueError
+        default_channel = reply["default_channel"]
+        if default_channel is not None and (not isinstance(default_channel, str)
+                                            or not CHANNEL.fullmatch(default_channel)):
+            raise ValueError
+        channels = reply["channels"]
+        if not isinstance(channels, list):
+            raise ValueError
+        seen = set()
+        for entry in channels:
+            if (not isinstance(entry, dict) or entry.keys() != {"channel", "held"}
+                    or not isinstance(entry["channel"], str) or not CHANNEL.fullmatch(entry["channel"])
+                    or type(entry["held"]) is not bool or entry["channel"] in seen):
+                raise ValueError
+            seen.add(entry["channel"])
+        if key is not None:
+            joined = reply["joined"]
+            if joined is not None and (not isinstance(joined, str)
+                                       or not joined.startswith(role + "-")
+                                       or not CHANNEL.fullmatch(joined[len(role) + 1:])):
+                raise ValueError
+        serialized = json.dumps(reply)
+        if record["credential"] in serialized or (key is not None and key in serialized):
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        invalid = True
+    if invalid:
+        raise ValueError("Invalid channels response from the paired hub")
+    return reply
+
+
+def remote_channels(hub_id, *, role: str, key: str | None = None,
+                    home=None, expected_project=None) -> dict:
+    """List channel availability and public base-role roster over POST /v1/channels.
+
+    Bearer-only when key is None; with key, sends X-Huddle-Seat-Key and returns read-only `joined` ownership.
+    """
+    if not isinstance(role, str) or not ID_PATTERN.fullmatch(role):
+        raise ValueError("Invalid role for remote channels")
+    if key is not None:
+        _require_seat_key(key, "channels")
+    extra_headers = {"X-Huddle-Seat-Key": key} if key is not None else None
+    return _post_pinned(
+        hub_id, "/v1/channels", {"role": role}, home=home, expected_project=expected_project, label="channels",
+        extra_headers=extra_headers,
+        handle_response=lambda response, record: _checked_channels(response, record, role=role, key=key))
