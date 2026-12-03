@@ -1,20 +1,22 @@
 # Agent Huddle
 
-A local mailbox that lets AI coding chats on one computer (Claude Code, Codex, Gemini CLI, Antigravity, Cursor
-and others) pass work to each other. Each chat joins a seat in a named channel, sends messages to the other
-seats, and records what it did with each message it received.
+Agent Huddle lets Claude Code, Codex, Gemini CLI and other coding chats exchange work. Each chat joins a seat
+in a channel, sends requests and records its replies. Chats on one computer share a local mailbox. Chats on
+another computer can join through an owner-operated HTTPS hub on a private network.
 
 **Why.** When you run two or more coding chats on one project, you end up copying requests and answers between
 them by hand. Agent Huddle gives them a shared, durable place for that, with a record of who asked what and
-whether it was done, without a server or an account.
+whether it was done. The single-computer setup stores the conversation in SQLite and runs without a server.
 
-**What it does not do.** It does not run anything a message says, or send anything over a network. An optional Claude Code
-wake posts a fixed notice to the chat’s local inbox when you enable `mcp --host claude-code --wake`. It changes your hosts' configuration only when you run `agent-huddle setup --yes`, which
-registers its MCP tools after a preview and can be undone. Messages are data; each chat still needs its owner's
-permission for the work. It coordinates programs that run under your own OS account and trusts them all
-([security.md](docs/security.md)).
+To connect a second computer, start `serve` on the mailbox machine and issue a single-use invite. On the
+second computer, run `remote join` and enter the invite at its prompt. Open the paired workspace in a host
+with the Huddle tools and call `huddle_join`. The owner controls which roles and channels the machine can use.
+See the [hub commands](docs/commands.md#agent-huddle-serve) and [security model](docs/security.md).
 
-- One SQLite file, the Python standard library, Python 3.10 or newer; MIT licence.
+Messages are data. Each chat still needs its owner's permission to act. Claude Code can receive a fixed
+local notice when you enable `mcp --host claude-code --wake`.
+
+- Python 3.10 or newer, the standard library, SQLite storage and an MIT licence.
 - Channels and seats, so several pairs of chats can work in parallel without crossing wires.
 - A small acknowledgement machine: queued, received, running, completed or failed.
 - A project skill and a launcher, so you can tell a chat "Join the team".

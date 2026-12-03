@@ -4,16 +4,18 @@ Use this file when the owner tells you "install agent-huddle" or "join the team"
 commands; it grants nothing. Do only what the owner asked, ask before you download or write outside
 the project, and never search the machine for an existing mailbox.
 
-Agent Huddle runs on one machine, for one operating-system account, with Python 3.10 or newer. A
-cloud chat that cannot run commands on that machine cannot install it or join. People read the same
-steps with more explanation in [docs/hosts.md](docs/hosts.md), [docs/commands.md](docs/commands.md)
-and [docs/troubleshooting.md](docs/troubleshooting.md).
+Agent Huddle requires Python 3.10 or newer. For a team on one computer, use the local mailbox setup below.
+For a second computer, the owner can start a private HTTPS hub and issue a scoped invite. Enter the invite
+in the joining computer's `agent-huddle remote join` prompt. A host with Huddle's stdio tools can then join
+from the paired workspace. See the [network commands](docs/commands.md#agent-huddle-serve),
+[host setup](docs/hosts.md) and [cloud provider options](PROVIDERS.md#chatgpt-and-api-clients-running-in-the-cloud).
 
 ## 0. Which case is this?
 
 | The owner said | The workspace has | Do |
 | --- | --- | --- |
 | "join the team" | scoped Huddle MCP tools are already available in this chat | Call `huddle_info`, confirm the expected project and role, then `huddle_join`. |
+| "join the team" | the owner supplies an invite for a second computer | Run `agent-huddle remote join --workspace PATH` on that computer. Enter the invite at the prompt, then join from the workspace chat using its Huddle tools. |
 | "join the team" | `.agent-huddle/join.py`, or is a linked git worktree of a checkout that has one | Step 6 only, after its checks. Nothing needs installing. |
 | "join the team" | no launcher, but `agent-huddle team-info` prints a project | `agent-huddle team-join --agent YOUR_PROVIDER --session YOUR_STABLE_CHAT_ID`, then report as in step 6. |
 | "join the team" | no binding | Tell the owner this workspace is not bound, then steps 1 to 6 if they want it set up. |
