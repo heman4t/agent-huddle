@@ -23,6 +23,7 @@ src/agent_huddle/netseats.py tests/test_netseats.py tests/test_remote_join_http.
 src/agent_huddle/netmail.py src/agent_huddle/netaudit.py tests/test_netmail.py tests/test_netaudit.py tests/test_remote_mail_http.py
 tests/test_netops.py src/agent_huddle/netlease.py tests/test_netlease.py
 src/agent_huddle/remote_adapter.py tests/test_remote_adapter.py
+tests/test_adapter_remote_lease.py src/agent_huddle/netrotate.py tests/test_netrotate.py
 tests/test_netcli.py tests/test_server.py tests/test_server_hello.py tests/test_remote.py tests/test_remote_list.py tests/test_clientconf.py
 tests/test_bootstrap.py tests/test_huddle.py tests/test_configuration.py tests/test_channels.py tests/test_discovery.py tests/test_mcp_server.py tests/test_team.py tests/test_doctor.py tests/test_snapshot.py tests/test_foundation.py tests/test_hosts.py tests/test_notice_state.py tests/test_session_privacy.py tests/test_docs.py
 tests/test_mcp_stdio.py tests/test_hostconfig.py tests/test_setup_command.py tests/test_claim_hook.py tests/test_leases.py tests/test_chatseat.py tests/test_workspace.py tests/test_mailbox_ops.py tests/test_adapter.py tests/test_wake.py tests/test_netapi.py tests/test_pairing.py""".split()

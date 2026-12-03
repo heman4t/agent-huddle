@@ -14,7 +14,7 @@ import warnings
 
 from . import pairing
 from .channels import channel_seats, roster
-from .discovery import _plain, discover
+from .discovery import _plain, binding_lock, discover
 from .grants import PairingStore, _private
 from .leases import Lease
 from .workspace import git_origin
@@ -32,7 +32,10 @@ def add_commands(commands):
     serve = commands.add_parser("serve", help="run the foreground TLS pairing endpoint")
     serve.add_argument("--bind", metavar="ADDRESS", help="numeric loopback, LAN or private overlay address")
     serve.add_argument("--port", type=int, help="listen port (initial default: 8770)")
-    remote = commands.add_parser("remote", help="manage machine pairing on the local hub")
+    serve.add_argument("--rotate-cert", action="store_true", help="preview replacing this stopped hub's TLS identity")
+    serve.add_argument("--yes", action="store_true", help="apply the requested owner operation")
+    remote = commands.add_parser("remote", help="manage machine pairing on the local hub",
+                                 epilog="To watch a remote chat seat, call huddle_wait in its joined host chat.")
     actions = remote.add_subparsers(dest="action", required=True)
     listing = actions.add_parser("list", help="list paired machines")
     revoke = actions.add_parser("revoke", help="revoke a paired machine on this hub")
@@ -44,6 +47,8 @@ def add_commands(commands):
     invite = actions.add_parser("invite", help="issue a single-use pairing invite")
     join = actions.add_parser("join", help="pair this machine with the hub in a join line")
     join.add_argument("--workspace", type=Path, help="also bind this checkout to the paired project")
+    join.add_argument("--setup", action="store_true", help="preview user-level host registration, or apply after pairing with --yes")
+    join.add_argument("--yes", action="store_true", help="pair and apply the requested --setup")
     source = join.add_mutually_exclusive_group()
     source.add_argument("--code-stdin", action="store_true", help="read one join line from standard input")
     source.add_argument("--code-arg", metavar="LINE", help="explicitly allow the join line on the command line")
@@ -94,7 +99,9 @@ def _save_endpoint(hub, endpoint):
 
 def _identity(hub, *, create):
     from . import tlspin
+    from .netrotate import expected_pin
     cert, key = hub / "cert.pem", hub / "key.pem"
+    expected = expected_pin(PairingStore(hub.parent / "network.sqlite3"))
     if create and not any(os.path.lexists(p) for p in (cert, key, hub / "listen.json", hub.parent / "network.sqlite3")):
         tlspin.create(cert, key)
     try:
@@ -103,7 +110,10 @@ def _identity(hub, *, create):
     except FileNotFoundError:
         raise ValueError("missing hub certificate or key; start a new hub with serve or restore its identity") from None
     tlspin.server_context(cert, key)  # An invite must use the certificate that matches the hub's private key.
-    return pairing.fingerprint(tlspin.load_certificate(cert))
+    pin = pairing.fingerprint(tlspin.load_certificate(cert))
+    if expected is not None and expected != pin:
+        raise ValueError("the stored hub fingerprint differs from its certificate")
+    return pin
 
 
 def _serve_requests(servers):
@@ -174,7 +184,7 @@ def _invite(args, hub, store, project, agents, registration):
 
 def _client_action(args):
     from . import clientconf, remote
-    from .cli import emit
+    from .cli import emit, setup_unfinished
     if args.root is not None:
         raise ValueError("client pairing uses the private user configuration; omit --root")
     if args.action == "forget":
@@ -191,6 +201,17 @@ def _client_action(args):
         return
     if args.unapproved_line is not None:
         raise ValueError("use the private prompt or --code-stdin; --code-arg explicitly allows a line in argv")
+    if args.yes and not args.setup:
+        raise ValueError("--yes applies --setup; use remote join alone for pairing")
+    workspace = (args.workspace or Path.cwd()).absolute()
+    if args.setup:
+        from .hostconfig import setup
+        if not args.yes:
+            preview = setup(Path.home(), workspace, yes=False)
+            emit({"paired": False, "setup": preview})
+            if not preview["ok"]:
+                raise ValueError(setup_unfinished(preview))
+            return
     clientconf.preflight_pairing(workspace=args.workspace)
     if args.code_arg is not None:
         line = args.code_arg
@@ -208,8 +229,19 @@ def _client_action(args):
         if line.endswith("\n"):
             line = line[:-1].removesuffix("\r")
     paired = remote.pair_remote(line)
-    receipt = clientconf.save_pairing(paired, workspace=args.workspace)
-    emit({**receipt, "short_key": paired.short_key})
+    receipt = {**clientconf.save_pairing(paired, workspace=args.workspace), "short_key": paired.short_key}
+    if args.setup:
+        try:
+            result = setup(Path.home(), workspace, yes=True)
+        except (ValueError, OSError) as error:
+            result = {"ok": False, "operation": "apply", "error": str(error)}
+        receipt.update(paired=True, setup=result)
+        if not result["ok"]:
+            receipt["retry"] = ["agent-huddle", "setup", "--yes"]
+            emit(receipt)
+            problem = result.get("error") or setup_unfinished(result)
+            raise ValueError(f"Pairing saved. Host registration incomplete ({problem}). Retry agent-huddle setup --yes.")
+    emit(receipt)
 
 
 def run(args):
@@ -234,6 +266,14 @@ def run(args):
     store = PairingStore(root / "network.sqlite3")
     hub = root / "hub"
     if args.command == "serve":
+        if args.rotate_cert:
+            from .netrotate import rotate_certificate
+            if args.bind is not None or args.port is not None:
+                raise ValueError("certificate rotation uses the existing hub identity; omit --bind and --port")
+            emit(rotate_certificate(root, yes=args.yes))
+            return 0
+        if args.yes:
+            raise ValueError("name the owner operation to apply with --yes")
         _serve(args, hub, store)
     else:
         agents = roster(routes, project)
@@ -242,5 +282,7 @@ def run(args):
         elif args.action == "revoke":
             emit(store.revoke(args.machine, project=project))
         else:
-            _invite(args, hub, store, project, agents, registration)
+            _private(hub, directory=True)
+            with binding_lock(hub):
+                _invite(args, hub, store, project, agents, registration)
     return 0

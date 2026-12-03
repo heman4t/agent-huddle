@@ -47,7 +47,7 @@ class HubCommandTests(unittest.TestCase):
                          {"local-sqlite": "cooperative", "mcp-stdio": "adapter-held key, leased",
                           "huddle-https": "machine-bound"})
         self.assertEqual(caps["network_operations"], [
-            "pair", "hello", "join", "send", "inbox", "show", "ack", "withdraw", "leave", "channels", "wait"])
+            "pair", "hello", "join", "send", "inbox", "show", "ack", "withdraw", "leave", "channels", "wait", "lease"])
         with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
             serving = self.run_cli("serve")
         self.assertEqual(serving["operations"], caps["network_operations"])
@@ -67,6 +67,78 @@ class HubCommandTests(unittest.TestCase):
         error = self.run_cli("remote", "join", secret, ok=False)
         self.assertNotIn(secret, str(error))
         self.assertIn("--code-stdin", str(error))
+
+    def test_remote_join_setup_preview_does_not_read_or_consume_an_invite(self):
+        from agent_huddle import hostconfig, remote
+        plan = {"operation": "plan", "ok": True, "edits": []}
+        with mock.patch.object(hostconfig, "setup", return_value=plan) as setup, \
+                mock.patch.object(sys, "stdin", mock.Mock(spec=io.StringIO)) as stream, \
+                mock.patch.object(remote, "pair_remote") as pair:
+            report = self.run_cli("remote", "join", "--setup", "--code-stdin", "--workspace", str(self.workspace))
+            self.assertEqual(report, {"paired": False, "setup": plan})
+            setup.assert_called_once_with(Path.home(), self.workspace, yes=False)
+            stream.readline.assert_not_called()
+            pair.assert_not_called()
+            self.assertIn("--setup", self.run_cli("remote", "join", "--yes", ok=False)["error"])
+
+    def test_saved_remote_pairing_reports_setup_and_can_retry_failed_registration_without_a_new_invite(self):
+        from agent_huddle import clientconf, hostconfig, remote
+        credential = "secret-of-paired-machine"
+        paired = mock.Mock(short_key="public-pin", reply={"credential": credential})
+        public = {"project": "demo", "hub_id": "a" * 32, "machine_id": "b" * 32}
+        for failure in (None, ValueError("foreign registration"), "unconfigured"):
+            with self.subTest(failure=failure), mock.patch.object(clientconf, "preflight_pairing"), \
+                    mock.patch.object(remote, "pair_remote", return_value=paired), \
+                    mock.patch.object(clientconf, "save_pairing", return_value=public) as save:
+                def apply(*args, **kwargs):
+                    save.assert_called_once_with(paired, workspace=self.workspace)
+                    if isinstance(failure, ValueError):
+                        raise failure
+                    return {"operation": "apply", "ok": not failure, "unconfigured": ["cursor"] if failure else []}
+                with mock.patch.object(hostconfig, "setup", side_effect=apply) as setup, \
+                        mock.patch.object(sys, "stdin", io.StringIO("private-invite\n")), \
+                        mock.patch.object(sys, "argv", ["agent-huddle", "remote", "join", "--setup", "--yes",
+                                                        "--code-stdin", "--workspace", str(self.workspace)]), \
+                        redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    code = cli.entrypoint()
+                self.assertEqual(code, 2 if failure else 0)
+                report = json.loads(out.getvalue())
+                self.assertEqual((report["hub_id"], report["short_key"], report["paired"]),
+                                 (public["hub_id"], "public-pin", True))
+                self.assertEqual(report["setup"]["ok"], not failure)
+                self.assertNotIn(credential, out.getvalue() + err.getvalue())
+                self.assertNotIn("private-invite", out.getvalue() + err.getvalue())
+                if failure:
+                    self.assertEqual(report["retry"], ["agent-huddle", "setup", "--yes"])
+                    self.assertIn("setup --yes", json.loads(err.getvalue())["error"])
+                setup.assert_called_once_with(Path.home(), self.workspace, yes=True)
+
+    def test_remote_setup_saves_the_private_record_and_registers_a_real_temporary_host_config(self):
+        from agent_huddle import remote, tlspin
+        home, checkout = self.top / "joiner", self.top / "remote-checkout"
+        config = home / ".cursor" / "mcp.json"
+        config.parent.mkdir(parents=True)
+        config.write_text('{"theme":"dark"}\n', encoding="utf-8")
+        checkout.mkdir()
+        machine = "b" * 32
+        token = f"ah1_{machine}_" + "c" * 64
+        fake = remote.PairedRemote(dict(hub_id="a" * 32, machine_id=machine, credential=token, project="demo",
+                                        roles=["builder"], channels=None, aliases={}, default_channel=None,
+                                        send_allowed=True, addresses=["127.0.0.1:8770"], repo_ids=[],
+                                        server_proof="e" * 64), tlspin.certificate(bytes(range(32))))
+        env = {"HOME": str(home), "USERPROFILE": str(home), "LOCALAPPDATA": str(home / "appdata"),
+               "XDG_CONFIG_HOME": str(home / "config"), "XDG_STATE_HOME": str(home / "state"),
+               "CODEX_HOME": str(home / "codex"), "PATH": str(home / "empty-bin")}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(remote, "pair_remote", return_value=fake), \
+                mock.patch.object(sys, "stdin", io.StringIO("private-invite\n")):
+            report = self.run_cli("remote", "join", "--workspace", str(checkout), "--setup", "--yes", "--code-stdin")
+        self.assertTrue(report["setup"]["ok"])
+        self.assertEqual(json.loads(Path(report["hub_file"]).read_bytes())["credential"], token)
+        self.assertEqual(json.loads(Path(report["binding"]).read_bytes())["project"], "demo")
+        settings = json.loads(config.read_bytes())
+        self.assertEqual(settings["theme"], "dark")
+        self.assertIn("agent-huddle", settings["mcpServers"])
+        self.assertNotIn(token, str(report) + str(settings))
 
     def test_workspace_project_mismatch_refuses_status_before_connecting(self):
         from agent_huddle import clientconf, remote, tlspin
