@@ -39,12 +39,13 @@ def _plan(db, hub):
     if row and row[0] is not None:
         return row
     cert, key = hub / "cert.pem", hub / "key.pem"
-    _private(cert)
-    _private(key)
-    tlspin.server_context(cert, key)
-    old_pin = pairing.fingerprint(tlspin.load_certificate(cert)).hex()
-    if row and row[1] != old_pin:
-        raise ValueError("the stored hub fingerprint differs from its certificate")
+    for path in (cert, key):
+        try:
+            _private(path)
+        except FileNotFoundError:
+            pass
+    # A prior rotation recorded the authoritative pin. An owner can rotate again to repair missing or stale files.
+    old_pin = row[1] if row else pairing.fingerprint(tlspin.load_certificate(cert)).hex()
     machines, = db.execute("SELECT count(*) FROM machines").fetchone()
     invites, = db.execute("SELECT count(*) FROM invites").fetchone()
     return None, old_pin, machines, invites
@@ -108,9 +109,13 @@ def rotate_certificate(root: Path, *, yes: bool):
                 db.execute("DELETE FROM invites")
                 db.execute("DELETE FROM machines")
         # The pending marker and revocation are durable before either published file changes, including under WAL.
-        store._recover_seats()
-        pin = _install(hub, token)
-        with store._connection(operator=True) as db:
-            db.execute("UPDATE identity_rotation SET token=NULL,pin=? WHERE singleton=1 AND token=?", (pin.hex(), token))
+        try:
+            store._recover_seats()
+            pin = _install(hub, token)
+            with store._connection(operator=True) as db:
+                db.execute("UPDATE identity_rotation SET token=NULL,pin=? WHERE singleton=1 AND token=?", (pin.hex(), token))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Previous credentials and invites have been revoked. "
+                             f"Run serve --rotate-cert --yes to finish certificate rotation ({error}).") from None
     return {"applied": True, "machines": machines, "invites": invites, "short_key": pairing.short_key(pin),
             "next": "Restart the hub. Issue a new invite for each machine and replace its saved pairing."}

@@ -78,7 +78,8 @@ class RotationTests(unittest.TestCase):
             if Path(target).name == "cert.pem":
                 raise OSError("interrupted")
             real_replace(source, target)
-        with patch("agent_huddle.netrotate.os.replace", side_effect=interrupt), self.assertRaises(OSError):
+        with patch("agent_huddle.netrotate.os.replace", side_effect=interrupt), \
+                self.assertRaisesRegex(ValueError, "serve --rotate-cert --yes"):
             netrotate.rotate_certificate(self.root, yes=True)
         with self.assertRaisesRegex(ValueError, "rotation"):
             netcli._identity(self.hub, create=False)
@@ -87,6 +88,18 @@ class RotationTests(unittest.TestCase):
         self.assertTrue(netrotate.rotate_certificate(self.root, yes=True)["applied"])
         self.assertNotEqual(netcli._identity(self.hub, create=False), pairing.fingerprint(self.der))
         self.assertEqual(set(p.name for p in self.hub.iterdir()), {"cert.pem", "key.pem", "serve.lock"})
+
+    def test_restored_old_identity_cannot_reopen_the_hub_and_rotation_can_repair_it(self):
+        first_cert = (self.hub / "cert.pem").read_bytes()
+        first_key = (self.hub / "key.pem").read_bytes()
+        netrotate.rotate_certificate(self.root, yes=True)
+        (self.hub / "cert.pem").write_bytes(first_cert)
+        (self.hub / "key.pem").write_bytes(first_key)
+        with self.assertRaisesRegex(ValueError, "stored hub fingerprint"):
+            netcli._identity(self.hub, create=False)
+        receipt = netrotate.rotate_certificate(self.root, yes=True)
+        self.assertEqual(receipt["short_key"], pairing.short_key(netcli._identity(self.hub, create=False)))
+        self.assertNotEqual(tlspin.load_certificate(self.hub / "cert.pem"), self.der)
 
     def test_public_command_previews_and_requires_explicit_apply(self):
         def call(*options):
