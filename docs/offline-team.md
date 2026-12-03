@@ -1,8 +1,26 @@
 # Run a project on a private LAN
 
-Put the Huddle hub and a private Git remote on one trusted computer. Give each agent a local checkout
-and a Huddle seat. Git carries commits. Huddle carries assignments, commit IDs and review results.
-Two computers on the same private network can do this with Huddle 0.7 and its built-in pinned HTTPS.
+For the least setup, run all the agents on one trusted computer with a local model. Huddle uses its
+local mailbox. Each agent gets a seat and a Git worktree for its edits. A second computer can use an
+existing trusted LAN terminal or remote desktop connection to that computer. Device pairing is needed
+only when a Huddle agent actually runs on the second computer.
+
+In a local coding agent with the verified release and project folder available, you can say:
+
+> Set up a local Huddle team in this project for a builder and a reviewer. Choose the private folders
+> and use a separate Git worktree for each role. Use the model already installed on this computer.
+> Check that the project environment blocks outside connections. Have the builder send a test request
+> and the reviewer answer it. Show me the two seats and the completed request.
+
+An agent can prepare the worktrees and mailbox. If you control how the local sessions start, have
+each session's launcher claim its assigned seat and retain the join receipt for dispatching its mail.
+This also works with models that struggle to discover tools. [Local launcher and session IDs](../INSTALL.md)
+
+For a strictly offline project, enter the request in a local-model session inside the isolation
+boundary described below.
+
+When both computers run agents, put the Huddle hub and a private Git remote on one trusted computer.
+Git carries commits. Huddle carries assignments, commit IDs and review results over pinned HTTPS.
 
 ## Choose what stays offline
 
@@ -54,6 +72,24 @@ An invite without explicit restrictions grants all configured roles, all channel
 machine grant lasts until revoked. A machine's source address supplements its private credential.
 Use a trusted invite naming the numeric LAN address. The client also accepts manually constructed invites
 with hostnames or public addresses, so the egress boundary belongs to the network or operating system.
+
+### Let the agent pair over an existing trusted login
+
+With a working, authenticated LAN SSH login to the hub, the agent on the second computer can do the
+handoff for you. Run the following from its project checkout after authorizing pairing and registration
+in the detected agent hosts. Substitute the trusted hub alias, the hub's bound checkout, the installed
+command paths if needed, and the role and channel you want. The hub must already be listening on its LAN
+address. The invite goes through a pipe and stays out of the chat and command arguments.
+
+```sh
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes huddle-hub \
+  'cd /srv/project && agent-huddle remote invite --name workstation-2 --roles codex --channels dev --expires 8h --full-pin' |
+  python3 -I -c 'import json, sys; print(json.load(sys.stdin)["join_line"])' |
+  agent-huddle remote join --workspace . --code-stdin --setup --yes
+```
+
+Have the agent run `remote status` and verify a reply from the intended peer. If the two machines
+have no trusted login yet, use the private invite prompt above for their first introduction.
 
 ## Work on one project
 

@@ -15,6 +15,11 @@ release ZIP or its extracted folder. For example, with Claude Code and Codex, sa
 Use the names of the coding tools your team uses. In the other coding tool, open the same project and say
 **“Join the team.”** Send a short question and ask the other chat to reply. Its answer confirms the exchange.
 
+**Want a private team with less setup?** All agents can work on one computer using a local model,
+separate Git worktrees and Huddle's local mailbox. A second computer can use an existing trusted
+LAN login to work there. The [offline team guide](docs/offline-team.md) includes a request you can
+give your agent and a way to pair a second worker over an existing login.
+
 **Joining from a second computer?** The owner can issue a private, single-use invite. Have the coding
 agent on the second computer prepare the runtime. Enter the invite into Huddle's private prompt on that
 computer, outside the chat transcript. Then open the paired project in your coding tool and say
