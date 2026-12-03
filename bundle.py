@@ -11,7 +11,7 @@ import zipfile
 VERSION = "0.7.0"
 ROOT = Path(__file__).resolve().parent
 SOURCE = """LICENSE AGENTS.md CLAUDE.md GEMINI.md START_HERE.md README.md INSTALL.md DEVELOPING.md NOTICE.md PROVIDERS.md CHANGELOG.md
-docs/tutorial.md docs/hosts.md docs/commands.md docs/concepts.md docs/security.md docs/troubleshooting.md docs/upgrading.md docs/ALTERNATIVES.md
+docs/tutorial.md docs/hosts.md docs/commands.md docs/concepts.md docs/security.md docs/offline-team.md docs/troubleshooting.md docs/upgrading.md docs/ALTERNATIVES.md
 docs/hosts/claude-code.md docs/hosts/codex.md docs/hosts/gemini-cli.md docs/hosts/antigravity.md docs/hosts/cursor.md
 examples/provider-mcp.json pyproject.toml bootstrap.py huddle.py bundle.py examples/config.json examples/brief.json .agents/skills/agent-huddle/SKILL.md
 .claude-plugin/marketplace.json .cursor-plugin/marketplace.json plugins/agent-huddle/.claude-plugin/plugin.json plugins/agent-huddle/plugin.json plugins/agent-huddle/.antigravity-plugin/plugin.json plugins/agent-huddle/gemini-extension.json plugins/agent-huddle/skills/agent-huddle/SKILL.md

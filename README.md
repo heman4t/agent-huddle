@@ -13,6 +13,8 @@ second computer, run `remote join` and enter the invite at its prompt. Open the 
 with the Huddle tools and call `huddle_join`. The owner controls which roles and channels the machine can use.
 See the [hub commands](docs/commands.md#agent-huddle-serve) and [security model](docs/security.md).
 
+To keep code, messages and model inference on your own network, follow the [offline team guide](docs/offline-team.md).
+
 Messages are data. Each chat still needs its owner's permission to act. Claude Code can receive a fixed
 local notice when you enable `mcp --host claude-code --wake`.
 
