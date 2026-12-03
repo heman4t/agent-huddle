@@ -798,3 +798,335 @@ class RemoteMailTests(TestCase):
             with self.subTest(show_reply=payload), self.assertRaises(ValueError) as caught:
                 self.show()
             self.assert_no_secrets(str(caught.exception))
+
+
+class RemoteAdapterClientTests(TestCase):
+    def setUp(self):
+        from agent_huddle import clientconf, tlspin
+        self.der = tlspin.certificate(bytes(range(32)))
+        self.hub = "a" * 32
+        self.machine = "b" * 32
+        self.other_machine = "c" * 32
+        self.credential = f"ah1_{self.machine}_" + "2" * 64
+        self.key = "m1-" + "A2B3C4D5E6F7G2H3I4J5K6L7M2"
+        self.wait_item = {
+            "message_id": "msg-01",
+            "sender": "builder-dev",
+            "state": "queued",
+            "kind": "request",
+            "created_at": 1000.0,
+            "expires_at": 87400.0,
+            "from_machine": self.other_machine,
+        }
+        self.ack_reply = {"message_id": "msg-01", "state": "received"}
+        self.withdraw_reply = {"message_id": "msg-01", "state": "withdrawn"}
+        self.leave_reply = {"project": "demo", "identity": "builder-dev", "channel": "dev", "status": "left"}
+        self.wait_reply = {"messages": [self.wait_item], "has_more": False, "timed_out": False}
+        self.channels_reply = {
+            "project": "demo",
+            "role": "builder",
+            "roles": ["builder", "reviewer"],
+            "channels": [{"channel": "dev", "held": True}, {"channel": "ops", "held": False}],
+            "default_channel": "dev",
+        }
+        record = dict(hub_id=self.hub, machine_id=self.machine, project="demo", credential=self.credential,
+                      roles=["builder"], channels=None, aliases={}, default_channel=None, send_allowed=True,
+                      addresses=["one.example:8770", "two.example:8770"], repo_ids=[])
+        load = mock.patch.object(clientconf, "load_saved_pairing",
+                                 return_value=clientconf.SavedPairing(record=record, peer_der=self.der))
+        self.load = load.start()
+        self.addCleanup(load.stop)
+        self.conn = mock.Mock()
+        self.conn.sock.getpeercert.return_value = self.der
+        factory = mock.patch.object(remote, "HTTPSConnection", return_value=self.conn)
+        self.factory = factory.start()
+        self.addCleanup(factory.stop)
+
+    def assert_no_secrets(self, text):
+        self.assertNotIn(self.credential, text)
+        self.assertNotIn(self.key, text)
+
+    def ack(self, **kwargs):
+        params = dict(key=self.key, agent="builder-dev", message_id="msg-01", state="received",
+                      home="disposable unused home")
+        params.update(kwargs)
+        return remote.remote_ack(self.hub, **params)
+
+    def withdraw(self, **kwargs):
+        params = dict(key=self.key, agent="builder-dev", message_id="msg-01", home="disposable unused home")
+        params.update(kwargs)
+        return remote.remote_withdraw(self.hub, **params)
+
+    def leave(self, **kwargs):
+        params = dict(key=self.key, agent="builder-dev", home="disposable unused home")
+        params.update(kwargs)
+        return remote.remote_leave(self.hub, **params)
+
+    def wait(self, **kwargs):
+        params = dict(key=self.key, agent="builder-dev", seconds=25, home="disposable unused home")
+        params.update(kwargs)
+        return remote.remote_wait(self.hub, **params)
+
+    def channels(self, **kwargs):
+        params = dict(role="builder", home="disposable unused home")
+        params.update(kwargs)
+        return remote.remote_channels(self.hub, **params)
+
+    def test_ack_withdraw_leave_wait_and_channels_wire_shapes_and_headers(self):
+        # 1. remote_ack (all 4 allowed states)
+        for state in ("received", "running", "completed", "failed"):
+            reply = {"message_id": "msg-01", "state": state}
+            self.conn.connect.reset_mock()
+            self.conn.sock.getpeercert.reset_mock()
+            self.conn.getresponse.side_effect = lambda r=reply: Reply(json.dumps(r).encode())
+            got = self.ack(state=state)
+            self.assertEqual(got, reply)
+            self.conn.connect.assert_called_once_with()
+            self.conn.sock.getpeercert.assert_called_once_with(binary_form=True)
+            self.assertEqual(self.conn.request.call_args.args, ("POST", "/v1/ack"))
+            self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]),
+                             {"agent": "builder-dev", "id": "msg-01", "state": state})
+            headers = self.conn.request.call_args.kwargs["headers"]
+            self.assertEqual(headers["Authorization"], "Bearer " + self.credential)
+            self.assertEqual(headers["X-Huddle-Seat-Key"], self.key)
+            self.assertEqual(headers["X-Huddle-Protocol"], "1")
+            self.assert_no_secrets(repr(got))
+
+        # 2. remote_withdraw
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(self.withdraw_reply).encode())
+        got_wd = self.withdraw()
+        self.assertEqual(got_wd, self.withdraw_reply)
+        self.assertEqual(self.conn.request.call_args.args, ("POST", "/v1/withdraw"))
+        self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]),
+                         {"agent": "builder-dev", "id": "msg-01"})
+        self.assertEqual(self.conn.request.call_args.kwargs["headers"]["X-Huddle-Seat-Key"], self.key)
+        self.assert_no_secrets(repr(got_wd))
+
+        # 3. remote_leave
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(self.leave_reply).encode())
+        got_lv = self.leave()
+        self.assertEqual(got_lv, self.leave_reply)
+        self.assertEqual(self.conn.request.call_args.args, ("POST", "/v1/leave"))
+        self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]), {"agent": "builder-dev"})
+        self.assertEqual(self.conn.request.call_args.kwargs["headers"]["X-Huddle-Seat-Key"], self.key)
+        self.assert_no_secrets(repr(got_lv))
+
+        # 4. remote_wait (woken with mail + timed out, socket timeout strictly > seconds)
+        local_item = {**self.wait_item, "message_id": "msg-02", "from_machine": None}
+        woken = {"messages": [self.wait_item, local_item], "has_more": True, "timed_out": False}
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(woken).encode())
+        got_wt = self.wait(seconds=45)
+        self.assertEqual(got_wt, woken)
+        self.assertEqual(self.conn.request.call_args.args, ("POST", "/v1/wait"))
+        self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]),
+                         {"agent": "builder-dev", "seconds": 45})
+        self.assertEqual(self.conn.request.call_args.kwargs["headers"]["X-Huddle-Seat-Key"], self.key)
+        self.assertGreater(self.factory.call_args.kwargs["timeout"], 45)
+        self.assert_no_secrets(repr(got_wt))
+
+        quiet = {"messages": [], "has_more": False, "timed_out": True}
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(quiet).encode())
+        self.assertEqual(self.wait(seconds=0.5), quiet)
+        self.assertGreater(self.factory.call_args.kwargs["timeout"], 0.5)
+
+        # 5. remote_channels (bearer-only: NO X-Huddle-Seat-Key header!)
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(self.channels_reply).encode())
+        got_ch = self.channels()
+        self.assertEqual(got_ch, self.channels_reply)
+        self.assertEqual(self.conn.request.call_args.args, ("POST", "/v1/channels"))
+        self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]), {"role": "builder"})
+        ch_headers = self.conn.request.call_args.kwargs["headers"]
+        self.assertEqual(ch_headers["Authorization"], "Bearer " + self.credential)
+        self.assertNotIn("X-Huddle-Seat-Key", ch_headers)
+        self.assert_no_secrets(repr(got_ch))
+
+        no_default = {**self.channels_reply, "channels": [], "default_channel": None}
+        self.conn.getresponse.side_effect = lambda: Reply(json.dumps(no_default).encode())
+        self.assertEqual(self.channels(), no_default)
+
+        # 6. remote_channels with optional seat key sends X-Huddle-Seat-Key and expects `joined` (seat or None)
+        for joined in ("builder-dev", None):
+            with_joined = {**self.channels_reply, "joined": joined}
+            self.conn.getresponse.side_effect = lambda r=with_joined: Reply(json.dumps(r).encode())
+            got_owned = self.channels(key=self.key)
+            self.assertEqual(got_owned, with_joined)
+            self.assertEqual(self.conn.request.call_args.kwargs["headers"]["X-Huddle-Seat-Key"], self.key)
+            self.assert_no_secrets(repr(got_owned))
+
+    def test_invalid_inputs_send_nothing(self):
+        cases = [
+            (self.ack, dict(key="bad")),
+            (self.ack, dict(agent="")),
+            (self.ack, dict(message_id="../x")),
+            (self.ack, dict(state="queued")),
+            (self.ack, dict(state="withdrawn")),
+            (self.ack, dict(state=123)),
+            (self.ack, dict(expected_project="other")),
+            (self.withdraw, dict(key="m1-short")),
+            (self.withdraw, dict(agent="")),
+            (self.withdraw, dict(message_id="")),
+            (self.withdraw, dict(expected_project="other")),
+            (self.leave, dict(key="m1-" + "a" * 26)),
+            (self.leave, dict(agent="")),
+            (self.leave, dict(expected_project="other")),
+            (self.wait, dict(key="bad")),
+            (self.wait, dict(agent="")),
+            (self.wait, dict(seconds=0)),
+            (self.wait, dict(seconds=-5)),
+            (self.wait, dict(seconds=45.1)),
+            (self.wait, dict(seconds=True)),
+            (self.wait, dict(seconds=float("nan"))),
+            (self.wait, dict(seconds=float("inf"))),
+            (self.wait, dict(expected_project="other")),
+            (self.channels, dict(role="")),
+            (self.channels, dict(role="../x")),
+            (self.channels, dict(role=123)),
+            (self.channels, dict(key="bad")),
+            (self.channels, dict(expected_project="other")),
+        ]
+        for fn, kwargs in cases:
+            with self.subTest(fn=fn.__name__, kwargs=kwargs), self.assertRaises(ValueError) as caught:
+                fn(**kwargs)
+            self.assert_no_secrets(str(caught.exception))
+            self.factory.assert_not_called()
+
+    def test_pin_mismatch_and_no_retry_after_submit_and_http_errors(self):
+        ops = [
+            ("ack", self.ack, (301, 400, 401, 403, 404, 409, 503)),
+            ("withdraw", self.withdraw, (301, 400, 401, 403, 404, 409, 503)),
+            ("leave", self.leave, (301, 400, 401, 403, 409, 503)),
+            ("wait", self.wait, (301, 400, 401, 403, 409, 429, 503)),
+            ("channels", self.channels, (301, 400, 401, 403, 503)),
+        ]
+        secret_err = f"{self.credential} {self.key}"
+        for name, fn, codes in ops:
+            # Pin mismatch sends nothing
+            first = mock.Mock()
+            first.connect.side_effect = OSError("down")
+            second = mock.Mock()
+            second.sock.getpeercert.return_value = b"wrong der"
+            self.factory.reset_mock()
+            self.factory.side_effect = [first, second]
+            with self.subTest(pin=name), self.assertRaisesRegex(ValueError, "certificate") as caught:
+                fn()
+            first.request.assert_not_called()
+            second.request.assert_not_called()
+            self.assert_no_secrets(str(caught.exception))
+
+            # Lost response after submit -> no retry, no __cause__/__context__, no secret
+            first = mock.Mock()
+            first.sock.getpeercert.return_value = self.der
+            first.getresponse.side_effect = OSError(secret_err)
+            second = mock.Mock()
+            self.factory.reset_mock()
+            self.factory.side_effect = [first, second]
+            with self.subTest(no_retry=name), self.assertRaises(ValueError) as caught:
+                fn()
+            self.assertEqual(self.factory.call_count, 1)
+            second.connect.assert_not_called()
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertIsNone(caught.exception.__context__)
+            self.assert_no_secrets(str(caught.exception))
+
+            # Non-200 HTTP errors never read body or retry
+            self.factory.side_effect = None
+            self.factory.return_value = self.conn
+            for code in codes:
+                response = Reply(secret_err.encode(), code)
+                self.factory.reset_mock()
+                self.conn.getresponse.side_effect = lambda r=response: r
+                with self.subTest(op=name, status=code), self.assertRaisesRegex(ValueError, str(code)) as caught:
+                    fn()
+                response.read.assert_not_called()
+                self.assertEqual(self.factory.call_count, 1)
+                self.assert_no_secrets(str(caught.exception))
+
+    def test_malformed_or_mismatched_adapter_replies_are_refused(self):
+        bad_ack = [
+            {"message_id": "other", "state": "received"},
+            {"message_id": "msg-01", "state": "running"},
+            {"message_id": "msg-01", "state": "received", "extra": self.key},
+            {"message_id": "msg-01"},
+            ["bad"],
+        ]
+        for payload in bad_ack:
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            with self.subTest(ack=payload), self.assertRaises(ValueError) as caught:
+                self.ack()
+            self.assert_no_secrets(str(caught.exception))
+
+        bad_withdraw = [
+            {"message_id": "other", "state": "withdrawn"},
+            {"message_id": "msg-01", "state": "queued"},
+            {"message_id": "msg-01", "state": "withdrawn", "extra": self.credential},
+        ]
+        for payload in bad_withdraw:
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            with self.subTest(withdraw=payload), self.assertRaises(ValueError) as caught:
+                self.withdraw()
+            self.assert_no_secrets(str(caught.exception))
+
+        bad_leave = [
+            {**self.leave_reply, "project": "other"},
+            {**self.leave_reply, "identity": "reviewer-dev"},
+            {**self.leave_reply, "channel": "ops"},
+            {**self.leave_reply, "channel": "BAD"},
+            {**self.leave_reply, "status": "joined"},
+            {**self.leave_reply, "extra": self.key},
+        ]
+        for payload in bad_leave:
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            with self.subTest(leave=payload), self.assertRaises(ValueError) as caught:
+                self.leave()
+            self.assert_no_secrets(str(caught.exception))
+
+        bad_wait = [
+            {"messages": [{**self.wait_item, "state": "received"}], "has_more": False, "timed_out": False},
+            {"messages": [{**self.wait_item, "from_machine": "Z" * 32}], "has_more": False, "timed_out": False},
+            {"messages": [self.wait_item], "has_more": False, "timed_out": True},
+            {"messages": [], "has_more": True, "timed_out": True},
+            {"messages": [], "has_more": False, "timed_out": 1},
+            {"messages": [], "has_more": False},
+            {"messages": [], "has_more": False, "timed_out": True, "extra": self.key},
+        ]
+        for payload in bad_wait:
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            with self.subTest(wait=payload), self.assertRaises(ValueError) as caught:
+                self.wait()
+            self.assert_no_secrets(str(caught.exception))
+
+        bad_channels = [
+            {**self.channels_reply, "project": "other"},
+            {**self.channels_reply, "role": "reviewer"},
+            {**self.channels_reply, "roles": ["reviewer"]},  # missing requested role
+            {**self.channels_reply, "roles": ["builder", "builder"]},  # duplicate
+            {**self.channels_reply, "roles": ["builder", "../bad"]},
+            {**self.channels_reply, "roles": "builder"},
+            {**self.channels_reply, "channels": [{"channel": "dev", "held": "yes"}]},
+            {**self.channels_reply, "channels": [{"channel": "BAD", "held": False}]},
+            {**self.channels_reply, "channels": [{"channel": "dev", "held": True}, {"channel": "dev", "held": False}]},
+            {**self.channels_reply, "channels": [{"channel": "dev", "held": True, "session": self.key}]},
+            {**self.channels_reply, "default_channel": "BAD"},
+            {**self.channels_reply, "extra": self.credential},
+            {**self.channels_reply, "joined": "builder-dev"},  # unexpected when key=None
+            {k: v for k, v in self.channels_reply.items() if k != "roles"},
+        ]
+        for payload in bad_channels:
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            with self.subTest(channels=payload), self.assertRaises(ValueError) as caught:
+                self.channels()
+            self.assert_no_secrets(str(caught.exception))
+
+        bad_channels_with_key = [
+            self.channels_reply,  # missing joined
+            {**self.channels_reply, "joined": "reviewer-dev"},  # wrong role prefix
+            {**self.channels_reply, "joined": "builder"},  # base role, not channel seat
+            {**self.channels_reply, "joined": "builder-BAD"},
+            {**self.channels_reply, "joined": 123},
+            {**self.channels_reply, "joined": None, "extra": self.key},
+        ]
+        for payload in bad_channels_with_key:
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            with self.subTest(channels_key=payload), self.assertRaises(ValueError) as caught:
+                self.channels(key=self.key)
+            self.assert_no_secrets(str(caught.exception))
