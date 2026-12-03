@@ -7,7 +7,7 @@ import re
 import time
 
 from . import netlease
-from .channels import CHANNEL, ProtocolError
+from .channels import CHANNEL, ProtocolError, channel_seats, roster
 from .cli import ID_PATTERN, load_configuration
 from .diagnostics import _schema
 from .mailbox_ops import _ExistingMailbox
@@ -25,6 +25,53 @@ def grant_snapshot(store, credential, peer_ip):
     identity = store._credential(credential, peer_ip)
     with store._connection(mailbox=True, read_only=True) as db:
         yield db, store._principal(db, "net", *identity)
+
+
+def roster_v1(raw, *, credential, peer_ip, store):
+    """A page of public project seats, restricted to the machine's allowed channels."""
+    with grant_snapshot(store, credential, peer_ip) as (db, grant):
+        fields = _json_request(raw)
+        if not isinstance(fields, dict) or fields.keys() - {"limit", "offset"}:
+            raise WireError(400, "roster accepts limit and offset")
+        limit, offset = fields.get("limit", 100), fields.get("offset", 0)
+        if type(limit) is not int or not 1 <= limit <= 200 or type(offset) is not int or not 0 <= offset <= 1000000:
+            raise WireError(400, "invalid roster limit or offset")
+        project, allowed = grant["project"], grant["channels"]
+        routes = load_configuration(store.path.parent)
+        _schema(db, previous=True)
+        rows = _ExistingMailbox(db, routes).channels(project, None, None)
+        names = set(allowed or [])
+        if allowed is not None:
+            rows = [row for row in rows if row["channel"] in names]
+        # A granted channel with no activity still has a vacant seat for each configured role.
+        if grant["default_channel"] is not None:
+            names.add(grant["default_channel"])
+        agents = roster(routes, project)
+        for name in names.difference(row["channel"] for row in rows):
+            try:
+                seats = channel_seats(agents, name)
+            except ProtocolError:  # A roster edit can make a channel collide with a base identity.
+                continue
+            rows.extend({"identity": identity, "agent": role, "channel": name, "held": False, "open": 0,
+                         "last_activity": None} for role, identity in seats.items())
+        rows.sort(key=lambda row: (row["channel"], row["agent"]))
+        page = rows[offset:offset + limit]
+        owners = {}
+        held = [row["identity"] for row in page if row["held"]]
+        if held and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_seats'").fetchone():
+            placeholders = ",".join("?" for _ in held)
+            owners = {identity: (machine, name) for identity, machine, name in db.execute(f"""
+                SELECT r.identity,m.machine_id,m.name FROM remote_seats r
+                JOIN seats s ON (s.project,s.identity,s.session)=(r.project,r.identity,r.session)
+                JOIN net.machines m ON (m.project,m.machine_id)=(r.project,r.machine_id)
+                WHERE r.project=? AND r.identity IN ({placeholders})""", (project, *held))}
+        for row in page:
+            machine, row["machine_name"] = owners.get(row["identity"], (None, None))
+            row["held_by_you"] = machine == grant["machine_id"]
+        result = {"project": project, "seats": page, "has_more": offset + limit < len(rows)}
+        if credential in json.dumps(result):
+            raise WireError(403, "roster contains a private authentication value")
+        return result
 
 
 def channels_v1(raw, *, key, credential, peer_ip, store, attachment=None):

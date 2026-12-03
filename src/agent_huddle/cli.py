@@ -777,14 +777,12 @@ def main() -> int:
     args.root = Path(os.path.realpath((args.root if args.root is not None else Path.home() / ".agent-huddle").expanduser()))
     if args.command == "capabilities":
         from . import __version__
-        from .netapi import V1_OPERATIONS
-        ownership = {"local-sqlite": "cooperative", "mcp-stdio": "adapter-held key, leased",
-                     "huddle-https": "machine-bound"}
+        from .netapi import TRANSPORT_OWNERSHIP, V1_OPERATIONS
         emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,
               "channel_session_required_for": ["send", "ack", "withdraw"], "transport": "local-sqlite",
               # Any process of the same OS account can read the store, so a session is a label, not a secret.
-              "seat_ownership": ownership["local-sqlite"], "transports": list(ownership),
-              "seat_ownership_by_transport": ownership,
+              "seat_ownership": TRANSPORT_OWNERSHIP["local-sqlite"], "transports": list(TRANSPORT_OWNERSHIP),
+              "seat_ownership_by_transport": TRANSPORT_OWNERSHIP,
               "network_service": True, "network_operations": V1_OPERATIONS,
               "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
                                               "transports": ["stdio", "streamable-http-loopback"]},

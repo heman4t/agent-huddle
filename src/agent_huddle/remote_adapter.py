@@ -7,7 +7,7 @@ import threading
 
 from . import remote
 from .channels import channel_seats
-from .foundation import NOTICE, foundation, most_specific, routed
+from .foundation import NOTICE, foundation, most_specific, routed, seated
 from .netlease import remote_lease
 from .team import _candidates, _role
 
@@ -69,22 +69,55 @@ class RemoteProject:
         self.routes = routed(self.brief, directory, Path(place["workspace"]))
         self.send_enabled = grant["send_allowed"]
 
-    def listing(self):
+    def seated_brief(self):
+        if self.brief["status"] != "present":
+            return self.brief
+        page = remote.remote_roster(self.hub_id, home=self.home, expected_project=self.project)
+        if page is None:
+            return seated(self.brief, self.roles, None)
+        by_identity = {row["identity"]: row["held"] for row in page["seats"]}
+        if not page["has_more"]:
+            return seated(self.brief, self.roles, {identity for identity, held in by_identity.items() if held})
+        result = seated(self.brief, self.roles, None)
+        result["roster"] = "partial"
+        for channel in result["channels"]:
+            for seat in channel["seats"]:
+                seat["held"] = by_identity.get(seat["identity"])
+        return result
+
+    def info(self):
+        result = {"role": self.role, "foundation": self.seated_brief(), "transport": "https",
+                  "send_enabled": self.send_enabled}
+        caps = remote.remote_capabilities(self.hub_id, home=self.home, expected_project=self.project)
+        if caps is not None:
+            result.update(capabilities=caps, send_enabled=caps["send_allowed"])
+        return result
+
+    def listing(self, *, limit, offset):
         matched = [name for name, _ in self.routes]
         rows = self.channels["channels"]
         listing = _candidates(self.brief, matched, rows) or [
             {**row, "purpose": None, "path_match": False} for row in rows]
-        return {"project": self.project, "role": self.role, "default_channel": self.channels["default_channel"],
-                "joined": self.joined, "channels": listing, "notice": NOTICE}
+        result = {"project": self.project, "role": self.role, "default_channel": self.channels["default_channel"],
+                  "joined": self.joined, "channels": listing, "notice": NOTICE}
+        page = remote.remote_roster(self.hub_id, home=self.home, expected_project=self.project, limit=limit, offset=offset)
+        if page is not None:
+            result["roster"] = page
+        return result
 
     def join(self, key, channel, attachment):
         best = dict(most_specific(self.routes))
+        brief = self.seated_brief()  # Optional metadata is fetched before committing the claim.
         reply = remote.remote_join(self.hub_id, home=self.home, expected_project=self.project, key=key.key,
                                    role=self.role, channel=channel, routes=list(best), attachment=attachment)
         seat = RemoteSeat(self.hub_id, self.project, self.role, reply["channel"], reply["identity"],
                           self.roles, key.key, self.home, attachment)
         receipt = {k: v for k, v in reply.items() if k != "agent"}
+        for entry in brief.get("channels", []):
+            for public_seat in entry.get("seats", []):
+                if public_seat["identity"] == seat.identity:
+                    public_seat["held"] = True
         receipt.update(role=self.role, identity_source=key.source, identity_claimed=True,
-                       peer_connection_verified=False, foundation=self.brief,
+                       peer_connection_verified=False, foundation=brief,
                        route_path=best.get(seat.channel) if reply["selection"] == "route" else None)
         return seat, receipt

@@ -795,3 +795,72 @@ def remote_channels(hub_id, *, role: str, key: str | None = None, attachment: st
         extra_headers=extra_headers,
         handle_response=lambda response, record: _checked_channels(
             response, record, role=role, key=key, attachment=attachment))
+
+
+def _public_hub_view(hub_id, operation, fields, validate, home, expected_project):
+    def handle(response, record):
+        if response.status == 404:
+            return None  # An earlier v1 hub has no optional roster/capabilities route.
+        if response.status != 200:
+            raise ValueError(f"The hub refused the {operation} request (HTTP {response.status}).")
+        try:
+            result = _json_request(_response_bytes(response))
+            if (not isinstance(result, dict) or result.get("project") != record["project"]
+                    or record["credential"] in json.dumps(result) or not validate(result)):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            raise ValueError(f"Invalid {operation} response from the paired hub") from None
+        return result
+
+    return _post_pinned(hub_id, "/v1/" + operation, fields, home=home, expected_project=expected_project,
+                        label=operation, handle_response=handle)
+
+
+def remote_roster(hub_id, *, limit=100, offset=0, home=None, expected_project=None):
+    """Read one page of channel seats for the grant. None means the hub predates the roster endpoint."""
+    if type(limit) is not int or not 1 <= limit <= 200 or type(offset) is not int or not 0 <= offset <= 1000000:
+        raise ValueError("invalid roster limit or offset")
+
+    def valid(page):
+        if (page.keys() != {"project", "seats", "has_more"} or type(page["has_more"]) is not bool
+                or not isinstance(page["seats"], list) or len(page["seats"]) > limit
+                or page["has_more"] and len(page["seats"]) != limit):
+            return False
+        seen = set()
+        fields = {"identity", "agent", "channel", "held", "held_by_you", "open", "last_activity", "machine_name"}
+        for seat in page["seats"]:
+            if not isinstance(seat, dict) or seat.keys() != fields:
+                return False
+            activity, machine = seat["last_activity"], seat["machine_name"]
+            if (not ID_PATTERN.fullmatch(seat["agent"]) or not CHANNEL.fullmatch(seat["channel"])
+                    or seat["identity"] != seat["agent"] + "-" + seat["channel"] or seat["identity"] in seen
+                    or type(seat["held"]) is not bool or type(seat["held_by_you"]) is not bool
+                    or type(seat["open"]) is not int or seat["open"] < 0
+                    or activity is not None and (type(activity) not in (int, float) or not math.isfinite(activity))
+                    or machine is not None and (not seat["held"] or not ID_PATTERN.fullmatch(machine))
+                    or seat["held_by_you"] and machine is None):
+                return False
+            seen.add(seat["identity"])
+        return True
+
+    return _public_hub_view(hub_id, "roster", {"limit": limit, "offset": offset}, valid, home, expected_project)
+
+
+def remote_capabilities(hub_id, *, home=None, expected_project=None):
+    """Read the authenticated hub's protocol, transports and operations. None on an older v1 hub."""
+    def valid(caps):
+        if (caps.keys() != {"project", "protocol", "server_version", "transports", "seat_ownership_by_transport",
+                            "network_operations", "send_allowed"} or type(caps["protocol"]) is not int
+                or caps["protocol"] != 1 or type(caps["send_allowed"]) is not bool
+                or len(caps["server_version"]) > 64
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+.][0-9A-Za-z.+-]+)?", caps["server_version"])):
+            return False
+        for names in (caps["transports"], caps["network_operations"]):
+            if (not isinstance(names, list) or not names or not all(ID_PATTERN.fullmatch(n) for n in names)
+                    or len(set(names)) != len(names)):
+                return False
+        ownership = caps["seat_ownership_by_transport"]
+        return (isinstance(ownership, dict) and set(ownership) == set(caps["transports"])
+                and all(isinstance(v, str) and 0 < len(v) <= 64 and v.isprintable() for v in ownership.values()))
+
+    return _public_hub_view(hub_id, "capabilities", {}, valid, home, expected_project)

@@ -16,9 +16,9 @@ import threading
 from . import __version__, pairing, tlspin
 from .grants import CREDENTIAL
 from .netlease import lease_v1, valid_attachment
-from .netapi import MAX_FRAME, V1_OPERATIONS, PairRateLimiter, WireError, _json_request, pair_v1
+from .netapi import MAX_FRAME, TRANSPORT_OWNERSHIP, V1_OPERATIONS, PairRateLimiter, WireError, _json_request, pair_v1
 from .netmail import mail_v1, wait_v1
-from .netseats import channels_v1, join_v1
+from .netseats import channels_v1, join_v1, roster_v1
 
 
 _BIND_NETWORKS = tuple(map(ipaddress.ip_network, (
@@ -200,9 +200,11 @@ class _Request(BaseHTTPRequestHandler):
         if len(attachments) > 1 or attachments and not valid_attachment(attachments[0]):
             raise WireError(400, "invalid attachment header")
         attachment = attachments[0] if attachments else None
+        if self.path == "/v1/roster":
+            return roster_v1(body, credential=credential, peer_ip=peer, store=self.server.store)
         if self.path == "/v1/join":
             return join_v1(body, credential=credential, peer_ip=peer, store=self.server.store, attachment=attachment)
-        if self.path != "/v1/hello":
+        if self.path not in ("/v1/hello", "/v1/capabilities"):
             keys = self.headers.get_all("X-Huddle-Seat-Key", [])
             if len(keys) > 1:
                 raise WireError(403, "one chat seat key is required")
@@ -216,6 +218,12 @@ class _Request(BaseHTTPRequestHandler):
                 return lease_v1(body, **auth)
             return mail_v1(self.path[4:], body, **auth)
         principal = self.server.store.authenticate(credential, peer_ip=peer)
+        if self.path == "/v1/capabilities":
+            if _json_request(body) != {}:
+                raise WireError(400, "capabilities requires an empty object")
+            return {"project": principal["project"], "protocol": 1, "server_version": __version__,
+                    "transports": list(TRANSPORT_OWNERSHIP), "seat_ownership_by_transport": TRANSPORT_OWNERSHIP,
+                    "network_operations": V1_OPERATIONS, "send_allowed": principal["send_allowed"]}
         if _json_request(body) != {}:
             raise WireError(400, "hello requires an empty object")
         grant = {key: principal[key] for key in ("roles", "channels", "aliases", "default_channel", "send_allowed")}

@@ -387,8 +387,7 @@ class Adapter:
                           workspace_source=place["workspace_source"])
             if place["binding"] == "paired":
                 project = RemoteProject(place, self.host, self._pairing_home, seat)
-                result.update(role=project.role, foundation=project.brief, transport="https",
-                              send_enabled=project.send_enabled)
+                result.update(project.info())
                 if seat is not None and project.joined == seat.identity:
                     result["joined"] = {"identity": seat.identity, "channel": seat.channel, "lease": "held"}
                 return result
@@ -659,12 +658,15 @@ class Adapter:
                         "timed_out": not rows}
 
     def channels(self, arguments: dict, meta: dict) -> dict:
-        workspace = _take(arguments, {"workspace": (str, None)})["workspace"]
+        given = _take(arguments, {"workspace": (str, None), "limit": (int, 100), "offset": (int, 0)})
         chat = self._known(meta)[1]
         seat = None if chat is None else self._active(chat)
-        place = self._place(self._pin(meta), workspace)
+        place = self._place(self._pin(meta), given["workspace"])
         if place["binding"] == "paired":
-            return RemoteProject(place, self.host, self._pairing_home, seat).listing()
+            return RemoteProject(place, self.host, self._pairing_home, seat).listing(limit=given["limit"],
+                                                                                   offset=given["offset"])
+        if "limit" in arguments or "offset" in arguments:
+            raise ProtocolError("limit and offset select a remote roster page")
         registration = place["registration"]
         root, project = Path(os.path.realpath(registration["root"])), registration["project"]
         routes = load_configuration(root)
@@ -732,7 +734,9 @@ class Adapter:
                  "when some is queued; bodies are read with huddle_read.", self.wait, READ,
                  {"seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": MAX_WAIT}}),
             tool("huddle_channels", "List the channels this chat's role can join, with the brief's purposes "
-                 "(reference data) and which seats are held.", self.channels, READ, {"workspace": _WORKSPACE}),
+                 "(reference data) and which seats are held. For an HTTPS hub, limit and offset page its seat roster.",
+                 self.channels, READ, {"workspace": _WORKSPACE, "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                                      "offset": {"type": "integer", "minimum": 0, "maximum": 1000000}}),
         ]
 
 

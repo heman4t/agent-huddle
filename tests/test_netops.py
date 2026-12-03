@@ -70,6 +70,40 @@ class NetworkOperationTests(unittest.TestCase):
         return self.post(self.writer, "send", {"sender": "builder-work", "recipient": "reader-work",
                                                "id": ident, "body": "private fixture"})
 
+    def test_roster_pages_and_capabilities_expose_only_scoped_public_facts(self):
+        self.join(self.writer, "builder")
+        self.join(self.reader, "reader")
+        self.send("listed")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("INSERT INTO seats VALUES(?,?,?,?)", ("demo", "operator-work", "fixture-local", 12))
+            db.execute("INSERT INTO seats VALUES(?,?,?,?)", ("demo", "operator-outside", "fixture-hidden", 12))
+        rows = []
+        for offset in (0, 2, 4):
+            page = self.post(self.reader, "roster", {"limit": 2, "offset": offset}, keyed=False)
+            self.assertEqual((page["project"], len(page["seats"]), page["has_more"]), ("demo", 2, offset < 4))
+            rows.extend(page["seats"])
+        seats = {r["identity"]: r for r in rows}
+        self.assertEqual(len(seats), 6)
+        self.assertNotIn("operator-outside", seats)
+        self.assertEqual(seats["reader-work"].keys(),
+                         {"agent", "channel", "identity", "held", "held_by_you", "open", "last_activity", "machine_name"})
+        self.assertEqual((seats["reader-work"]["machine_name"], seats["reader-work"]["held_by_you"],
+                          seats["reader-work"]["open"]), ("reader", True, 1))
+        self.assertEqual((seats["builder-work"]["machine_name"], seats["builder-work"]["held_by_you"]), ("builder", False))
+        self.assertTrue(seats["operator-work"]["held"])
+        self.assertIsNone(seats["operator-work"]["machine_name"])
+        self.assertFalse(seats["reader-spare"]["held"])
+        self.assertIsNone(seats["reader-spare"]["last_activity"])
+        self.post(self.reader, "roster", {"limit": True}, 400)
+        caps = self.post(self.reader, "capabilities", {}, keyed=False)
+        self.assertIn("roster", caps["network_operations"])
+        self.assertEqual(caps["seat_ownership_by_transport"]["huddle-https"], "machine-bound")
+        self.assertFalse(caps["send_allowed"])
+        self.assertTrue(self.post(self.writer, "capabilities", {}, keyed=False)["send_allowed"])
+        self.store.revoke(self.reader["machine_id"], project="demo")
+        for operation in ("roster", "capabilities"):
+            self.post(self.reader, operation, {}, 401, keyed=False)
+
     def test_channels_before_join_are_grant_scoped_and_keyed_info_does_not_renew(self):
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
             db.execute("INSERT INTO seats VALUES('demo','reader-hidden','private-local-session',10)")

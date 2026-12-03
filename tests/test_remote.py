@@ -801,6 +801,18 @@ class RemoteMailTests(TestCase):
 
 
 class RemoteAdapterClientTests(TestCase):
+    def test_optional_roster_and_capabilities_fall_back_only_for_an_older_hub(self):
+        for fetch in (remote.remote_roster, remote.remote_capabilities):
+            self.conn.getresponse.return_value = Reply(status=404)
+            self.assertIsNone(fetch(self.hub, expected_project="demo"))
+            for status in (401, 403, 503):
+                self.conn.getresponse.return_value = Reply(status=status)
+                with self.assertRaisesRegex(ValueError, str(status)):
+                    fetch(self.hub, expected_project="demo")
+            self.conn.getresponse.return_value = Reply(json.dumps({"project": "other"}).encode())
+            with self.assertRaises(ValueError):
+                fetch(self.hub, expected_project="demo")
+
     def setUp(self):
         from agent_huddle import clientconf, tlspin
         self.der = tlspin.certificate(bytes(range(32)))
