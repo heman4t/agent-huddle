@@ -6,6 +6,7 @@ in `<mailbox>/hub/service.json` and refuses to overwrite or remove foreign or ha
 """
 from __future__ import annotations
 
+import getpass
 import hashlib
 import json
 import os
@@ -26,6 +27,7 @@ from .snapshot import _sync_dir
 _DEFAULT = ("127.0.0.1", 8770)
 _RECEIPT_KEYS = frozenset({"schema", "platform", "service_id", "label", "unit_name",
                            "unit_path", "sha256", "endpoint", "argv"})
+_OPTIONAL_RECEIPT_KEYS = frozenset({"activated", "previous_sha256"})
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -161,7 +163,8 @@ def _read_receipt(receipt_path: Path, *, platform_name: str, service_id: str,
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
     except (UnicodeError, ValueError, RecursionError):
         raise ValueError(f"invalid service receipt: {receipt_path}") from None
-    if (not isinstance(data, dict) or data.keys() != _RECEIPT_KEYS
+    if (not isinstance(data, dict) or not _RECEIPT_KEYS <= data.keys()
+            or data.keys() - (_RECEIPT_KEYS | _OPTIONAL_RECEIPT_KEYS)
             or type(data["schema"]) is not int or data["schema"] != 1
             or data["platform"] != platform_name
             or data["service_id"] != service_id
@@ -170,13 +173,40 @@ def _read_receipt(receipt_path: Path, *, platform_name: str, service_id: str,
             or not isinstance(data["label"], str) or not data["label"]
             or not isinstance(data["sha256"], str) or not _SHA256.fullmatch(data["sha256"])
             or not isinstance(data["endpoint"], str)
-            or not isinstance(data["argv"], list) or not all(isinstance(x, str) for x in data["argv"])):
+            or not isinstance(data["argv"], list) or not all(isinstance(x, str) for x in data["argv"])
+            or "activated" in data and type(data["activated"]) is not bool
+            or data.get("previous_sha256") is not None
+            and (not isinstance(data["previous_sha256"], str) or not _SHA256.fullmatch(data["previous_sha256"]))):
         raise ValueError(f"service receipt does not match this user service unit: {receipt_path}")
     return data
 
 
 def _receipt_bytes(receipt: dict) -> bytes:
     return (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _receipt_matches_unit(receipt: dict, unit_hash: str) -> bool:
+    if unit_hash == receipt["sha256"]:
+        return True
+    return not receipt.get("activated", True) and receipt.get("previous_sha256") == unit_hash
+
+
+def _linger_enabled(*, home: Path | None, linger_dir: Path | None, user: str | None) -> bool:
+    """True only when systemd's per-user linger marker file can be confirmed present."""
+    if linger_dir is None:
+        if home is not None:
+            return False  # Isolated fake-home tests never inspect the real host's /var/lib/systemd/linger.
+        linger_dir = Path("/var/lib/systemd/linger")
+    try:
+        username = getpass.getuser() if user is None else user
+    except OSError:
+        return False
+    if not username or "/" in username or "\\" in username or username in (".", ".."):
+        return False
+    try:
+        return (Path(linger_dir) / username).is_file()
+    except OSError:
+        return False
 
 
 def _manager_commands(platform_name: str, label: str, unit_name: str, unit_path: Path,
@@ -191,6 +221,12 @@ def _manager_commands(platform_name: str, label: str, unit_name: str, unit_path:
             return cmds
         return [["launchctl", "bootout", f"{domain}/{label}"]]
     if action == "install":
+        if updating:
+            return [
+                ["systemctl", "--user", "daemon-reload"],
+                ["systemctl", "--user", "enable", unit_name],
+                ["systemctl", "--user", "restart", unit_name],
+            ]
         return [
             ["systemctl", "--user", "daemon-reload"],
             ["systemctl", "--user", "enable", "--now", unit_name],
@@ -234,7 +270,8 @@ def _resolve_platform(platform: str | None) -> str | None:
 def manage_service(root: Path, hub: Path, *, action: str, bind: str | None = None, port: int | None = None,
                    yes: bool = False, home: Path | None = None, xdg_config_home: Path | None = None,
                    platform: str | None = None, python: Path | None = None,
-                   uid: int | None = None, runner=None) -> dict:
+                   uid: int | None = None, runner=None,
+                   linger_dir: Path | None = None, user: str | None = None) -> dict:
     """Plan or apply `serve --install` / `serve --uninstall` for one mailbox hub."""
     if action not in ("install", "uninstall"):
         raise ValueError("service action must be install or uninstall")
@@ -288,15 +325,20 @@ def manage_service(root: Path, hub: Path, *, action: str, bind: str | None = Non
             if existing is not None:
                 if receipt is None:
                     raise ValueError(f"refusing to overwrite unmanaged service unit: {unit_path}")
-                if _file_hash(existing) != receipt["sha256"]:
+                if not _receipt_matches_unit(receipt, _file_hash(existing)):
                     raise ValueError(f"managed service unit changed after install: {unit_path}")
             return receipt, existing
 
         receipt, existing = inspect_install()
-        updating = existing is not None and existing != content
-        unchanged = existing is not None and existing == content and receipt is not None and receipt["sha256"] == digest
+        activated = receipt is not None and receipt.get("activated", True)
+        unchanged = (existing is not None and existing == content and receipt is not None
+                     and receipt["sha256"] == digest and activated)
+        updating = existing is not None and (existing != content or not activated)
         commands = _manager_commands(platform_name, label, unit_name, unit_path,
                                      action="install", uid=active_uid, updating=updating)
+        notes = []
+        if platform_name == "systemd" and not _linger_enabled(home=home, linger_dir=linger_dir, user=user):
+            notes.append("Linux user services stop on logout unless lingering is enabled; run: loginctl enable-linger")
         report = {
             "action": "install",
             "dry_run": not yes,
@@ -311,23 +353,37 @@ def manage_service(root: Path, hub: Path, *, action: str, bind: str | None = Non
             "sha256": digest,
             "content": content.decode("utf-8"),
             "commands": commands,
+            "notes": notes,
         }
         if not yes:
-            report["status"] = "unchanged" if unchanged else ("would_update" if existing is not None else "would_install")
+            if unchanged:
+                report["status"] = "unchanged"
+            elif existing is not None and existing == content and not activated:
+                report["status"] = "would_activate"
+            elif existing is not None:
+                report["status"] = "would_update"
+            else:
+                report["status"] = "would_install"
             return report
 
         hub.mkdir(mode=0o700, exist_ok=True)
         _private(hub, directory=True)
         with binding_lock(hub):
             receipt, existing = inspect_install()
-            if existing is not None and existing == content and receipt is not None and receipt["sha256"] == digest:
+            activated = receipt is not None and receipt.get("activated", True)
+            if (existing is not None and existing == content and receipt is not None
+                    and receipt["sha256"] == digest and activated):
                 report["status"] = "unchanged"
                 return report
-            updating = existing is not None
+            updating = existing is not None and (existing != content or not activated)
+            was_activated = existing is not None and receipt is not None and activated
+            fresh_install = existing is None or (not was_activated and receipt is not None
+                                                 and receipt.get("previous_sha256") is None)
             commands = _manager_commands(platform_name, label, unit_name, unit_path,
                                          action="install", uid=active_uid, updating=updating)
             report["commands"] = commands
-            new_receipt = {
+            prev_hash = None if existing is None else _file_hash(existing)
+            base_receipt = {
                 "schema": 1,
                 "platform": platform_name,
                 "service_id": service_id,
@@ -338,11 +394,23 @@ def manage_service(root: Path, hub: Path, *, action: str, bind: str | None = Non
                 "endpoint": endpoint,
                 "argv": argv,
             }
-            new_receipt_bytes = _receipt_bytes(new_receipt)
+            pending_receipt = {**base_receipt, "activated": False, "previous_sha256": prev_hash}
+            final_receipt = {**base_receipt, "activated": True}
             prev_receipt_bytes = _receipt_bytes(receipt) if receipt is not None else None
-            _setup_write(unit_path, content, mode=0o600, missing=(existing is None),
-                         expected=None if existing is None else _file_hash(existing))
-            _setup_write(receipt_path, new_receipt_bytes, mode=0o600)
+            # Write the intent receipt before publishing the unit so a receipt write failure can never strand a
+            # fresh unit file as foreign, and an interruption before activation is detected on retry.
+            _setup_write(receipt_path, _receipt_bytes(pending_receipt), mode=0o600)
+            try:
+                if existing != content:
+                    _setup_write(unit_path, content, mode=0o600, missing=(existing is None),
+                                 expected=prev_hash)
+            except (OSError, ValueError):
+                if prev_receipt_bytes is None:
+                    receipt_path.unlink(missing_ok=True)
+                    _sync_dir(hub)
+                else:
+                    _setup_write(receipt_path, prev_receipt_bytes, mode=0o600)
+                raise
             try:
                 if platform_name == "launchd":
                     if updating:
@@ -354,7 +422,7 @@ def manage_service(root: Path, hub: Path, *, action: str, bind: str | None = Non
                     for cmd in commands:
                         _run_step(exec_runner, cmd)
             except ValueError as error:
-                if existing is None:
+                if fresh_install:
                     unit_path.unlink(missing_ok=True)
                     _sync_dir(unit_path.parent)
                     receipt_path.unlink(missing_ok=True)
@@ -369,12 +437,15 @@ def manage_service(root: Path, hub: Path, *, action: str, bind: str | None = Non
                     except ValueError:
                         pass
                 else:
-                    try:
-                        _run_step(exec_runner, ["systemctl", "--user", "daemon-reload"])
-                    except ValueError:
-                        pass
+                    for restore_cmd in (["systemctl", "--user", "daemon-reload"],
+                                        ["systemctl", "--user", "restart", unit_name]):
+                        try:
+                            _run_step(exec_runner, restore_cmd)
+                        except ValueError:
+                            pass
                 raise ValueError(f"service update failed ({error}); previous unit was restored") from None
-        report["status"] = "updated" if updating else "installed"
+            _setup_write(receipt_path, _receipt_bytes(final_receipt), mode=0o600)
+        report["status"] = "updated" if was_activated else "installed"
         return report
 
     # action == "uninstall"
@@ -385,7 +456,7 @@ def manage_service(root: Path, hub: Path, *, action: str, bind: str | None = Non
         if existing is not None:
             if receipt is None:
                 raise ValueError(f"refusing to remove unmanaged service unit without receipt: {unit_path}")
-            if _file_hash(existing) != receipt["sha256"]:
+            if not _receipt_matches_unit(receipt, _file_hash(existing)):
                 raise ValueError(f"managed service unit changed after install; refusing to remove: {unit_path}")
         return receipt, existing
 

@@ -409,3 +409,154 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(plan["dry_run"])
         self.assertEqual(plan["status"], "would_install")
         self.assertFalse(Path(plan["unit_path"]).exists())
+
+    def test_systemd_update_restarts_and_rollback_restores_running_unit_and_linger_note(self):
+        # 1. Preview notes missing loginctl enable-linger when linger file is absent
+        linger_dir = self.top / "linger"
+        linger_dir.mkdir(mode=0o700)
+        plan_no_linger = service.manage_service(
+            self.root, self.hub, action="install", bind="127.0.0.1", port=8770,
+            yes=False, home=self.home, xdg_config_home=self.xdg,
+            platform="linux", python=self.python, runner=self.runner(),
+            linger_dir=linger_dir, user="alice",
+        )
+        self.assertTrue(any("loginctl enable-linger" in n for n in plan_no_linger["notes"]))
+
+        # When linger file exists for the user, the note is omitted
+        (linger_dir / "alice").write_text("", encoding="utf-8")
+        plan_with_linger = service.manage_service(
+            self.root, self.hub, action="install", bind="127.0.0.1", port=8770,
+            yes=False, home=self.home, xdg_config_home=self.xdg,
+            platform="linux", python=self.python, runner=self.runner(),
+            linger_dir=linger_dir, user="alice",
+        )
+        self.assertEqual(plan_with_linger["notes"], [])
+
+        # 2. Fresh install uses daemon-reload + enable --now
+        installed = service.manage_service(
+            self.root, self.hub, action="install", bind="127.0.0.1", port=8770,
+            yes=True, home=self.home, xdg_config_home=self.xdg,
+            platform="linux", python=self.python, runner=self.runner(),
+            linger_dir=linger_dir, user="alice",
+        )
+        unit_path = Path(installed["unit_path"])
+        receipt_path = Path(installed["receipt_path"])
+        before_unit = unit_path.read_bytes()
+        before_receipt = receipt_path.read_bytes()
+        self.assertEqual(self.calls, [
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable", "--now", installed["unit_name"]],
+        ])
+
+        # 3. Updating bind/port runs daemon-reload, enable, and explicit restart
+        self.calls.clear()
+        updated = service.manage_service(
+            self.root, self.hub, action="install", bind="127.0.0.1", port=8771,
+            yes=True, home=self.home, xdg_config_home=self.xdg,
+            platform="linux", python=self.python, runner=self.runner(),
+            linger_dir=linger_dir, user="alice",
+        )
+        self.assertEqual(updated["status"], "updated")
+        self.assertEqual(self.calls, [
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable", installed["unit_name"]],
+            ["systemctl", "--user", "restart", installed["unit_name"]],
+        ])
+        updated_unit = unit_path.read_bytes()
+        updated_receipt = receipt_path.read_bytes()
+
+        # 4. Update failure restores prior unit + receipt AND restarts prior running service
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, "restored"):
+            service.manage_service(
+                self.root, self.hub, action="install", bind="127.0.0.1", port=8772,
+                yes=True, home=self.home, xdg_config_home=self.xdg,
+                platform="linux", python=self.python, linger_dir=linger_dir, user="alice",
+                runner=self.runner([
+                    lambda argv: _ok(argv),  # daemon-reload new
+                    lambda argv: _ok(argv),  # enable new
+                    lambda argv: _fail(argv, 1, stderr="restart failed"),  # restart new
+                    lambda argv: _ok(argv),  # daemon-reload restored
+                    lambda argv: _ok(argv),  # restart restored
+                ]),
+            )
+        self.assertEqual(unit_path.read_bytes(), updated_unit)
+        self.assertEqual(receipt_path.read_bytes(), updated_receipt)
+        self.assertEqual(self.calls[-2:], [
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "restart", installed["unit_name"]],
+        ])
+        self.assertNotEqual(updated_unit, before_unit)
+        self.assertNotEqual(updated_receipt, before_receipt)
+
+    def test_interrupted_install_recovers_activation_and_receipt_write_failure_never_strands_unit(self):
+        # 1. If writing the intent receipt fails before publishing the unit, no unit file is stranded as foreign
+        plan = service.manage_service(
+            self.root, self.hub, action="install", bind="127.0.0.1", port=8770,
+            yes=False, home=self.home, platform="darwin", python=self.python, uid=501,
+            runner=self.runner(),
+        )
+        unit_path = Path(plan["unit_path"])
+        receipt_path = Path(plan["receipt_path"])
+        real_write = service._setup_write
+
+        def fail_receipt(path, *args, **kwargs):
+            if path == receipt_path:
+                raise OSError("disk full")
+            return real_write(path, *args, **kwargs)
+
+        with mock.patch.object(service, "_setup_write", side_effect=fail_receipt):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                service.manage_service(
+                    self.root, self.hub, action="install", bind="127.0.0.1", port=8770,
+                    yes=True, home=self.home, platform="darwin", python=self.python, uid=501,
+                    runner=self.runner(),
+                )
+        self.assertFalse(unit_path.exists())
+        self.assertFalse(receipt_path.exists())
+
+        # Subsequent retry succeeds cleanly (not treated as foreign!)
+        ok = service.manage_service(
+            self.root, self.hub, action="install", bind="127.0.0.1", port=8770,
+            yes=True, home=self.home, platform="darwin", python=self.python, uid=501,
+            runner=self.runner(),
+        )
+        self.assertEqual(ok["status"], "installed")
+
+        # 2. Simulate crash after unit + intent receipt written (activated=False) before manager activation
+        rec = json.loads(receipt_path.read_text(encoding="utf-8"))
+        rec["activated"] = False
+        rec["previous_sha256"] = None
+        receipt_path.write_text(json.dumps(rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        self.calls.clear()
+        preview = service.manage_service(
+            self.root, self.hub, action="install", bind="127.0.0.1", port=8770,
+            yes=False, home=self.home, platform="darwin", python=self.python, uid=501,
+            runner=self.runner(),
+        )
+        self.assertEqual(preview["status"], "would_activate")
+        self.assertEqual(self.calls, [])
+
+        # Apply retries activation instead of falsely claiming unchanged, then marks activated=True
+        recovered = service.manage_service(
+            self.root, self.hub, action="install", bind="127.0.0.1", port=8770,
+            yes=True, home=self.home, platform="darwin", python=self.python, uid=501,
+            runner=self.runner(),
+        )
+        self.assertEqual(recovered["status"], "installed")
+        self.assertEqual(self.calls, [
+            ["launchctl", "bootout", f"gui/501/{plan['label']}"],
+            ["launchctl", "bootstrap", "gui/501", str(unit_path)],
+        ])
+        self.assertTrue(json.loads(receipt_path.read_text(encoding="utf-8"))["activated"])
+
+        # After recovery, identical install is truly unchanged
+        self.calls.clear()
+        unchanged = service.manage_service(
+            self.root, self.hub, action="install", bind="127.0.0.1", port=8770,
+            yes=True, home=self.home, platform="darwin", python=self.python, uid=501,
+            runner=self.runner(),
+        )
+        self.assertEqual(unchanged["status"], "unchanged")
+        self.assertEqual(self.calls, [])
