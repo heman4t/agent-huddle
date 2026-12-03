@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (unreleased)
+
+- Chats on paired machines can join the same channel over pinned HTTPS. Start the foreground hub with
+  `serve`, issue a single-use invite with `remote invite`, and run `remote join` and `remote bind` on the
+  joining machine. The owner can restrict roles, channels, sending, source network and grant lifetime.
+- In a remotely bound checkout, the stdio adapter can discover the project, join a seat, exchange messages,
+  wait for mail, acknowledge or withdraw a message and leave. Retrying a send with its original ID returns
+  the stored result. Remote inbox and message reads identify the sending machine, with a null origin for
+  messages created locally.
+- `remote list` shows paired machines. `remote revoke` ends a machine's access and releases its seats.
+  `remote status` verifies the saved pairing. On the joining machine, `remote forget` removes the saved
+  credential so the owner can pair again using a new invite.
 
 - The quickstart and tutorial use a dedicated demo mailbox. The install guide shows a roster that
   Claude Code and Gemini CLI can join, and the upgrade guide covers existing fixed-identity seats.
