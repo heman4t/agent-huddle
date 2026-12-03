@@ -1,17 +1,67 @@
 """Grant-scoped, machine-bound channel seat claims for the foreground hub."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import json
 import re
 import time
 
 from .channels import CHANNEL, ProtocolError
 from .cli import ID_PATTERN, load_configuration
+from .diagnostics import _schema
+from .mailbox_ops import _ExistingMailbox
 from .netapi import WireError, _json_request
 from .team import claim_channel
 
 
 _CHAT_KEY = re.compile(r"m1-[A-Z2-7]{26}")
 _LEASE_SECONDS = 600
+
+
+@contextmanager
+def grant_snapshot(store, credential, peer_ip):
+    """Authenticate the bearer and read its mailbox through one query-only connection."""
+    identity = store._credential(credential, peer_ip)
+    with store._connection(mailbox=True, read_only=True) as db:
+        yield db, store._principal(db, "net", *identity)
+
+
+def channels_v1(raw, *, key, credential, peer_ip, store):
+    with grant_snapshot(store, credential, peer_ip) as (db, grant):
+        fields = _json_request(raw)
+        if (not isinstance(fields, dict) or fields.keys() != {"role"} or not isinstance(fields["role"], str)
+                or not ID_PATTERN.fullmatch(fields["role"])):
+            raise WireError(400, "channels requires a role")
+        role, project = fields["role"], grant["project"]
+        routes = load_configuration(store.path.parent)
+        roles = routes.get(project, ())
+        if role not in grant["roles"] or role not in roles:
+            raise WireError(403, "role outside current grant or project roster")
+        _schema(db, previous=True)
+        rows = _ExistingMailbox(db, routes).channels(project, role, None)
+        held = {row["channel"]: row["held"] for row in rows}
+        allowed, default = grant["channels"], grant["default_channel"]
+        names = set(held if allowed is None else allowed)
+        if default is not None:
+            names.add(default)
+        result = {"project": project, "role": role, "roles": sorted(roles), "default_channel": default,
+                  "channels": [{"channel": name, "held": held.get(name, False)} for name in sorted(names)]}
+        if key is not None:
+            if not isinstance(key, str) or not _CHAT_KEY.fullmatch(key):
+                raise WireError(400, "invalid chat key")
+            result["joined"] = None
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_seats'").fetchone():
+                machine = grant["machine_id"]
+                row = db.execute("""SELECT s.identity FROM seats s JOIN remote_seats r
+                    ON s.project=r.project AND s.identity=r.identity AND s.session=r.session
+                    WHERE s.project=? AND s.session=? AND r.machine_id=? AND r.role=?""",
+                                 (project, f"r.{machine}.{key}", machine, role)).fetchone()
+                if row and any(item["identity"] == row[0] and item["channel"] in names for item in rows):
+                    result["joined"] = row[0]
+        public = json.dumps(result)
+        if credential in public or key is not None and key in public:
+            raise WireError(403, "channel listing contains a private authentication value")
+        return result
 
 
 def _join_fields(raw):

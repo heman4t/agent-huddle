@@ -8,9 +8,13 @@ import time
 from . import netaudit
 from .channels import ProtocolError, parse_seat
 from .cli import ID_PATTERN, load_configuration
-from .mailbox_ops import _ExistingMailbox, inbox_page, recipient_message
+from .mailbox_ops import LISTED, _ExistingMailbox, inbox_page, recipient_message, tool_text
 from .netapi import WireError, _json_request, _send_fields, apply_send
-from .netseats import _CHAT_KEY
+from .netseats import _CHAT_KEY, grant_snapshot
+
+
+# The steps a recipient may record, as huddle_ack takes them; queued is where a message starts.
+_ACK_STATES = frozenset(("received", "running", "completed", "failed"))
 
 
 @dataclass(frozen=True)
@@ -18,6 +22,7 @@ class _Seat:
     project: str
     identity: str
     session: str = field(repr=False)
+    channel: str
 
 
 def _held_seat(db, grant, routes, key):
@@ -37,7 +42,7 @@ def _held_seat(db, grant, routes, key):
     if (role != row[1] or role not in grant["roles"] or channel is None
             or grant["channels"] is not None and channel not in grant["channels"]):
         raise WireError(403, "seat outside the current machine grant")
-    return _Seat(project, row[0], session)
+    return _Seat(project, row[0], session, channel)
 
 
 def _read(operation, raw, box, seat):
@@ -66,9 +71,117 @@ def _read(operation, raw, box, seat):
     return page
 
 
+def _ack(raw, box, seat):
+    """One acknowledgement step by the bound seat, through the CLI's state machine.
+
+    Acknowledging is the recipient's own bookkeeping, so it needs no send grant. A missing ID and another seat's message
+    answer alike, as for show.
+    """
+    fields = _json_request(raw)
+    # The CLI checks the ID's pattern; a non-text ID would reach it as a TypeError.
+    if (not isinstance(fields, dict) or fields.keys() != {"agent", "id", "state"}
+            or not isinstance(fields["agent"], str) or not isinstance(fields["id"], str)):
+        raise WireError(400, "ack requires exactly agent, id and state")
+    if not isinstance(fields["state"], str) or fields["state"] not in _ACK_STATES:
+        raise WireError(400, "state must be received, running, completed or failed")
+    if fields["agent"] != seat.identity:
+        raise WireError(403, "ack requires the bound channel seat")
+    try:
+        # _held_seat checked this session in the same transaction, so only the message's own rules can refuse here.
+        message = box.ack(seat.project, seat.identity, fields["id"], fields["state"], seat.session)
+    except ProtocolError as error:
+        text = tool_text(error)
+        raise WireError(404 if text == "message unavailable" else 400, text) from None
+    return {"message_id": message.message_id, "state": message.state}
+
+
+def _seat_fields(raw, required, seat):
+    fields = _json_request(raw)
+    if (not isinstance(fields, dict) or fields.keys() != required or not isinstance(fields["agent"], str)
+            or "id" in required and (not isinstance(fields["id"], str) or not ID_PATTERN.fullmatch(fields["id"]))):
+        raise WireError(400, "invalid mailbox operation fields")
+    if fields["agent"] != seat.identity:
+        raise WireError(403, "operation requires the bound channel seat")
+    return fields
+
+
+def _change(operation, raw, box, seat, grant, key, credential):
+    if operation == "leave":
+        _seat_fields(raw, {"agent"}, seat)
+        role = parse_seat(box.routes[seat.project], seat.identity)[0]
+        box.membership(seat.project, role, seat.channel, seat.session, leave=True)
+        return {"project": seat.project, "identity": seat.identity, "channel": seat.channel, "status": "left"}
+    fields = _seat_fields(raw, {"agent", "id"}, seat)
+    ident = fields["id"]
+    if key in ident or credential in ident:
+        raise WireError(400, "message id contains a private authentication value")
+    try:
+        if not grant["send_allowed"]:
+            raise WireError(403, "machine grant does not allow withdrawal")
+        if netaudit.origin(box.db, seat.project, ident) != grant["machine_id"]:
+            raise WireError(404, "message unavailable")
+        message = box.withdraw(seat.project, seat.identity, ident, seat.session)
+    except ProtocolError as error:
+        public = tool_text(error)
+        raise WireError(404 if public == "message unavailable" else 400, public) from None
+    return {"message_id": message.message_id, "state": message.state}
+
+
+def _public(result, key, credential):
+    visible = json.dumps(result)
+    if key in visible or credential in visible:
+        raise WireError(403, "mail contains a private authentication value")
+    return result
+
+
+def _renew(db, seat):
+    db.execute("UPDATE remote_seats SET renewed_at=? WHERE project=? AND identity=? AND session=?",
+               (time.time(), seat.project, seat.identity, seat.session))
+
+
+def _queued(db, seat):
+    rows = db.execute(f"""SELECT {",".join(LISTED)} FROM messages WHERE project=? AND recipient=?
+        AND state='queued' AND expires_at>? AND body!='' ORDER BY created_at,message_id LIMIT 21""",
+                      (seat.project, seat.identity, time.time())).fetchall()
+    messages = [{**dict(zip(LISTED, row)), "from_machine": netaudit.origin(db, seat.project, row[0])} for row in rows[:20]]
+    return {"messages": messages, "has_more": len(rows) > 20, "timed_out": not rows}
+
+
+def wait_v1(raw, *, key, credential, peer_ip, store, pause=time.sleep):
+    """Release the database between polls. A concurrent local writer or revoker needs no notification socket."""
+    started = time.monotonic()
+    with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
+        seat = _held_seat(db, grant, load_configuration(store.path.parent), key)
+        fields = _seat_fields(raw, {"agent", "seconds"}, seat)
+        seconds = fields["seconds"]
+        if type(seconds) not in (int, float) or not 0 < seconds <= 45:
+            raise WireError(400, "seconds must be greater than zero and at most 45")
+        deadline = started + seconds
+        _renew(db, seat)
+        result = _queued(db, seat)
+        if result["messages"]:
+            return _public(result, key, credential)
+    while True:
+        pause(max(0, min(0.1, deadline - time.monotonic())))
+        with grant_snapshot(store, credential, peer_ip) as (db, grant):
+            active = _held_seat(db, grant, load_configuration(store.path.parent), key)
+            if active != seat:
+                raise WireError(403, "a held chat seat is required")
+            if time.monotonic() < deadline and not _queued(db, seat)["messages"]:
+                continue
+        # Serialize the final notice and authorization with revoke, including on a WAL mailbox.
+        with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
+            active = _held_seat(db, grant, load_configuration(store.path.parent), key)
+            if active != seat:
+                raise WireError(403, "a held chat seat is required")
+            result = _queued(db, seat)
+            if result["messages"] or time.monotonic() >= deadline:
+                return _public(result, key, credential)
+
+
 def mail_v1(operation, raw, *, key, credential, peer_ip, store):
     """Recheck machine, grant and current seat together with the mail operation and its provenance."""
-    if operation not in ("send", "inbox", "show"):
+    if operation not in ("send", "inbox", "show", "ack", "withdraw", "leave"):
         raise WireError(404, "unknown operation")
     with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
         routes = load_configuration(store.path.parent)
@@ -88,13 +201,23 @@ def mail_v1(operation, raw, *, key, credential, peer_ip, store):
             result = apply_send(fields, box, seat)
             netaudit.record_send(db, project=seat.project, message_id=fields["id"], machine_id=machine,
                                  size=len(fields["body"].encode("utf-8")), created_at=result["created_at"])
-        else:
+        elif operation == "ack":
+            box.retire_finished(project=seat.project)
+            try:
+                result = _ack(raw, box, seat)
+            except WireError as error:
+                if key in str(error) or credential in str(error):
+                    raise WireError(400, "message id contains a private authentication value") from None
+                raise
+        elif operation in ("inbox", "show"):
             result = _read(operation, raw, box, seat)
-            visible = json.dumps(result)
-            if key in visible or credential in visible:
-                raise WireError(403, "mail contains a private authentication value")
-        db.execute("UPDATE remote_seats SET renewed_at=? WHERE project=? AND identity=? AND session=?",
-                   (time.time(), seat.project, seat.identity, seat.session))
+        else:
+            if operation == "withdraw":
+                box.retire_finished(project=seat.project)
+            result = _change(operation, raw, box, seat, grant, key, credential)
+        _public(result, key, credential)
+        if operation != "leave":
+            _renew(db, seat)
     if operation == "send":
         # A post-commit failure leaves a durable audit entry. Retrying the original ID returns the same message.
         try:

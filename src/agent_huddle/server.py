@@ -7,6 +7,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import select
 import socket
 import socketserver
 import ssl
@@ -15,8 +16,8 @@ import threading
 from . import __version__, pairing, tlspin
 from .grants import CREDENTIAL
 from .netapi import MAX_FRAME, V1_OPERATIONS, PairRateLimiter, WireError, _json_request, pair_v1
-from .netmail import mail_v1
-from .netseats import join_v1
+from .netmail import mail_v1, wait_v1
+from .netseats import channels_v1, join_v1
 
 
 _BIND_NETWORKS = tuple(map(ipaddress.ip_network, (
@@ -198,14 +199,34 @@ class _Request(BaseHTTPRequestHandler):
             return join_v1(body, credential=credential, peer_ip=peer, store=self.server.store)
         if self.path != "/v1/hello":
             keys = self.headers.get_all("X-Huddle-Seat-Key", [])
-            return mail_v1(self.path[4:], body, key=keys[0] if len(keys) == 1 else None,
-                           credential=credential, peer_ip=peer, store=self.server.store)
+            if len(keys) > 1:
+                raise WireError(403, "one chat seat key is required")
+            auth = dict(key=keys[0] if keys else None, credential=credential, peer_ip=peer, store=self.server.store)
+            if self.path == "/v1/channels":
+                return channels_v1(body, **auth)
+            if self.path == "/v1/wait":
+                return wait_v1(body, pause=self._wait_peer, **auth)
+            return mail_v1(self.path[4:], body, **auth)
         principal = self.server.store.authenticate(credential, peer_ip=peer)
         if _json_request(body) != {}:
             raise WireError(400, "hello requires an empty object")
         grant = {key: principal[key] for key in ("roles", "channels", "aliases", "default_channel", "send_allowed")}
         return {"hub_id": principal["hub_id"], "project": principal["project"], "grant": grant,
                 "server_version": __version__, "protocol": 1}
+
+    def _wait_peer(self, seconds):
+        # A wait consumes one request per TLS connection. EOF or further application bytes end it.
+        if not select.select([self.connection], [], [], seconds)[0]:
+            return
+        timeout = self.connection.gettimeout()
+        try:
+            self.connection.setblocking(False)
+            self.connection.recv(1)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return  # TLS processed a control record without receiving application bytes or EOF.
+        finally:
+            self.connection.settimeout(timeout)
+        raise ConnectionAbortedError("wait connection closed")
 
     def _read_body(self):
         if "Origin" in self.headers:
