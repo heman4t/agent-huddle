@@ -180,6 +180,30 @@ def load_saved_pairing(hub_id, *, home=None) -> SavedPairing:
     return SavedPairing(record, _checked_record(record, hub_id))
 
 
+def pairing_for_checkout(checkout, *, home=None) -> tuple[str, str] | None:
+    """Find the one private grant naming this checkout's origin. Return public hub and project IDs only."""
+    from .workspace import git_origin
+    hubs = _hubs(home)
+    try:
+        hubs.lstat()
+    except FileNotFoundError:
+        return None
+    _usable_dir(hubs, private=True)
+    origin = git_origin(checkout)
+    if origin is None:
+        return None
+    match = None
+    for path in hubs.iterdir():
+        if path.suffix != ".json" or not _MACHINE_ID.fullmatch(path.stem):
+            continue
+        record = load_saved_pairing(path.stem, home=home).record
+        if origin in record["repo_ids"]:
+            if match is not None:
+                raise ValueError("multiple saved hubs grant this repository; bind this checkout to the intended hub")
+            match = (record["hub_id"], record["project"])
+    return match
+
+
 def forget_pairing(hub_id, *, home=None) -> dict:
     """Forget only the named private pairing. Keep a pairing saved after this operation observed its target."""
     hubs = _hubs(home)
@@ -226,6 +250,10 @@ def bound_hub_project(workspace) -> tuple[str, str]:
         raise ValueError("workspace has no remote binding") from None
     else:
         raise ValueError("workspace is bound to a local team")
+    return _marker_project(path)
+
+
+def _marker_project(path) -> tuple[str, str]:
     _setup_path(path)
     _owned(path, "remote workspace descriptor")
     with path.open("rb") as stream:
@@ -244,6 +272,14 @@ def bound_hub_project(workspace) -> tuple[str, str]:
     except (TypeError, ValueError, RecursionError):
         raise ValueError("invalid public remote workspace descriptor") from None
     return obj["hub_id"], obj["project"]
+
+
+def paired_marker_project(path, *, home=None) -> tuple[str, str]:
+    """Verify the project at a marker located by discover() against that hub's saved pairing."""
+    hub_id, project = _marker_project(path)
+    if load_saved_pairing(hub_id, home=home).record["project"] != project:
+        raise ValueError("workspace project differs from the saved pairing")
+    return hub_id, project
 
 
 def bound_hub_id(workspace) -> str:
