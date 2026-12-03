@@ -488,16 +488,8 @@ def _checked_inbox(response, record, *, key: str, max_items: int) -> dict:
                 or type(reply["has_more"]) is not bool or not isinstance(reply["messages"], list)
                 or len(reply["messages"]) > max_items):
             raise ValueError
-        for item in reply["messages"]:
-            if (not isinstance(item, dict) or item.keys() != _INBOX_ITEM_FIELDS
-                    or not isinstance(item["message_id"], str) or not ID_PATTERN.fullmatch(item["message_id"])
-                    or not isinstance(item["sender"], str) or not ID_PATTERN.fullmatch(item["sender"])
-                    or not isinstance(item["state"], str) or item["state"] not in _MSG_STATES
-                    or not isinstance(item["kind"], str) or item["kind"] not in KINDS
-                    or not _finite_number(item["created_at"]) or not _finite_number(item["expires_at"])
-                    or item["expires_at"] < item["created_at"]
-                    or not _valid_from_machine(item["from_machine"])):
-                raise ValueError
+        if any(not _valid_inbox_item(item) for item in reply["messages"]):
+            raise ValueError
         serialized = json.dumps(reply)
         if record["credential"] in serialized or key in serialized:
             raise ValueError
@@ -697,8 +689,8 @@ def _checked_wait(response, record, *, key: str, attachment: str | None) -> dict
         reply = _json_request(_response_bytes(response))
         if (not isinstance(reply, dict) or reply.keys() != _WAIT_FIELDS
                 or type(reply["has_more"]) is not bool or type(reply["timed_out"]) is not bool
-                or not isinstance(reply["messages"], list)
-                or reply["timed_out"] and (reply["messages"] or reply["has_more"])):
+                or not isinstance(reply["messages"], list) or len(reply["messages"]) > 20
+                or reply["timed_out"] != (not reply["messages"]) or reply["timed_out"] and reply["has_more"]):
             raise ValueError
         if any(not _valid_inbox_item(item, expected_state="queued") for item in reply["messages"]):
             raise ValueError

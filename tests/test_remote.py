@@ -1093,6 +1093,8 @@ class RemoteAdapterClientTests(TestCase):
             self.assert_no_secrets(str(caught.exception))
 
         bad_wait = [
+            {"messages": [], "has_more": False, "timed_out": False},
+            {"messages": [self.wait_item] * 21, "has_more": True, "timed_out": False},
             {"messages": [{**self.wait_item, "state": "received"}], "has_more": False, "timed_out": False},
             {"messages": [{**self.wait_item, "from_machine": "Z" * 32}], "has_more": False, "timed_out": False},
             {"messages": [self.wait_item], "has_more": False, "timed_out": True},
