@@ -459,6 +459,7 @@ invite reuse that endpoint.
 | `POST /v1/send` | Sends from the held seat when the grant allows sending. Retry a lost response with the same message and ID. |
 | `POST /v1/inbox` | Lists unfinished incoming mail for the held seat, without message bodies. |
 | `POST /v1/show` | Reads the body of a message addressed to the held seat. |
+| `POST /v1/ack` | Records one acknowledgement step for a message addressed to the held seat. Repeating it is harmless. |
 
 The hub allows 60 new messages per machine per rolling minute and 1,000 per rolling 24 hours.
 A retry of the same message uses no extra quota. `from_machine` in an inbox row or a displayed message

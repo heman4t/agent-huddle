@@ -562,6 +562,57 @@ class RemoteMailTests(TestCase):
         params.update(kwargs)
         return remote.remote_show(self.hub, **params)
 
+    def ack(self, **kwargs):
+        params = dict(key=self.key, agent="reviewer-dev", message_id="msg-01", state="received",
+                      home="disposable unused home")
+        params.update(kwargs)
+        return remote.remote_ack(self.hub, **params)
+
+    def test_ack_posts_one_step_and_accepts_only_its_exact_receipt(self):
+        for state in ("received", "running", "completed", "failed"):
+            receipt = {"message_id": "msg-01", "state": state}
+            self.conn.getresponse.side_effect = lambda r=receipt: Reply(json.dumps(r).encode())
+            with self.subTest(state=state):
+                self.assertEqual(self.ack(state=state), receipt)
+                self.assertEqual(self.conn.request.call_args.args, ("POST", "/v1/ack"))
+                self.assertEqual(json.loads(self.conn.request.call_args.kwargs["body"]),
+                                 {"agent": "reviewer-dev", "id": "msg-01", "state": state})
+                self.assertEqual(self.conn.request.call_args.kwargs["headers"]["X-Huddle-Seat-Key"], self.key)
+        bad_replies = [
+            {"message_id": "msg-02", "state": "received"},
+            {"message_id": "msg-01", "state": "running"},
+            {"message_id": "msg-01"},
+            {"message_id": "msg-01", "state": "received", "extra": self.key},
+            ["msg-01", "received"],
+        ]
+        for payload in bad_replies:
+            self.conn.getresponse.side_effect = lambda p=payload: Reply(json.dumps(p).encode())
+            with self.subTest(ack_reply=payload), self.assertRaisesRegex(ValueError, "Invalid ack response") as caught:
+                self.ack()
+            self.assert_no_secrets(str(caught.exception))
+        self.conn.getresponse.side_effect = lambda: Reply(b"{", 200)
+        with self.assertRaisesRegex(ValueError, "Invalid ack response"):
+            self.ack()
+
+    def test_invalid_ack_inputs_send_nothing(self):
+        bad_acks = [
+            dict(key="m1-short"),
+            dict(agent=""),
+            dict(agent=None),
+            dict(message_id="../x"),
+            dict(message_id=7),
+            dict(state="queued"),
+            dict(state="withdrawn"),
+            dict(state="done"),
+            dict(state=None),
+            dict(expected_project="other"),
+        ]
+        for kwargs in bad_acks:
+            with self.subTest(ack=kwargs), self.assertRaises(ValueError) as caught:
+                self.ack(**kwargs)
+            self.assert_no_secrets(str(caught.exception))
+            self.factory.assert_not_called()
+
     def test_send_inbox_and_show_send_seat_key_header_only_after_pin_check(self):
         # 1. remote_send minimal defaults (omits unset optional fields, sends "id" wire field)
         def check_send(method, path, *, body, headers):
@@ -687,7 +738,7 @@ class RemoteMailTests(TestCase):
 
     def test_mail_never_sends_before_pin_and_never_auto_retries_after_submit(self):
         # Pin mismatch on second address after first fails connect -> no request sent
-        for name, call in (("send", self.send), ("inbox", self.inbox), ("show", self.show)):
+        for name, call in (("send", self.send), ("inbox", self.inbox), ("show", self.show), ("ack", self.ack)):
             first = mock.Mock()
             first.connect.side_effect = OSError("down")
             second = mock.Mock()
@@ -702,7 +753,7 @@ class RemoteMailTests(TestCase):
 
         # Post-submission transport failure -> no retry to second address, no secret in error or __context__
         secret_err = f"{self.credential} {self.key}"
-        for name, call in (("send", self.send), ("inbox", self.inbox), ("show", self.show)):
+        for name, call in (("send", self.send), ("inbox", self.inbox), ("show", self.show), ("ack", self.ack)):
             first = mock.Mock()
             first.sock.getpeercert.return_value = self.der
             first.getresponse.side_effect = OSError(secret_err)
@@ -723,6 +774,7 @@ class RemoteMailTests(TestCase):
             ("send", self.send, (301, 400, 401, 403, 409, 413, 503)),
             ("inbox", self.inbox, (301, 400, 401, 403, 503)),
             ("show", self.show, (301, 400, 401, 403, 404, 503)),
+            ("ack", self.ack, (301, 400, 401, 403, 404, 409, 503)),
         ]
         for name, call, codes in cases:
             for code in codes:

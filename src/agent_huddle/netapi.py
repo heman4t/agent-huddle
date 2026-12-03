@@ -16,7 +16,7 @@ from .mailbox_ops import tool_text
 
 
 MAX_FRAME = 512 * 1024
-V1_OPERATIONS = ("pair", "hello", "join", "send", "inbox", "show")
+V1_OPERATIONS = ("pair", "hello", "join", "send", "inbox", "show", "ack")
 _SEND_REQUIRED = {"sender", "recipient", "id", "body"}
 _SEND_TEXT = _SEND_REQUIRED | {"reply_to", "kind"}
 

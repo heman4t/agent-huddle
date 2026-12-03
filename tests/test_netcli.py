@@ -46,7 +46,7 @@ class HubCommandTests(unittest.TestCase):
         self.assertEqual(caps["seat_ownership_by_transport"],
                          {"local-sqlite": "cooperative", "mcp-stdio": "adapter-held key, leased",
                           "huddle-https": "machine-bound"})
-        self.assertEqual(caps["network_operations"], ["pair", "hello", "join", "send", "inbox", "show"])
+        self.assertEqual(caps["network_operations"], ["pair", "hello", "join", "send", "inbox", "show", "ack"])
         with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
             serving = self.run_cli("serve")
         self.assertEqual(serving["operations"], caps["network_operations"])

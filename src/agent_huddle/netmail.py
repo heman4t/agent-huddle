@@ -8,9 +8,12 @@ import time
 from . import netaudit
 from .channels import ProtocolError, parse_seat
 from .cli import ID_PATTERN, load_configuration
-from .mailbox_ops import _ExistingMailbox, inbox_page, recipient_message
+from .mailbox_ops import _ExistingMailbox, inbox_page, recipient_message, tool_text
 from .netapi import WireError, _json_request, _send_fields, apply_send
 from .netseats import _CHAT_KEY
+
+# The steps a recipient may record, as huddle_ack takes them; queued is where a message starts.
+_ACK_STATES = frozenset(("received", "running", "completed", "failed"))
 
 
 @dataclass(frozen=True)
@@ -66,9 +69,33 @@ def _read(operation, raw, box, seat):
     return page
 
 
+def _ack(raw, box, seat):
+    """One acknowledgement step by the bound seat, through the CLI's state machine.
+
+    Acknowledging is the recipient's own bookkeeping, so it needs no send grant. A missing ID and another seat's message
+    answer alike, as for show.
+    """
+    fields = _json_request(raw)
+    # The CLI checks the ID's pattern; a non-text ID would reach it as a TypeError.
+    if (not isinstance(fields, dict) or fields.keys() != {"agent", "id", "state"}
+            or not isinstance(fields["agent"], str) or not isinstance(fields["id"], str)):
+        raise WireError(400, "ack requires exactly agent, id and state")
+    if not isinstance(fields["state"], str) or fields["state"] not in _ACK_STATES:
+        raise WireError(400, "state must be received, running, completed or failed")
+    if fields["agent"] != seat.identity:
+        raise WireError(403, "ack requires the bound channel seat")
+    try:
+        # _held_seat checked this session in the same transaction, so only the message's own rules can refuse here.
+        message = box.ack(seat.project, seat.identity, fields["id"], fields["state"], seat.session)
+    except ProtocolError as error:
+        text = tool_text(error)
+        raise WireError(404 if text == "message unavailable" else 400, text) from None
+    return {"message_id": message.message_id, "state": message.state}
+
+
 def mail_v1(operation, raw, *, key, credential, peer_ip, store):
     """Recheck machine, grant and current seat together with the mail operation and its provenance."""
-    if operation not in ("send", "inbox", "show"):
+    if operation not in ("send", "inbox", "show", "ack"):
         raise WireError(404, "unknown operation")
     with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
         routes = load_configuration(store.path.parent)
@@ -88,6 +115,9 @@ def mail_v1(operation, raw, *, key, credential, peer_ip, store):
             result = apply_send(fields, box, seat)
             netaudit.record_send(db, project=seat.project, message_id=fields["id"], machine_id=machine,
                                  size=len(fields["body"].encode("utf-8")), created_at=result["created_at"])
+        elif operation == "ack":
+            box.retire_finished(project=seat.project)  # as the CLI and the adapter before any write
+            result = _ack(raw, box, seat)
         else:
             result = _read(operation, raw, box, seat)
             visible = json.dumps(result)

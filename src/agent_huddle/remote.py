@@ -81,6 +81,15 @@ _SHOW_ERRORS = {
     404: "Message unavailable (HTTP 404).",
     503: "The hub is temporarily busy (HTTP 503).",
 }
+_ACK_STATES = frozenset({"received", "running", "completed", "failed"})
+_ACK_ERRORS = {
+    400: ("The hub refused the acknowledgement (HTTP 400): states only move forward, and a request is completed "
+          "by sending its answer with reply_to and complete."),
+    401: "The hub refused the ack authentication (HTTP 401).",
+    403: "The hub refused the ack request for this seat or grant (HTTP 403).",
+    404: "Message unavailable (HTTP 404).",
+    503: "The hub is temporarily busy (HTTP 503); repeating the same acknowledgement is harmless.",
+}
 
 
 def _response_bytes(response: HTTPResponse) -> bytes:
@@ -509,3 +518,37 @@ def remote_show(hub_id, *, key: str, agent: str, message_id: str, home=None, exp
         extra_headers={"X-Huddle-Seat-Key": key},
         handle_response=lambda response, record: _checked_show(
             response, record, key=key, agent=agent, message_id=message_id))
+
+
+def _checked_ack(response, *, message_id: str, state: str) -> dict:
+    """Accept only the exact receipt of the step asked for, so nothing else can come back through it."""
+    if response.status != 200:
+        raise ValueError(_ACK_ERRORS.get(response.status, f"The hub refused the ack request (HTTP {response.status})."))
+    receipt = {"message_id": message_id, "state": state}
+    try:
+        valid = _json_request(_response_bytes(response)) == receipt
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("Invalid ack response from the paired hub")
+    return receipt
+
+
+def remote_ack(hub_id, *, key: str, agent: str, message_id: str, state: str, home=None,
+               expected_project=None) -> dict:
+    """Record one acknowledgement step for mail addressed to a held remote seat over POST /v1/ack.
+
+    Repeating the step already recorded is harmless, so after a lost response the caller may ask again.
+    """
+    _require_seat_key(key, "ack")
+    if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
+        raise ValueError("Invalid agent for remote ack")
+    if not isinstance(message_id, str) or not ID_PATTERN.fullmatch(message_id):
+        raise ValueError("Invalid message_id for remote ack")
+    if not isinstance(state, str) or state not in _ACK_STATES:
+        raise ValueError("state must be received, running, completed or failed")
+    payload = {"agent": agent, "id": message_id, "state": state}
+    return _post_pinned(
+        hub_id, "/v1/ack", payload, home=home, expected_project=expected_project, label="ack",
+        extra_headers={"X-Huddle-Seat-Key": key},
+        handle_response=lambda response, record: _checked_ack(response, message_id=message_id, state=state))

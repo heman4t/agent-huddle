@@ -74,6 +74,13 @@ the body. Show also requires `id` and returns the message body to its recipient.
 404. Each message in either response includes `from_machine`. It holds the original sending machine's ID
 or null for local mail.
 
+`POST /v1/ack` records one acknowledgement step for a message addressed to the held seat, with the same bearer
+and key. Its object has exactly `agent`, `id` and `state` (`received`, `running`, `completed` or `failed`), and
+the step follows the CLI's rules: forward only, a note may close at once, and a request is completed only by
+sending its answer with `reply_to` and `complete`. The reply is exactly `{"message_id", "state"}`. Repeating
+the recorded step is harmless. A missing ID and another seat's message both return 404, and a refused step
+returns 400. Acknowledging needs no send grant: it is the recipient's own bookkeeping.
+
 ## Remote seat claims
 
 A paired client sends a JSON object to `POST /v1/join` on a pinned TLS connection. It supplies its bearer,
