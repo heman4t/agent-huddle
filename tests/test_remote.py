@@ -1130,3 +1130,43 @@ class RemoteAdapterClientTests(TestCase):
             with self.subTest(channels_key=payload), self.assertRaises(ValueError) as caught:
                 self.channels(key=self.key)
             self.assert_no_secrets(str(caught.exception))
+
+    def test_seat_headers_and_attachment_fencing_header(self):
+        att = "d" * 32
+        self.assertEqual(remote._seat_headers(self.key), {"X-Huddle-Seat-Key": self.key})
+        self.assertEqual(remote._seat_headers(self.key, att),
+                         {"X-Huddle-Seat-Key": self.key, "X-Huddle-Attachment": att})
+        for bad in ("short", "D" * 32, "g" * 32, 123, ""):
+            with self.subTest(bad_attachment=bad), self.assertRaises(ValueError) as caught:
+                remote._seat_headers(self.key, bad)
+            self.assert_no_secrets(str(caught.exception))
+
+        # Every new call forwards X-Huddle-Attachment when given, and omits it when None
+        cases = [
+            ("ack", lambda a: self.ack(attachment=a), self.ack_reply),
+            ("withdraw", lambda a: self.withdraw(attachment=a), self.withdraw_reply),
+            ("leave", lambda a: self.leave(attachment=a), self.leave_reply),
+            ("wait", lambda a: self.wait(attachment=a), self.wait_reply),
+            ("channels", lambda a: self.channels(key=self.key, attachment=a),
+             {**self.channels_reply, "joined": "builder-dev"}),
+        ]
+        for name, fn, reply in cases:
+            self.conn.getresponse.side_effect = lambda r=reply: Reply(json.dumps(r).encode())
+            fn(None)
+            self.assertNotIn("X-Huddle-Attachment", self.conn.request.call_args.kwargs["headers"])
+            fn(att)
+            headers = self.conn.request.call_args.kwargs["headers"]
+            self.assertEqual(headers["X-Huddle-Seat-Key"], self.key)
+            self.assertEqual(headers["X-Huddle-Attachment"], att)
+
+        # channels refuses attachment without key before connecting, and invalid attachment sends nothing
+        self.factory.reset_mock()
+        with self.assertRaisesRegex(ValueError, "key") as caught:
+            self.channels(attachment=att)
+        self.assertNotIn(att, str(caught.exception))
+        self.factory.assert_not_called()
+        for fn in (self.ack, self.withdraw, self.leave, self.wait, lambda **kw: self.channels(key=self.key, **kw)):
+            with self.assertRaises(ValueError) as caught:
+                fn(attachment="BAD" * 10)
+            self.assert_no_secrets(str(caught.exception))
+            self.factory.assert_not_called()
