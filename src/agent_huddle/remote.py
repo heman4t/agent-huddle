@@ -15,7 +15,7 @@ from . import pairing, tlspin
 from .channels import CHANNEL
 from .cli import DEFAULT_KIND, ID_PATTERN, KINDS
 from .grants import grant_fields
-from .netapi import MAX_FRAME, _json_request
+from .netapi import MAX_FRAME, WireError, _json_request
 
 
 class PairingError(ValueError):
@@ -300,8 +300,8 @@ def remote_status(hub_id, *, home=None, expected_project=None) -> dict:
 def _checked_join(response, record, *, role: str, key: str, channel: str | None, routes: list[str]) -> dict:
     """Validate the public seat-join receipt returned by POST /v1/join."""
     if response.status != 200:
-        raise ValueError(_JOIN_ERRORS.get(response.status,
-                                          f"The hub refused the join request (HTTP {response.status})."))
+        raise WireError(response.status, _JOIN_ERRORS.get(response.status,
+                        f"The hub refused the join request (HTTP {response.status})."))
     invalid = False
     try:
         reply = _json_request(_response_bytes(response))

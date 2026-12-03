@@ -9,6 +9,7 @@ import threading
 from . import remote
 from .channels import channel_seats
 from .foundation import NOTICE, foundation, most_specific, routed, seated
+from .netapi import WireError
 from .netlease import remote_lease
 from .team import _candidates, _role
 
@@ -144,8 +145,8 @@ class RemoteProject:
         try:
             reply = remote.remote_join(self.hub_id, home=self.home, expected_project=self.project, key=key.key,
                                        role=self.role, channel=channel, routes=list(best), attachment=attachment)
-        except ValueError as error:
-            if channel is None and "(HTTP 409)" in str(error):
+        except WireError as error:
+            if channel is None and error.status == 409:
                 choice = self._ambiguity(best)
                 if choice is not None:
                     return None, choice

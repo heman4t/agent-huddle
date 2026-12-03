@@ -413,6 +413,7 @@ class RemoteJoinTests(TestCase):
             self.conn.getresponse.side_effect = lambda r=response: r
             with self.subTest(status=code), self.assertRaisesRegex(ValueError, str(code)) as caught:
                 self.join()
+            self.assertEqual(caught.exception.status, code)
             response.read.assert_not_called()
             self.assertEqual(self.factory.call_count, 1)
             self.assert_no_secrets(str(caught.exception))
