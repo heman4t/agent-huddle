@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import unittest
 from agent_huddle import pairing, tlspin
 from agent_huddle.clientconf import load_saved_pairing, save_pairing
 from agent_huddle.grants import PairingStore
-from agent_huddle.remote import pair_remote, remote_inbox, remote_join, remote_send, remote_show
+from agent_huddle.remote import pair_remote, remote_ack, remote_inbox, remote_join, remote_send, remote_show
 from agent_huddle.server import PairingServer
 
 
@@ -143,9 +144,60 @@ class RemoteMailHTTPTests(unittest.TestCase):
         answer = remote_show(hub, **first, agent="builder-work", message_id="answer")
         self.assertEqual((answer["body"], answer["from_machine"], answer["reply_to"]),
                          ("received " + nonce, reviewer["machine_id"], "question"))
+        receipt = {"message_id": "answer", "state": "received"}
+        self.assertEqual(remote_ack(hub, **first, agent="builder-work", message_id="answer", state="received"), receipt)
+        self.assertEqual(remote_ack(hub, **first, agent="builder-work", message_id="answer", state="received"), receipt)
+        with self.assertRaisesRegex(ValueError, "404"):
+            remote_ack(hub, **second, agent="reviewer-work", message_id="answer", state="received")
         self.store.revoke(reviewer["machine_id"], project="demo")
         with self.assertRaisesRegex(ValueError, "401"):
             remote_inbox(hub, **second, agent="reviewer-work")
+        with self.assertRaisesRegex(ValueError, "401"):
+            remote_ack(hub, **second, agent="reviewer-work", message_id="question", state="failed")
+
+    def test_a_remote_seat_acknowledges_only_its_own_mail(self):
+        builder = self.machine("builder")
+        reviewer = self.machine("reviewer")
+        for ident, kind in (("note-1", "note"), ("ask-1", "request"), ("job-1", "handoff"), ("new-1", "handoff")):
+            self.post(builder, "send", {"sender": "builder-work", "recipient": "reviewer-work", "id": ident,
+                                        "body": "work " + ident, "kind": kind})
+        mine = {"agent": "reviewer-work"}
+
+        def ack(ident, state, expected=200):
+            return self.post(reviewer, "ack", {**mine, "id": ident, "state": state}, expected)
+
+        # A note closes in one step and a repeat is harmless; other kinds take every step, forward only.
+        self.assertEqual(ack("note-1", "completed"), {"message_id": "note-1", "state": "completed"})
+        self.assertEqual(ack("note-1", "completed"), {"message_id": "note-1", "state": "completed"})
+        for state in ("received", "running", "completed"):
+            self.assertEqual(ack("job-1", state), {"message_id": "job-1", "state": state})
+        self.assertEqual(ack("job-1", "running", 400), {"error": "invalid transition completed -> running"})
+        self.assertEqual(ack("ask-1", "received"), {"message_id": "ask-1", "state": "received"})
+        self.assertIn("reply_to=ask-1", ack("ask-1", "completed", 400)["error"])  # a request needs its answer
+        self.assertEqual([m["message_id"] for m in self.post(reviewer, "inbox", mine)["messages"]], ["ask-1", "new-1"])
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            history = db.execute("SELECT message_id, state FROM acknowledgments WHERE project='demo' "
+                                 "AND agent='reviewer-work' ORDER BY event_id").fetchall()
+        self.assertEqual(history, [("note-1", "completed"), ("job-1", "received"), ("job-1", "running"),
+                                   ("job-1", "completed"), ("ask-1", "received")])
+
+        # Another seat's message and a missing one answer alike, and no machine acknowledges as another seat.
+        unavailable = {"error": "message unavailable"}
+        for ident in ("job-1", "no-such-message"):
+            with self.subTest(ident=ident):
+                self.assertEqual(self.post(builder, "ack", {"agent": "builder-work", "id": ident, "state": "failed"},
+                                           404), unavailable)
+        self.post(builder, "ack", {**mine, "id": "ask-1", "state": "failed"}, 403)
+        self.post(reviewer, "ack", {**mine, "id": "ask-1", "state": "failed"}, 403, include_key=False)
+        for body in ({**mine, "id": "ask-1"}, {**mine, "id": "ask-1", "state": "failed", "extra": 1},
+                     {**mine, "id": "new-1", "state": "queued"}, {**mine, "id": "new-1", "state": "withdrawn"},
+                     {**mine, "id": "ask-1", "state": ["failed"]}, {**mine, "id": "../x", "state": "failed"},
+                     {**mine, "id": 7, "state": "failed"},
+                     {"agent": 7, "id": "ask-1", "state": "failed"}, ["ask-1"]):
+            with self.subTest(body=body):
+                self.post(reviewer, "ack", body, 400)
+        self.assertEqual(self.post(reviewer, "show", {**mine, "id": "ask-1"})["state"], "received")
+        self.assertEqual(self.post(reviewer, "show", {**mine, "id": "new-1"})["state"], "queued")
 
     def test_read_only_machine_can_read_but_cannot_send_and_revoke_refuses_its_credential(self):
         writer = self.machine("builder")
@@ -156,11 +208,15 @@ class RemoteMailHTTPTests(unittest.TestCase):
         self.post(reader, "inbox", scope, expected=403, include_key=False)
         self.assertEqual([m["message_id"] for m in self.post(reader, "inbox", scope)["messages"]], ["notice"])
         self.assertEqual(self.post(reader, "show", {**scope, "id": "notice"})["body"], "For review")
+        # Acknowledging is the recipient's own bookkeeping, so a machine without the send grant may do it.
+        self.assertEqual(self.post(reader, "ack", {**scope, "id": "notice", "state": "received"}),
+                         {"message_id": "notice", "state": "received"})
         blocked = {"sender": "reviewer-work", "recipient": "builder-work", "id": "blocked", "body": "No send grant"}
         self.post(reader, "send", blocked, expected=403)
         self.assertEqual(self.post(writer, "inbox", {"agent": "builder-work"})["messages"], [])
         revoked = self.local("remote", "revoke", reader.record["machine_id"], "--project", "demo")
         self.assertTrue(revoked["revoked"])
-        for op, body in (("inbox", scope), ("show", {**scope, "id": "notice"}), ("send", blocked)):
+        for op, body in (("inbox", scope), ("show", {**scope, "id": "notice"}), ("send", blocked),
+                         ("ack", {**scope, "id": "notice", "state": "running"})):
             with self.subTest(op=op):
                 self.post(reader, op, body, expected=401)

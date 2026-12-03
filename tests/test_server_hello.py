@@ -90,7 +90,7 @@ class HelloTests(unittest.TestCase):
         with ExitStack() as occupied:
             for _ in range(16):
                 occupied.enter_context(self.limits.machine_request(credential))
-            for operation in ("hello", "join", "send", "inbox", "show"):
+            for operation in ("hello", "join", "send", "inbox", "show", "ack"):
                 with self.subTest(operation=operation):
                     self.assertEqual(self.hello(authorization=auth, operation=operation),
                                      (429, {"error": "machine request limit reached"}))
