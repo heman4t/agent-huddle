@@ -374,6 +374,18 @@ def _require_seat_key(key: str, operation: str) -> None:
         raise ValueError(f"Invalid seat key for remote {operation}")
 
 
+def _seat_headers(key: str, attachment: str | None = None) -> dict[str, str]:
+    """Validate and return the private seat-key header plus optional 32-hex fencing attachment header."""
+    if not isinstance(key, str) or not _SEAT_KEY.fullmatch(key):
+        raise ValueError("Invalid seat key")
+    headers = {"X-Huddle-Seat-Key": key}
+    if attachment is not None:
+        if not isinstance(attachment, str) or not _MACHINE_ID.fullmatch(attachment):
+            raise ValueError("Invalid attachment token")
+        headers["X-Huddle-Attachment"] = attachment
+    return headers
+
+
 def _checked_send(response, record, *, key: str, recipient: str, message_id: str, expected_kind: str) -> dict:
     """Validate the public receipt returned by POST /v1/send."""
     if response.status != 200:
@@ -567,8 +579,8 @@ def _valid_inbox_item(item, *, expected_state: str | None = None) -> bool:
     return True
 
 
-def _checked_state_reply(response, record, *, key: str, message_id: str, expected_state: str,
-                         errors: dict[int, str], label: str) -> dict:
+def _checked_state_reply(response, record, *, key: str, attachment: str | None, message_id: str,
+                         expected_state: str, errors: dict[int, str], label: str) -> dict:
     if response.status != 200:
         raise ValueError(errors.get(response.status, f"The hub refused the {label} request (HTTP {response.status})."))
     invalid = False
@@ -578,7 +590,7 @@ def _checked_state_reply(response, record, *, key: str, message_id: str, expecte
                 or reply["message_id"] != message_id or reply["state"] != expected_state):
             raise ValueError
         serialized = json.dumps(reply)
-        if record["credential"] in serialized or key in serialized:
+        if record["credential"] in serialized or key in serialized or (attachment is not None and attachment in serialized):
             raise ValueError
     except (ValueError, TypeError, KeyError):
         invalid = True
@@ -588,9 +600,9 @@ def _checked_state_reply(response, record, *, key: str, message_id: str, expecte
 
 
 def remote_ack(hub_id, *, key: str, agent: str, message_id: str, state: str,
-               home=None, expected_project=None) -> dict:
+               attachment: str | None = None, home=None, expected_project=None) -> dict:
     """Acknowledge one message addressed to a held remote seat over POST /v1/ack."""
-    _require_seat_key(key, "ack")
+    headers = _seat_headers(key, attachment)
     if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
         raise ValueError("Invalid agent for remote ack")
     if not isinstance(message_id, str) or not ID_PATTERN.fullmatch(message_id):
@@ -600,16 +612,16 @@ def remote_ack(hub_id, *, key: str, agent: str, message_id: str, state: str,
     payload = {"agent": agent, "id": message_id, "state": state}
     return _post_pinned(
         hub_id, "/v1/ack", payload, home=home, expected_project=expected_project, label="ack",
-        extra_headers={"X-Huddle-Seat-Key": key},
+        extra_headers=headers,
         handle_response=lambda response, record: _checked_state_reply(
-            response, record, key=key, message_id=message_id, expected_state=state,
+            response, record, key=key, attachment=attachment, message_id=message_id, expected_state=state,
             errors=_ACK_ERRORS, label="ack"))
 
 
 def remote_withdraw(hub_id, *, key: str, agent: str, message_id: str,
-                    home=None, expected_project=None) -> dict:
+                    attachment: str | None = None, home=None, expected_project=None) -> dict:
     """Withdraw one message sent by a held remote seat over POST /v1/withdraw."""
-    _require_seat_key(key, "withdraw")
+    headers = _seat_headers(key, attachment)
     if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
         raise ValueError("Invalid agent for remote withdraw")
     if not isinstance(message_id, str) or not ID_PATTERN.fullmatch(message_id):
@@ -617,13 +629,13 @@ def remote_withdraw(hub_id, *, key: str, agent: str, message_id: str,
     payload = {"agent": agent, "id": message_id}
     return _post_pinned(
         hub_id, "/v1/withdraw", payload, home=home, expected_project=expected_project, label="withdraw",
-        extra_headers={"X-Huddle-Seat-Key": key},
+        extra_headers=headers,
         handle_response=lambda response, record: _checked_state_reply(
-            response, record, key=key, message_id=message_id, expected_state="withdrawn",
+            response, record, key=key, attachment=attachment, message_id=message_id, expected_state="withdrawn",
             errors=_WITHDRAW_ERRORS, label="withdraw"))
 
 
-def _checked_leave(response, record, *, key: str, agent: str) -> dict:
+def _checked_leave(response, record, *, key: str, attachment: str | None, agent: str) -> dict:
     if response.status != 200:
         raise ValueError(_LEAVE_ERRORS.get(response.status,
                                            f"The hub refused the leave request (HTTP {response.status})."))
@@ -639,7 +651,7 @@ def _checked_leave(response, record, *, key: str, agent: str) -> dict:
                 or reply["status"] != "left"):
             raise ValueError
         serialized = json.dumps(reply)
-        if record["credential"] in serialized or key in serialized:
+        if record["credential"] in serialized or key in serialized or (attachment is not None and attachment in serialized):
             raise ValueError
     except (ValueError, TypeError, KeyError):
         invalid = True
@@ -648,18 +660,20 @@ def _checked_leave(response, record, *, key: str, agent: str) -> dict:
     return reply
 
 
-def remote_leave(hub_id, *, key: str, agent: str, home=None, expected_project=None) -> dict:
+def remote_leave(hub_id, *, key: str, agent: str, attachment: str | None = None,
+                 home=None, expected_project=None) -> dict:
     """Release a held remote seat over POST /v1/leave."""
-    _require_seat_key(key, "leave")
+    headers = _seat_headers(key, attachment)
     if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
         raise ValueError("Invalid agent for remote leave")
     return _post_pinned(
         hub_id, "/v1/leave", {"agent": agent}, home=home, expected_project=expected_project, label="leave",
-        extra_headers={"X-Huddle-Seat-Key": key},
-        handle_response=lambda response, record: _checked_leave(response, record, key=key, agent=agent))
+        extra_headers=headers,
+        handle_response=lambda response, record: _checked_leave(
+            response, record, key=key, attachment=attachment, agent=agent))
 
 
-def _checked_wait(response, record, *, key: str) -> dict:
+def _checked_wait(response, record, *, key: str, attachment: str | None) -> dict:
     if response.status != 200:
         raise ValueError(_WAIT_ERRORS.get(response.status,
                                           f"The hub refused the wait request (HTTP {response.status})."))
@@ -674,7 +688,7 @@ def _checked_wait(response, record, *, key: str) -> dict:
         if any(not _valid_inbox_item(item, expected_state="queued") for item in reply["messages"]):
             raise ValueError
         serialized = json.dumps(reply)
-        if record["credential"] in serialized or key in serialized:
+        if record["credential"] in serialized or key in serialized or (attachment is not None and attachment in serialized):
             raise ValueError
     except (ValueError, TypeError, KeyError):
         invalid = True
@@ -684,9 +698,9 @@ def _checked_wait(response, record, *, key: str) -> dict:
 
 
 def remote_wait(hub_id, *, key: str, agent: str, seconds: int | float,
-                home=None, expected_project=None) -> dict:
+                attachment: str | None = None, home=None, expected_project=None) -> dict:
     """Long-poll for eligible queued mail on a held remote seat over POST /v1/wait."""
-    _require_seat_key(key, "wait")
+    headers = _seat_headers(key, attachment)
     if not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent):
         raise ValueError("Invalid agent for remote wait")
     if not _finite_number(seconds) or seconds <= 0 or seconds > 45:
@@ -694,11 +708,11 @@ def remote_wait(hub_id, *, key: str, agent: str, seconds: int | float,
     return _post_pinned(
         hub_id, "/v1/wait", {"agent": agent, "seconds": seconds},
         home=home, expected_project=expected_project, label="wait",
-        extra_headers={"X-Huddle-Seat-Key": key}, timeout=float(seconds) + 5.0,
-        handle_response=lambda response, record: _checked_wait(response, record, key=key))
+        extra_headers=headers, timeout=float(seconds) + 5.0,
+        handle_response=lambda response, record: _checked_wait(response, record, key=key, attachment=attachment))
 
 
-def _checked_channels(response, record, *, role: str, key: str | None) -> dict:
+def _checked_channels(response, record, *, role: str, key: str | None, attachment: str | None) -> dict:
     if response.status != 200:
         raise ValueError(_CHANNELS_ERRORS.get(response.status,
                                               f"The hub refused the channels request (HTTP {response.status})."))
@@ -735,7 +749,9 @@ def _checked_channels(response, record, *, role: str, key: str | None) -> dict:
                                        or not CHANNEL.fullmatch(joined[len(role) + 1:])):
                 raise ValueError
         serialized = json.dumps(reply)
-        if record["credential"] in serialized or (key is not None and key in serialized):
+        if (record["credential"] in serialized
+                or (key is not None and key in serialized)
+                or (attachment is not None and attachment in serialized)):
             raise ValueError
     except (ValueError, TypeError, KeyError):
         invalid = True
@@ -744,18 +760,23 @@ def _checked_channels(response, record, *, role: str, key: str | None) -> dict:
     return reply
 
 
-def remote_channels(hub_id, *, role: str, key: str | None = None,
+def remote_channels(hub_id, *, role: str, key: str | None = None, attachment: str | None = None,
                     home=None, expected_project=None) -> dict:
     """List channel availability and public base-role roster over POST /v1/channels.
 
-    Bearer-only when key is None; with key, sends X-Huddle-Seat-Key and returns read-only `joined` ownership.
+    Bearer-only when key is None; with key, sends X-Huddle-Seat-Key (and optional X-Huddle-Attachment)
+    and returns read-only `joined` ownership.
     """
     if not isinstance(role, str) or not ID_PATTERN.fullmatch(role):
         raise ValueError("Invalid role for remote channels")
-    if key is not None:
-        _require_seat_key(key, "channels")
-    extra_headers = {"X-Huddle-Seat-Key": key} if key is not None else None
+    if key is None:
+        if attachment is not None:
+            raise ValueError("attachment requires key for remote channels")
+        extra_headers = None
+    else:
+        extra_headers = _seat_headers(key, attachment)
     return _post_pinned(
         hub_id, "/v1/channels", {"role": role}, home=home, expected_project=expected_project, label="channels",
         extra_headers=extra_headers,
-        handle_response=lambda response, record: _checked_channels(response, record, role=role, key=key))
+        handle_response=lambda response, record: _checked_channels(
+            response, record, role=role, key=key, attachment=attachment))
