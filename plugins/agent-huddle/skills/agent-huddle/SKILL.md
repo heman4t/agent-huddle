@@ -79,4 +79,6 @@ If the owner wants a one-line notice before each prompt,
 the hook recipes (`notices --text --cooldown`) are at
 https://github.com/heman4t/agent-huddle/blob/main/docs/hosts.md; adding one is the owner's step.
 Do not edit host settings, register an MCP server or install a background service as a side effect,
-and never run `agent-huddle setup` on your own. The owner may run it to register the MCP tools.
+and never run `agent-huddle setup` on your own. The owner may run it or ask this chat to register particular
+hosts. Preview those hosts with one `--host NAME` for each and `--no-allow` to keep host approval prompts.
+Apply the same selection with `--yes` when authorized. Have the new chat in each app join its own seat.
