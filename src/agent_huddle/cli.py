@@ -692,10 +692,14 @@ def parser() -> argparse.ArgumentParser:
     setup.add_argument("--undo", action="store_true", help="reverse what setup recorded in its receipt")
     setup.add_argument("--check", action="store_true", help="read only: call one read-only tool through each registration")
     setup.add_argument("--no-allow", action="store_true", help="register without Gemini CLI's automatic approval (trust)")
+    setup.add_argument("--wake-on-request", action=argparse.BooleanOptionalAction,
+                       help="enable or disable request-triggered turns for the named Claude Code or Codex hosts")
     from .hosts import HOSTS
     mcp = commands.add_parser("mcp", help="serve the huddle tools to one host's chats over stdio; the host starts it")
     mcp.add_argument("--host", required=True, choices=tuple(HOSTS), help="the host that starts this adapter")
-    mcp.add_argument("--wake", action="store_true", help="opt in to Claude Code notices for this chat's incoming mail")
+    wake = mcp.add_mutually_exclusive_group()
+    wake.add_argument("--wake", action="store_true", help="Claude Code alias for --wake-on-request")
+    wake.add_argument("--wake-on-request", action="store_true", help="wake the joined chat for a new top-level request")
     mcp.add_argument("--workspace", metavar="PATH",
                      help="the host's workspace folder; used only when the host expanded it")
     cli.set_defaults(command_names=tuple(sorted(commands.choices)))
@@ -756,7 +760,7 @@ def main() -> int:
         if args.root is not None:
             raise ProtocolError("the adapter finds each chat's mailbox from its workspace binding; omit --root")
         from .adapter import main as serve_adapter
-        return serve_adapter(args.host, args.workspace, wake=args.wake)
+        return serve_adapter(args.host, args.workspace, wake=args.wake, wake_on_request=args.wake_on_request)
     if args.command == "hosts":  # Host skill directories only: no mailbox root is resolved, read or created.
         from .hosts import run
         result, unfinished = run(Path.home(), args.action, args.host, args.yes)
@@ -767,7 +771,7 @@ def main() -> int:
     if args.command == "setup":  # User-level host configuration only: no mailbox root is resolved, read or created.
         from .hostconfig import setup
         report = setup(Path.home(), Path.cwd(), args.host, yes=args.yes, undo=args.undo, check=args.check,
-                       allow=not args.no_allow)
+                       allow=not args.no_allow, wake_on_request=args.wake_on_request)
         emit(report)
         if not report["ok"]:
             raise ProtocolError(setup_unfinished(report))

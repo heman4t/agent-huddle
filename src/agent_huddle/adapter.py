@@ -34,7 +34,7 @@ import sqlite3
 import threading
 import time
 
-from . import __version__, remote
+from . import __version__, codex_wake, remote
 from .channels import ProtocolError, channel_seats, roster
 from .chatseat import ChatKey, ChatSeat, load_machine_key, machine_key_path
 from .cli import KINDS, TRANSITIONS, json_line, load_configuration, upgrade, validate_id
@@ -134,10 +134,65 @@ class _Seat:
         return lease_path(self.root, self.project, self.identity)
 
 
+class _RequestWatch:
+    """One joined seat's listener. A quiet local mailbox blocks in the OS without a timer."""
+
+    def __init__(self, seat, check):
+        from .mail_events import MailChanges
+        self.stopped = threading.Event()
+        self.lock = threading.Lock()
+        self.changes = MailChanges(seat.root) if isinstance(seat, _Seat) else None
+        self.status = "listening"
+        self.check = check
+
+    def stop(self):
+        self.stopped.set()
+        with self.lock:
+            if self.changes is not None:
+                self.changes.stop()
+
+    def run(self):
+        delay = 1
+        try:
+            while not self.stopped.is_set():
+                try:
+                    result = self.check(0 if self.changes is not None else MAX_WAIT)
+                except (OSError, sqlite3.OperationalError):
+                    result = False  # A transient delivery or storage failure. Keep pending work retryable.
+                except ValueError:
+                    self.status = "unavailable"
+                    return
+                if result is False:
+                    self.status = "retrying"
+                    self.stopped.wait(delay)
+                    delay = min(60, delay * 2)
+                    continue
+                delay = 1
+                self.status = "listening"
+                if result is None and self.changes is not None:
+                    self.changes.wait()
+        except (OSError, ValueError):
+            self.status = "unavailable"
+        finally:
+            with self.lock:
+                if self.changes is not None:
+                    self.changes.close()
+                    self.changes = None
+
+
 @dataclass
 class _Chat:
     seat: _Seat | RemoteSeat | None = None
     attachment: str | None = field(default=None, repr=False)
+    listener: _RequestWatch | None = field(default=None, repr=False)
+    wake_problem: str | None = None
+
+    def stop_listening(self):
+        if self.listener is not None:
+            self.listener.stop()
+            self.listener = None
+        self.wake_problem = None
+
     # A reader may see this chat's lease only before its join begins or after its claim commits or rolls back.
     joining: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -148,7 +203,7 @@ class Adapter:
     --workspace)."""
 
     def __init__(self, host: str, *, workspace: str | None = None, cwd: str | None = None, environ=None,
-                 wake: bool = False, pairing_home: Path | None = None):
+                 wake: bool = False, wake_on_request: bool = False, pairing_home: Path | None = None):
         self.host = host
         self._workspace = workspace
         self._cwd = cwd
@@ -159,7 +214,10 @@ class Adapter:
         self._closing = threading.Event()
         if wake and host != "claude-code":
             raise ProtocolError("--wake is supported only with --host claude-code")
-        self._waker = Waker(self._environ) if wake else None
+        self._wake_requests = wake or wake_on_request
+        if self._wake_requests and host not in ("claude-code", "codex"):
+            raise ProtocolError("--wake-on-request requires Claude Code or Codex")
+        self._waker = Waker(self._environ) if self._wake_requests and host == "claude-code" else None
         self._keys: ChatSeat | None = None
         self._lookup: ChatSeat | None = None  # names a chat for this process alone, with a key of its own
         self._chats: dict[str, _Chat] = {}
@@ -244,6 +302,7 @@ class Adapter:
                     continue  # a rejoin or a committed write changed the lease while we read the record
                 if self._owns(seat, entry, owner):
                     return seat
+                chat.stop_listening()
                 chat.seat = None
                 if entry is not None and entry[0] == seat.session:
                     del self._leases[path]
@@ -304,6 +363,8 @@ class Adapter:
         with the same key re-attaches, and another chat of the same role may take a seat whose lease is free."""
         with self._lock:
             self._closing.set()
+            for chat in self._chats.values():
+                chat.stop_listening()
             held, self._leases = list(self._leases.values()), {}
             remotes = [chat.seat for chat in self._chats.values() if isinstance(chat.seat, RemoteSeat)]
         for _, lease in held:
@@ -325,43 +386,39 @@ class Adapter:
             entry = self._leases.get(seat.lease_file)
         return "held" if entry is not None and entry[1] is not None else "waiting"
 
-    def _watch_mail(self) -> None:
-        """Check ownership and incoming mail in one read snapshot, without changing a chat or its lease."""
-        while not self._closing.wait(1):
+    def _start_request_wake(self, chat, seat, meta):
+        """Called under the seat locks after a successful join; capture the host's exact session."""
+        chat.stop_listening()
+        if not self._wake_requests:
+            return {}
+        if self.host == "claude-code":
+            if not self._waker.enabled:
+                chat.wake_problem = "Claude Code did not supply its session inbox"
+                return {"request_wake": chat.wake_problem}
+            notify = self._waker.maybe_notify
+        else:
+            target = meta["threadId"]
+            socket_path = self._environ.get("AGENT_HUDDLE_CODEX_SOCKET")
+
+            def notify(identity, channel, message_id):
+                return codex_wake.notify(socket_path, target)
+
+        def check(seconds):
             with self._lock:
-                chats = list(self._chats.values())
-            for chat in chats:
-                with chat.joining, self._lock:
-                    seat = chat.seat
-                    if seat is None:
-                        continue
-                    entry = None if isinstance(seat, RemoteSeat) else self._leases.get(seat.lease_file)
-                try:
-                    if isinstance(seat, RemoteSeat):
-                        page = remote.remote_wait(seat.hub_id, **seat.options(), agent=seat.identity, seconds=0.01)
-                        row = (page["messages"][-1]["message_id"],) if page["messages"] else None
-                    else:
-                        with _mail(seat, read_only=True) as box:
-                            if not self._owns(seat, entry, _owner(box.db, seat.project, seat.identity)):
-                                continue
-                            row = box.db.execute("""SELECT message_id FROM messages WHERE project=? AND recipient=?
-                                AND state='queued' AND expires_at>? AND body!=''
-                                ORDER BY created_at DESC, message_id DESC LIMIT 1""",
-                                (seat.project, seat.identity, time.time())).fetchone()
-                except (OSError, sqlite3.Error, ValueError):
-                    continue  # The seat may have been released or the mailbox may be temporarily unavailable.
-                if row is None:
-                    continue
-                with chat.joining, self._lock:
-                    if chat.seat is not seat or self._closing.is_set():
-                        continue
-                    if isinstance(seat, _Seat) and self._leases.get(seat.lease_file) is not entry:
-                        continue
-                self._waker.maybe_notify(seat.identity, seat.channel, row[0])
+                if self._closing.is_set() or chat.seat is not seat:
+                    return None
+                entry = self._leases.get(seat.lease_file) if isinstance(seat, _Seat) else None
+            return self._notify_request(chat, seat, entry, notify, seconds=seconds)
+
+        try:
+            listener = _RequestWatch(seat, check)
+            chat.listener = listener
+            threading.Thread(target=listener.run, name="huddle-request-wake", daemon=True).start()
+        except (OSError, ValueError) as error:
+            chat.wake_problem = f"request listener unavailable ({type(error).__name__})"
+        return {"request_wake": chat.wake_problem or "listening"}
 
     def serve(self, *, stdin=None, stdout=None) -> None:
-        if self._waker is not None and self._waker.enabled:
-            threading.Thread(target=self._watch_mail, name="huddle-mail-notices", daemon=True).start()
         try:
             serve_stdio(self.tools(), instructions=INSTRUCTIONS, stdin=stdin, stdout=stdout, roots=self._roots)
         finally:
@@ -378,6 +435,9 @@ class Adapter:
                   "joined": None if not isinstance(seat, _Seat) else {"identity": seat.identity, "channel": seat.channel,
                                                        "lease": self._lease_state(seat)},
                   "peer_connection_verified": False}
+        if self._wake_requests and chat is not None:
+            with self._lock:
+                result["request_wake"] = chat.listener.status if chat.listener else chat.wake_problem or "inactive"
         if self.host == "codex" and source != "thread_meta":
             result["identity_problem"] = UNTHREADED
         try:
@@ -423,8 +483,9 @@ class Adapter:
                     if chat.seat is not None:
                         chat.seat.stopped.set()
                     chat.seat = seat
+                    wake_report = self._start_request_wake(chat, seat, meta)
                     threading.Thread(target=seat.heartbeat, args=(_HEARTBEAT,), daemon=True).start()
-            return {**result, "workspace_source": place["workspace_source"], "transport": "https"}
+            return {**result, **wake_report, "workspace_source": place["workspace_source"], "transport": "https"}
         registration = place["registration"]
         root = Path(os.path.realpath(registration["root"]))
 
@@ -515,6 +576,7 @@ class Adapter:
                     with self._lock:
                         chat.seat = _Seat(registration, result["agent"], result["channel"], result["identity"],
                                           key.key)
+                        wake_report = self._start_request_wake(chat, chat.seat, meta)
                 break
             except ProtocolError as error:
                 # Retry outside the transaction. Only an otherwise eligible candidate could become available.
@@ -533,7 +595,7 @@ class Adapter:
                 raise
         return {**{name: result[name] for name in ("status", "selection", "route_path", "identity", "channel",
                                                    "project", "identity_claimed")},
-                "role": result["agent"], "identity_source": key.source, "workspace_source": place["workspace_source"],
+                **wake_report, "role": result["agent"], "identity_source": key.source, "workspace_source": place["workspace_source"],
                 "peer_connection_verified": False, "foundation": result["foundation"]}
 
     def leave(self, arguments: dict, meta: dict) -> dict:
@@ -548,6 +610,7 @@ class Adapter:
                     raise ProtocolError("this chat no longer holds its seat; call huddle_join")
                 result = remote.remote_leave(seat.hub_id, **seat.options(), agent=seat.identity)
                 seat.stopped.set()
+                chat.stop_listening()
                 chat.seat = None
                 chat.attachment = None
                 return result
@@ -566,6 +629,7 @@ class Adapter:
         def left() -> None:  # only once the leave has committed
             with self._lock:
                 if self._leases.get(path) is entry and chat.seat is seat:
+                    chat.stop_listening()
                     chat.seat = None
                     del self._leases[path]
                     if entry[1] is not None:
@@ -742,12 +806,12 @@ class Adapter:
         ]
 
 
-def main(host: str, workspace: str | None, *, wake: bool = False) -> int:
+def main(host: str, workspace: str | None, *, wake: bool = False, wake_on_request: bool = False) -> int:
     """Serve one host's chats until stdin ends, SIGTERM or SIGINT; 0 then. Nothing is written to stdout but MCP
     answers."""
     try:
         cwd = os.getcwd()
     except OSError:  # the folder the host started us in is gone: no place from it
         cwd = None
-    Adapter(host, workspace=workspace, cwd=cwd, wake=wake).serve()
+    Adapter(host, workspace=workspace, cwd=cwd, wake=wake, wake_on_request=wake_on_request).serve()
     return 0
