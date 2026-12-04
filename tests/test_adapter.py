@@ -505,6 +505,22 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(cursor.deliver(lambda after: "req-2", lambda mid: True))
         self.assertEqual(cursor.read(), "req-2")
 
+    def test_a_host_process_exit_after_dispatch_cannot_repeat_a_paid_wake(self):
+        from agent_huddle.wake import WakeCursor
+        cursor = WakeCursor.for_seat(self.root, "demo", "cursor-build", self.env)
+
+        def send_and_exit(mid):
+            self.assertEqual(cursor.read(), mid)
+            raise SystemExit()
+
+        with self.assertRaises(SystemExit):
+            cursor.deliver(lambda after: "first", send_and_exit)
+        notify = mock.Mock()
+        self.assertIsNone(cursor.deliver(lambda after: None if after == "first" else "first", notify))
+        notify.assert_not_called()
+        self.assertFalse(cursor.deliver(lambda after: "second", lambda mid: False))
+        self.assertEqual(cursor.read(), "first")
+
     def test_rejoining_reuses_listener_and_reports_native_queue_availability(self):
         adapter = self.adapter(wake_on_request=True)
         meta = {"threadId": THREAD_A}

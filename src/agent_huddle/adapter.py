@@ -439,7 +439,8 @@ class Adapter:
             if not self._waker.enabled:
                 chat.wake_problem = "Claude Code did not supply its session inbox"
                 return
-            notify = self._waker.maybe_notify
+            def notify(identity, channel, message_id):
+                return self._waker.maybe_notify(identity, channel, message_id, report_uncertain=True)
         else:
             target = meta["threadId"]
             socket_path = self._environ.get("AGENT_HUDDLE_CODEX_SOCKET")

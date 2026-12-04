@@ -129,10 +129,10 @@ class Waker:
     def enabled(self) -> bool:
         return self._path is not None and self._token is not None
 
-    def maybe_notify(self, identity: str, channel: str, message_id: str) -> bool:
+    def maybe_notify(self, identity: str, channel: str, message_id: str, *, report_uncertain=False) -> bool:
         """Post one notice that mail waits for `identity` in `channel`. `message_id` is never sent: it only keeps
         one message from being announced twice. True once both lines were handed to the socket, which does not
-        prove the chat woke. False, and never an exception, otherwise.
+        prove the chat woke. False on failure; report_uncertain propagates a timed-out post to the durable cursor.
 
         Silent when the wake is off (either variable missing or empty, or no named pipe on Windows), inside the
         seat's cooldown, or for a message id already announced. Any other failure, whatever the post raised,
@@ -160,6 +160,8 @@ class Waker:
         try:
             (_post_pipe if self._windows else _post_socket)(self._path, data, self._timeout)
         except Exception as error:  # OSError; ValueError, a path with a NUL byte; RuntimeError, no thread to start
+            if report_uncertain and isinstance(error, TimeoutError):
+                raise  # A delayed named-pipe writer may still complete. The cursor prevents a duplicate.
             with self._lock:
                 self._announced.pop(key, None)
             _note(f"not sent ({type(error).__name__})")  # the kind only: an error's text could hold the path
@@ -204,36 +206,44 @@ class WakeCursor:
         validate_id(message_id)
         return message_id
 
-    def deliver(self, select, notify) -> bool | None:
-        """Select under a seat-specific OS lock. A successful host post advances the cursor, a refusal retries."""
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _private(self.path.parent, directory=True)
-        lease = Lease.try_acquire(self.path.with_suffix(".lock"))
-        if lease is None:
-            return False
-        with closing(lease):
-            message_id = select(self.read())
-            if message_id is None:
-                return None
-            validate_id(message_id)
-            # Stage the receipt *before* contacting the host so a full or read-only disk cannot start a turn.
+    def _save(self, message_id: str | None) -> None:
+        if message_id is None:
+            self.path.unlink()
+        else:
             fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".wake-")
             try:
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(message_id.encode("ascii"))
                     handle.flush()
                     os.fsync(handle.fileno())
-                try:
-                    if not notify(message_id):
-                        return False
-                except TimeoutError:
-                    # The host may already have accepted the turn. Retrying could dispatch it a second time.
-                    _note("delivery uncertain; check the recipient chat before retrying its request")
                 os.replace(tmp, self.path)
-                _sync_dir(self.path.parent)
-                return True
             finally:
                 Path(tmp).unlink(missing_ok=True)
+        _sync_dir(self.path.parent)
+
+    def deliver(self, select, notify) -> bool | None:
+        """Reserve before dispatch so a crash cannot wake a paid session twice. Restore on a known refusal."""
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private(self.path.parent, directory=True)
+        lease = Lease.try_acquire(self.path.with_suffix(".lock"))
+        if lease is None:
+            return False
+        with closing(lease):
+            previous = self.read()
+            message_id = select(previous)
+            if message_id is None:
+                return None
+            validate_id(message_id)
+            self._save(message_id)
+            try:
+                accepted = notify(message_id)
+            except TimeoutError:
+                _note("delivery uncertain; check the recipient chat before retrying its request")
+                return True
+            if not accepted:
+                self._save(previous)
+                return False
+            return True
 
 
 def _invalid(identity: object, channel: object, message_id: object) -> str | None:
