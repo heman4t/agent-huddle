@@ -812,7 +812,9 @@ def main() -> int:
                   [sys.executable, "-I", "-m", "agent_huddle"]) + ["--root", result["root"]]
         result["session"] = session
         result["command_prefix"] = prefix
-        result["inbox_command"] = prefix + ["inbox", "--project", result["project"], "--agent", result["identity"]]
+        route = ["--project", result["project"], "--agent", result["identity"]]
+        result["inbox_command"] = prefix + ["inbox", *route]
+        result["watch_request_command"] = prefix + ["watch", *route, "--session", session, "--requests-only", "--once"]
         emit(result)
         return 0
     if args.command == "team-bind":

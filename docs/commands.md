@@ -308,8 +308,9 @@ Two routes that cover the place equally specifically stop the join: exit 2 and o
 the default or a waiting seat. Steps 4 and 5 failing with several choices stop the same way, listing every
 candidate with its purpose. A routed or requested seat held by another session is refused. The receipt
 (`status` `joined` or `already_joined`) has `identity`, `channel`, `project`, `root`, `session`,
-`selection`, `route_path`, `foundation`, `command_prefix` and `inbox_command`; use `command_prefix` for
-every later command.
+`selection`, `route_path`, `foundation` and `command_prefix`. The `inbox_command` and
+`watch_request_command` argument arrays run the joined seat's inbox and indefinite request wait. The
+latter contains this holder's private session label. Use the arrays directly without a shell.
 
 ### `agent-huddle doctor`
 
@@ -633,7 +634,8 @@ environment after the same checks, leaves the runtime and mailbox as they are, a
   `CLAUDE.md`; a missing `CLAUDE.md` is created as the single line `@AGENTS.md`.
 
 It prints the context (also saved as `context_file`): `python`, `command_prefix`, `commands` and `templates`
-(argument arrays to run without a shell), `self_test_passed` and, with a binding, `workspace_binding`. When the
+(argument arrays to run without a shell), `self_test_passed` and, with a binding, `workspace_binding`.
+A channel context includes `commands.watch_request` to run after `commands.join`. When the
 Claude Code copy of the skill cannot be written, `claude_skill` is `null` and `claude_skill_note` gives the
 reason; the binding still succeeds. Temporary files beside these files, which may belong to an active or an
 interrupted bind, are listed in `leftover_files`, never removed: delete them once no bind is running. A failure

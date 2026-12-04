@@ -27,9 +27,9 @@ Send a new task with `kind=request` and no `reply_to`. Answer with `reply_to` se
 Replies, notes and handoffs stay quiet.
 
 In a host that resumes this chat when a background command exits, use the trusted local CLI for a seat
-you joined with your own CLI session label. Run `watch --project PROJECT --agent FULL-SEAT
---session OWN_JOIN_LABEL --requests-only --once` with the mailbox's `--root ROOT` before `watch`.
-It sleeps until a request arrives. Arm it again after handling the request while the task is active.
+you joined with your own CLI session label. Run the `watch_request_command` argument array from
+your team-join receipt, or `commands.watch_request` from your installed channel context after joining.
+It runs `watch --requests-only --once` and sleeps until a request arrives. Arm it again after handling the request while the task is active.
 A host without completion notifications can show the result when the chat next runs.
 
 On a notice, use `huddle_inbox` and `huddle_read` to read the request. Use `huddle_ack` for `received`

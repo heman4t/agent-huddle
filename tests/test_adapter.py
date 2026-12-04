@@ -1246,6 +1246,8 @@ class EndToEndTests(unittest.TestCase):
         codex = self.start("codex")
         first = codex.call("huddle_join", meta={"threadId": THREAD_A})
         second = codex.call("huddle_join", {"channel": "review"}, {"threadId": THREAD_B})
+        for receipt in (first, second):
+            self.assertNotIn("watch_request_command", receipt)
         self.assertEqual((first["identity"], second["identity"]), ("codex-build", "codex-review"))
         self.assertEqual((first["identity_source"], second["identity_source"]), ("thread_meta", "thread_meta"))
         self.assertEqual(self.seats(), {"codex-build": derived(MACHINE, "codex", THREAD_A),

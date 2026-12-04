@@ -486,7 +486,9 @@ and [Codex prerequisites](hosts/codex.md#wake-on-request).
 ### Waiting for a background command to finish
 
 A host can also route a background command's completion back to the chat that started it. In such a
-host, a chat that joined through the trusted local CLI can arm one wait with its **own CLI join label**:
+host, a chat that joined through the trusted local CLI can run the exact `watch_request_command`
+argument array from its team-join receipt. A bootstrap channel context supplies the same command as
+`commands.watch_request` for use after joining. The arguments have this form:
 
 ```sh
 agent-huddle --root ROOT watch --project PROJECT --agent FULL-SEAT --session OWN_JOIN_LABEL --requests-only --once

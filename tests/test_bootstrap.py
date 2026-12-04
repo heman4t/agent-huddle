@@ -258,12 +258,15 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(writer["identity"], "writer-review")
         prior = json.loads(Path(writer["context_file"]).read_text(encoding="utf-8"))
         self.assertEqual(prior["commands"], writer["commands"])
+        self.assertEqual(writer["commands"]["watch_request"], writer["command_prefix"] + [
+            "watch", "--project", "demo", "--agent", "writer-review", "--session", "s1", "--requests-only", "--once"])
         db = self.mail / "mailbox.sqlite3"
         config = (self.mail / "config.json").read_bytes()
         original = db.read_bytes()
         reader = self.call("--agent", "reader", "--channel", "review", "--session", "s2")
         self.assertTrue(reader["environment_reused"])
         self.assertEqual(writer["python"], reader["python"])
+        self.assertNotIn("watch_request", self.call()["commands"])  # A base identity has no joined channel seat.
         self.assertEqual(db.read_bytes(), original)
         self.assertEqual((self.mail / "config.json").read_bytes(), config)
         with closing(sqlite3.connect(db)) as con, con:
