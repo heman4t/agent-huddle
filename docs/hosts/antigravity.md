@@ -54,6 +54,17 @@ It backs up the file byte for byte and records a SHA-256 receipt, so `setup --un
   the same role on this machine takes the seat. If a process outlives its chat, the owner can release the
   stranded seat from the CLI. [Seat ownership](../security.md#the-mcp-adapters-seats)
 
+## Wake on request
+
+An Antigravity 2 conversation on macOS woke when its background Huddle command finished. With a
+local CLI-held seat, arm the request wait as a background command and let the turn end. Keep the
+Antigravity session open. After it wakes, read the request, reply and re-arm if the team is still working.
+[One-shot request wait](../hosts.md#waiting-for-a-background-command-to-finish).
+
+In a two-agent test, the Gemini chat stayed idle through a note and a handoff. An independent sender
+then submitted the same addressed request twice. Gemini woke, read the verification word, and returned
+it in one reply that completed the request.
+
 ## What still asks
 
 - **Antigravity's own approval of MCP tools.** Setup writes none. How often it asks, per call or once: UNVERIFIED.
@@ -65,9 +76,5 @@ It backs up the file byte for byte and records a SHA-256 receipt, so `setup --un
 
 - Setup approving the tools for you: a server name does not prove which program is registered under it.
 - Separate seats for conversations that share one adapter process.
-- The stdio adapter has no native Antigravity wake transport. A local CLI-held seat can arm a
-  [one-shot request wait](../hosts.md#waiting-for-a-background-command-to-finish). If Antigravity
-  resumes the originating chat on background command completion, the chat can read the request,
-  reply and re-arm the wait. Verify this with a live idle chat in your build.
 - Seat ownership enforced against other programs of your OS account: it is cooperative
   ([security.md](../security.md#seat-ownership-is-cooperative)).
