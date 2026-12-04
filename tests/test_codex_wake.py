@@ -23,6 +23,7 @@ class CodexWakeTests(unittest.TestCase):
         self.addCleanup(listener.close)
         listener.bind(str(self.socket))
         self.socket.chmod(0o600)
+        self.listener = listener
         which = mock.patch.object(codex_wake.shutil, "which", return_value="/opt/bin/codex")
         self.addCleanup(which.stop)
         which.start()
@@ -58,6 +59,16 @@ class CodexWakeTests(unittest.TestCase):
         with mock.patch.dict(os.environ, CODEX_HOME=str(self.top)):
             self.assertTrue(codex_wake.notify(None, self.thread))
         self.assertIn(f"unix://{self.socket}", self.run_queue.call_args.args[0])
+
+    def test_readiness_needs_a_listening_private_socket_and_sends_no_command(self):
+        self.assertFalse(codex_wake.available(self.socket))
+        self.listener.listen(1)
+        self.assertTrue(codex_wake.available(self.socket))
+        with self.listener.accept()[0] as accepted:
+            self.assertEqual(accepted.recv(1024), b"")
+        self.socket.chmod(0o666)
+        self.assertFalse(codex_wake.available(self.socket))
+        self.run_queue.assert_not_called()
 
     def test_uncertain_delivery_cannot_be_mistaken_for_a_retryable_failure(self):
         self.run_queue.side_effect = subprocess.TimeoutExpired("codex", 5)
