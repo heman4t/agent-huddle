@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import random
 import sqlite3
 import tempfile
 import threading
@@ -248,6 +249,20 @@ class WirePairTests(unittest.TestCase):
         self.store.redeem.assert_called_once_with(
             peer_ip=self.peer, fingerprint=self.fp, nonce=bytes.fromhex(self.fields["nonce"]),
             proof=bytes.fromhex(self.fields["proof"]))
+
+    def test_pairing_json_round_trips_generated_values_and_field_orders(self):
+        samples = random.Random(20261204)
+        for index in range(64):
+            with self.subTest(index=index):
+                nonce, proof = samples.randbytes(32), samples.randbytes(32)
+                fields = [("nonce", nonce.hex()), ("proof", proof.hex())]
+                samples.shuffle(fields)
+                body = json.dumps(dict(fields), indent=samples.choice([None, 0, 2, "\t"])).encode()
+                self.now += 61
+                self.store.reset_mock()
+                self.pair(body)
+                self.store.redeem.assert_called_once_with(
+                    peer_ip=self.peer, fingerprint=self.fp, nonce=nonce, proof=proof)
 
     def test_only_a_numeric_transport_address_is_used_for_admission_and_storage(self):
         reader = Mock(return_value=self.raw)
