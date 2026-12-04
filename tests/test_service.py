@@ -644,6 +644,7 @@ class ServiceTests(unittest.TestCase):
         def counting_connect(*args, **kwargs):
             nonlocal attempts
             attempts += 1
+            self.assertEqual(kwargs.get("source_address"), ("127.0.0.1", 0))
             return real_connect(*args, **kwargs)
 
         with mock.patch.object(service, "_READINESS_SECONDS", 5.0, create=True), \

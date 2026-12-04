@@ -294,7 +294,8 @@ def _hub_certificate(root: Path, hub: Path) -> bytes | None:
 def _probe_once(host: str, port: int, der: bytes, *, timeout: float) -> dict:
     context = tlspin.pinned_context(der)
     try:
-        raw = socket.create_connection((host, port), timeout=timeout)
+        # The listener belongs to this machine. A missing local interface must not redirect the check to a peer.
+        raw = socket.create_connection((host, port), timeout=timeout, source_address=(host, 0))
     except OSError:
         return {"ready": False, "status": "unreachable"}
     try:
