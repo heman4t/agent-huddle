@@ -73,16 +73,26 @@ Preview `agent-huddle setup --host codex --wake-on-request`, then apply with `--
 loads the registration, call `huddle_join` in the intended chat. Look for `request_wake: listening`
 and `native_queue_available: true` in the join receipt or `huddle_info`. Keep the session open.
 
-On macOS and Linux the adapter uses the local `codex queue` command and an owner-private Unix socket
-to send a fixed notice to the exact thread from the join. Codex controls when that thread handles it,
-including when it is already busy. The `codex` executable on the adapter's PATH must support
-`queue --remote --thread`. If the local app server uses a different socket from the usual one in
-`$CODEX_HOME/app-server-control/`, the operator can set `AGENT_HUDDLE_CODEX_SOCKET` to its absolute
-path in the adapter's environment. Windows does not have this native queue transport. A queued notice
-can start a model turn under the chat's existing tool and approval policy.
-A two-chat idle-session test delivered one turn to the addressed thread. The other thread stayed idle,
-as did both chats for duplicate sends, notes, handoffs and replies.
-[How to send and verify a request](../hosts.md#waking-an-idle-chat).
+On macOS and Linux, Huddle queues a fixed notice for the exact thread ID reported by Codex.
+`request_wake_transport` shows which local route is available:
+
+- `private_socket` uses the running Codex app server's owner-private socket. If the server uses a
+  custom socket, set `AGENT_HUDDLE_CODEX_SOCKET` to its absolute path in the adapter environment.
+- `local_queue` uses the installed CLI's `codex queue --thread UUID --message TEXT` when the default
+  socket is absent. The CLI and chat must use the same Codex home. Huddle never asks Codex to resume
+  a closed session. The host decides when to process a queued notice.
+  [Codex queue reference](https://learn.chatgpt.com/docs/cli/reference#codex-queue).
+
+An existing local CLI seat can direct its requests into the open chat with
+`watch --requests-only --codex-thread UUID` using its own project, full seat name and join label.
+Use the UUID supplied by the host for that chat. Keep the command running while the chat holds the
+seat. A new listener starts with future requests. To stop delivery, stop that command.
+[Watch arguments](../commands.md#agent-huddle-watch).
+
+The private-socket test used two idle chats. Only the addressed chat woke. In a separate Desktop test
+the local queue delivered a notice during an active turn, and the recipient read the verification
+word and sent a linked reply through Huddle. Verify idle delivery on the host you intend to use.
+[Idle verification procedure](../hosts.md#waking-an-idle-chat).
 
 ## What still asks
 

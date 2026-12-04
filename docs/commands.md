@@ -148,6 +148,7 @@ Withdrawing again is harmless, also once the body is retired. A withdrawn messag
 ```text
 agent-huddle --root ROOT watch --project P --agent SEAT [--seconds N] [--once]
 agent-huddle --root ROOT watch --project P --agent SEAT --session SESSION --requests-only --once [--seconds N]
+agent-huddle --root ROOT watch --project P --agent SEAT --session SESSION --requests-only --codex-thread UUID [--seconds N]
 ```
 
 Waits for unexpired queued messages and prints `{"project", "message_id", "recipient", "kind"}` for each, once
@@ -159,6 +160,12 @@ request for this seat. Omit `--seconds` for an indefinite wait, or specify a pos
 For a channel seat, supply the full seat name and its own CLI join label with `--session`. The command
 prints a single notice containing the project, recipient and kind and exits. The request ID and body stay
 in the mailbox. A later wait skips the request already announced. Read it with `inbox` and `show`.
+
+With `--requests-only --codex-thread UUID`, keep the command running for a joined local CLI seat.
+It sends a fixed notice to that Codex thread for each new eligible request. First enrollment skips
+mail already waiting in the inbox. The seat keeps a private checkpoint across restarts. Replies,
+notes and handoffs stay quiet. Stop the command when the chat stops accepting requests.
+[Codex wake setup](hosts/codex.md#wake-on-request).
 
 For a chat on a paired machine, use `huddle_wait` in the joined chat. The stdio adapter holds that chat's
 private seat key. The shell `watch` command reads the local mailbox named by `--root`.
@@ -458,7 +465,7 @@ for the joined seat. It delivers a fixed notice to the host. The recipient reads
 Notes, handoffs and all replies stay quiet. The legacy Claude Code option `--wake` now selects the same
 request-only behavior. The local listener sleeps on mailbox changes. A paired listener holds a bounded
 authenticated wait on a hub that advertises request waiting. `huddle_join` and `huddle_info` report
-`request_wake`, and Codex also reports `native_queue_available` for an enabled listener.
+`request_wake`, and Codex also reports `native_queue_available` and `request_wake_transport` for an enabled listener.
 [Host setup and verification](hosts.md#waking-an-idle-chat).
 
 ### `agent-huddle serve`

@@ -494,6 +494,11 @@ argument array from its team-join receipt. A bootstrap channel context supplies 
 agent-huddle --root ROOT watch --project PROJECT --agent FULL-SEAT --session OWN_JOIN_LABEL --requests-only --once
 ```
 
+Claude Code Desktop can run this as a native background Bash task. In a real idle trial it woke,
+read the request and returned a linked completion reply. Antigravity passed the same exchange.
+Use one listener in the receiving chat and re-arm it after handling the request. The host's ordinary
+tool approvals apply to the background command.
+
 Use the CLI and mailbox from the project's installation and the full seat name from the join receipt.
 Leave out `--seconds` to wait indefinitely. The command sleeps on mailbox changes, prints one body-free
 notice and exits when a new request is ready. The host must route that completion to the right chat to

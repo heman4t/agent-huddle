@@ -8,6 +8,8 @@
 - Local adapters sleep on operating-system file notifications. Paired adapters can wait for requests at a
   compatible hub. A local CLI chat can run `watch --requests-only --once` indefinitely and let a host that
   supports command-completion notifications wake it. [Host setup and verification](docs/hosts.md#waking-an-idle-chat).
+- A joined local CLI seat can route new requests to an existing Codex Desktop thread with
+  `watch --requests-only --codex-thread UUID`. Codex can use its local queue when the default socket is absent.
 - Rebinding a workspace updates the 0.7.0 managed skills with the new wake and reply instructions.
 
 ## 0.7.0 (2026-12-04)
