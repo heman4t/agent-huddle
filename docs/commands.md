@@ -515,9 +515,10 @@ partially generated identity was never used, move the leftover aside before star
 agent-huddle remote list
 agent-huddle --root MAILBOX remote list --project PROJECT
 agent-huddle remote invite --name NAME [--roles ROLE,...] [--channels CHANNEL,...] [--no-send]
-                           [--from CIDR] [--expires DURATION] [--full-pin]
+                           [--from CIDR] [--expires DURATION] [--full-pin] [--line-file PATH]
 agent-huddle --root MAILBOX remote invite --project PROJECT --name NAME [options]
-agent-huddle remote join [--code-stdin | --code-arg LINE] [--workspace PATH] [--setup [--yes]]
+agent-huddle remote join [--code-stdin | --code-arg LINE] [--workspace PATH]
+                         [--setup [--host NAME ...] [--no-allow] [--yes]]
 agent-huddle remote bind HUB_ID [--workspace PATH]
 agent-huddle remote status [HUB_ID]
 agent-huddle remote forget HUB_ID
@@ -534,7 +535,9 @@ read-only and works while the hub is offline.
 After starting the hub, run `remote invite` to issue a single-use code valid for ten minutes. Its JSON output
 shows the grant, the `join_line` to share privately with the joining machine, and the short certificate key
 to compare. `--full-pin` adds the full certificate fingerprint to the line. A loopback endpoint requires
-a tunnel for a machine elsewhere.
+a tunnel for a machine elsewhere. `--line-file PATH` writes the line, with the full fingerprint, to a new
+private file instead of printing it, so a chat issuing the invite never shows it. The command refuses an
+existing file or a link at that path before issuing anything.
 
 Invites default to all base roles in the project's roster, all channels and permission to send. Narrow the grant
 with `--roles`, `--channels`, `--no-send` and an optional source network in `--from`. An invite issued from the
@@ -553,9 +556,10 @@ a saved pairing when exactly one grant matches the checkout's Git origin.
 
 To register the stdio adapter in detected agent hosts on the joining machine, first run `remote join --setup`.
 This previews the host configuration changes and leaves the invite unused. Run `remote join --setup --yes`
-to pair and apply that registration. If registration fails after pairing, the command exits 2 and prints a
-receipt with `paired: true`. Fix the reported host issue and run `agent-huddle setup --yes` to retry using
-the saved pairing.
+to pair and apply that registration. As with `setup`, name the hosts with repeated `--host NAME`, and add
+`--no-allow` to leave out Gemini CLI's automatic approval. If registration fails after pairing, the command
+exits 2 and prints a receipt with `paired: true` and the `retry` command. Fix the reported host issue and run
+that `agent-huddle setup ... --yes` to retry using the saved pairing.
 
 From a remotely bound checkout, run `remote status` to reconnect using the saved certificate and read the
 current project and permissions. Outside the checkout, supply the hub ID printed by `remote join`.
