@@ -22,10 +22,12 @@ Each host guide covers loading the registration and approving tool calls.
 
 1. On the mailbox host, start `agent-huddle serve --bind PRIVATE_IP` from the bound checkout, using a
    reachable numeric address on your LAN or private overlay. In a second terminal in the checkout, run
-   `agent-huddle remote invite --name MACHINE_NAME` and share the single-use invite privately.
+   `agent-huddle remote invite --name MACHINE_NAME --roles ROLE --channels CHANNEL --full-pin` and share
+   the single-use invite privately. Issue it once the joining machine has its runtime and checkout ready.
 2. On the joining machine, choose whether to register the adapter while pairing. If it already has a
    registration, use `agent-huddle remote join`. To add one, preview the host changes with
-   `agent-huddle remote join --setup`, then run `agent-huddle remote join --setup --yes`.
+   `agent-huddle remote join --workspace . --setup --host HOST --no-allow`. Repeat `--host` for each
+   requested app. Apply that same command with `--yes`.
 3. Enter the invite at the private prompt and compare the short certificate key with the owner. To
    select a checkout explicitly, add `--workspace PATH` to the join command or use `remote bind HUB_ID`
    there afterward. Without a binding the adapter can select a single saved pairing by Git origin.

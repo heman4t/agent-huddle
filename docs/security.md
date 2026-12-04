@@ -154,7 +154,8 @@ Local mailbox operations run without a network service. Pairing adds a private c
 `agent-huddle setup --yes` and `remote join --setup --yes` add the user-level MCP entries that
 [INSTALL.md](../INSTALL.md#optional-mcp-tools-in-every-chat) lists, with byte-for-byte backups, a SHA-256
 receipt and `setup --undo`. It writes no sandbox, approval-policy, permission or network setting, and no
-automatic approval except Gemini CLI's trust on its own entry.
+automatic approval except Gemini CLI's trust on its own entry. For delegated setup, select each
+requested app with `--host NAME` and keep its own approval prompts with `--no-allow`.
 
 | Command | Writes |
 | --- | --- |
@@ -201,8 +202,8 @@ or Antigravity.
 Gemini CLI is the exception. Its `trust` sits on the server object setup writes, and a workspace server of the
 same name replaces that object instead of inheriting it. `setup --no-allow` leaves it out.
 
-So the hosts ask before the huddle tools run, as they do for any MCP tool, and Codex under
-`approval_policy = "never"` cannot run the tools that write. Each host's page says what it asks:
+The host's effective MCP tool policy determines which calls require a prompt. If prompting is disabled,
+a call that requires interactive approval cannot proceed. Each host's page describes its behavior:
 [Claude Code](hosts/claude-code.md), [Codex](hosts/codex.md), [Gemini CLI](hosts/gemini-cli.md),
 [Antigravity](hosts/antigravity.md), [Cursor](hosts/cursor.md). An approval you add yourself is your decision;
 prefer one that the host ties to the program and its arguments, where it offers that.

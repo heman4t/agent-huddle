@@ -6,9 +6,12 @@
   a single-use invite with `remote invite`. On the joining machine, run `remote join` and supply the invite
   at the private prompt. The stdio adapter can select a pairing by Git origin or by an explicit `remote bind`.
   The owner can restrict roles, channels, sending, source network and grant lifetime.
-- `remote join --setup` previews host registration before pairing. Add `--yes` to pair and register
-  the adapter in detected hosts. If registration needs attention, the receipt identifies the saved pairing
-  and gives the command to retry.
+- `remote join --setup` previews host registration before pairing. Select the apps with repeated
+  `--host NAME` and preserve their approval prompts with `--no-allow`. Add `--yes` to pair and
+  register the adapter. A failed registration returns the saved pairing and a scoped retry command.
+- The [getting started guide](START_HERE.md) shows how to delegate setup to a coding chat. The
+  [offline team guide](docs/offline-team.md) covers local models, separate worktrees, and a second
+  computer joining through a private invite.
 - In a remotely bound checkout, the stdio adapter can discover the project, join a seat, exchange messages,
   wait for mail, acknowledge or withdraw a message and leave. Retrying a send with its original ID returns
   the stored result. Remote inbox and message reads identify the sending machine, with a null origin for
