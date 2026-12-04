@@ -124,6 +124,11 @@ class HubCommandTests(unittest.TestCase):
                 with self.subTest(flags=flags):
                     error = self.run_cli("remote", "join", *flags, "--code-stdin", ok=False)["error"]
                     self.assertIn("--setup", error)
+            # A misspelt host is refused before the one-use invite is read, so the invite stays unspent.
+            with mock.patch.object(sys, "stdin", mock.Mock(spec=io.StringIO)) as stream:
+                error = self.run_cli("remote", "join", "--setup", "--host", "codx", "--yes", "--code-stdin", ok=False)
+            self.assertIn("unknown setup host: codx", error["error"])
+            stream.readline.assert_not_called()
             pair.assert_not_called()
 
     def test_saved_remote_pairing_reports_setup_and_can_retry_failed_registration_without_a_new_invite(self):
@@ -266,8 +271,14 @@ class HubCommandTests(unittest.TestCase):
         with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
             self.run_cli("serve")
         folder = self.top / "private"
-        folder.mkdir(mode=0o700)
+        folder.mkdir()
+        folder.chmod(0o700)
         target = folder / "laptop.line"
+        if os.name == "nt":  # Inherited ACLs cannot be verified there, so the option fails closed.
+            error = self.run_cli("remote", "invite", "--name", "desk", "--line-file", str(target), ok=False)
+            self.assertIn("Windows", error["error"])
+            self.assertFalse(target.exists())
+            return
         previous = os.umask(0o022)  # A permissive umask, so only the explicit 0600 keeps the file private.
         try:
             invite = self.run_cli("remote", "invite", "--name", "desk", "--line-file", str(target))
@@ -293,17 +304,48 @@ class HubCommandTests(unittest.TestCase):
 
         # An existing file, or a link, is never written through, and the refusal issues no invite.
         target.write_text("keep\n", encoding="utf-8")
-        refused = [target]
-        if os.name != "nt":
-            link = folder / "link.line"
-            link.symlink_to(folder / "elsewhere")
-            refused.append(link)
-        for path in refused:
-            with self.subTest(path=path.name):
+        link = folder / "link.line"
+        link.symlink_to(folder / "elsewhere")
+        shared = self.top / "shared"
+        shared.mkdir()
+        shared.chmod(0o755)
+        redirected = self.top / "redirected"  # A link above the private folder, not the folder itself.
+        redirected.symlink_to(self.top, target_is_directory=True)
+        for path in (target, link, shared / "laptop.line", redirected / "private" / "other.line",
+                     self.top / "none" / "x.line"):
+            with self.subTest(path=str(path.relative_to(self.top))):
                 self.run_cli("remote", "invite", "--name", "desk2", "--line-file", str(path), ok=False)
                 self.assertEqual(invites(), 0)
         self.assertEqual(target.read_text(encoding="utf-8"), "keep\n")
         self.assertFalse((folder / "elsewhere").exists())
+        self.assertFalse((shared / "laptop.line").exists())
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["laptop.line", "link.line"])
+
+    def test_a_failed_invite_removes_only_the_line_file_it_created(self):
+        if os.name == "nt":
+            self.skipTest("--line-file fails closed on Windows")
+        from agent_huddle import netcli, server
+        from agent_huddle.grants import PairingStore
+        with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
+            self.run_cli("serve")
+        folder = self.top / "private"
+        folder.mkdir()
+        folder.chmod(0o700)
+        target = folder / "laptop.line"
+
+        def replace_then_fail(*args, **kwargs):
+            if replace:
+                swap = folder / "swap"
+                swap.write_text("someone else's\n", encoding="utf-8")
+                os.replace(swap, target)
+            raise OSError("disk full")
+
+        for replace in (False, True):
+            with self.subTest(replaced=replace), \
+                    mock.patch.object(PairingStore, "create_invite", side_effect=replace_then_fail):
+                self.run_cli("remote", "invite", "--name", "desk", "--line-file", str(target), ok=False)
+            self.assertEqual(target.exists(), replace)
+        self.assertEqual(target.read_text(encoding="utf-8"), "someone else's\n")
 
     def test_expiry_units(self):
         from agent_huddle import netcli

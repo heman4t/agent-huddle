@@ -539,8 +539,10 @@ After starting the hub, run `remote invite` to issue a single-use code valid for
 shows the grant, the `join_line` to share privately with the joining machine, and the short certificate key
 to compare. `--full-pin` adds the full certificate fingerprint to the line. A loopback endpoint requires
 a tunnel for a machine elsewhere. `--line-file PATH` writes the line, with the full fingerprint, to a new
-private file instead of printing it, so a chat issuing the invite never shows it. The command refuses an
-existing file or a link at that path before issuing anything.
+private file instead of printing it, so a chat issuing the invite never shows it. The folder must already
+exist, belong to you with mode 0700, and be reached through no link. The command refuses an existing file
+or a link at that path before issuing anything. On Windows, where a folder passes on inherited access that
+Huddle cannot verify, `--line-file` is refused: print the line and enter it at the private prompt instead.
 
 Invites default to all base roles in the project's roster, all channels and permission to send. Narrow the grant
 with `--roles`, `--channels`, `--no-send` and an optional source network in `--from`. An invite issued from the
