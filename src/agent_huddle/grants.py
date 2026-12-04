@@ -266,6 +266,11 @@ class PairingStore:
                 return pairing.grouped(code)
         raise ValueError("the hub already has 64 live invites")
 
+    def discard_invite(self, code: str) -> None:
+        """Drop this still-unused code when its local delivery failed."""
+        with self._connection(operator=True) as db:
+            db.execute("DELETE FROM invites WHERE invite_key=?", (pairing.invite_key(code),))
+
     def redeem(self, *, peer_ip: str, fingerprint: bytes, nonce: bytes, proof: bytes) -> dict:
         """Redeem exactly one matching live invite for the peer observed on the pairing connection."""
         peer = transport_peer(peer_ip)

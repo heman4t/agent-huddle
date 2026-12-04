@@ -1,6 +1,6 @@
 """Local owner commands for the foreground pairing hub."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import getpass
 import json
 import os
@@ -228,40 +228,63 @@ def _invite(args, hub, store, project, agents, registration):
         code = store.create_invite(name=args.name, from_cidr=args.from_cidr, grant_expires_at=expiry, **grant)
         emit({**receipt, "join_line": pairing.join_line(((host, port),), code, fp if args.full_pin else None)})
         return
-    path = _line_file(args.line_file)
-    # Created before the invite, so a refused path issues nothing. O_EXCL also refuses a link at the path.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-    created = os.fstat(fd)
+    code = None
     try:
-        with os.fdopen(fd, "wb") as handle:
+        with _line_file(args.line_file) as (path, handle):
             code = store.create_invite(name=args.name, from_cidr=args.from_cidr, grant_expires_at=expiry, **grant)
-            # The file is the only copy, and its reader cannot compare a short key by eye, so it carries the full pin.
             handle.write(pairing.join_line(((host, port),), code, fp).encode("ascii") + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
     except BaseException:
-        try:
-            current = path.lstat()
-        except FileNotFoundError:
-            current = None
-        if current is not None and (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
-            path.unlink()  # Only the file this run created; never one that replaced it.
+        if code is not None:
+            store.discard_invite(code)
         raise
     emit({**receipt, "line_file": str(path)})
 
 
+@contextmanager
 def _line_file(requested):
-    """The invite file's path, in an existing private folder reached through no link."""
+    """Keep the verified owner directory open for both file creation and error cleanup."""
     if os.name == "nt":
         raise ValueError("--line-file cannot verify a private file on Windows, where folders pass on inherited "
                          "access; print the line and enter it at remote join's private prompt instead")
     path = requested.absolute()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = None
     try:
-        if path.parent.resolve(strict=True) != path.parent:
-            raise ValueError
-        _private(path.parent, directory=True)
-    except (ValueError, OSError):
-        raise ValueError("--line-file needs an existing folder that only you can use (mode 0700), "
-                         "reached through no link") from None
-    return path
+        try:
+            if ".." in path.parts:
+                raise ValueError
+            directory = os.open(path.anchor, flags)
+            for part in path.parent.parts[1:]:
+                previous = directory
+                directory = os.open(part, flags, dir_fd=directory)
+                os.close(previous)
+            parent = os.fstat(directory)
+            if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+                raise ValueError
+        except (ValueError, OSError):
+            raise ValueError("--line-file needs an existing folder that only you can use (mode 0700), "
+                             "reached through no link") from None
+        fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        created = None
+        try:
+            with ExitStack() as opened:
+                opened.callback(os.close, fd)
+                created = os.fstat(fd)
+                handle = opened.enter_context(os.fdopen(fd, "wb", closefd=False))
+                yield path, handle
+        except BaseException:
+            try:
+                current = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+                if created is not None and os.path.samestat(created, current):
+                    os.unlink(path.name, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+            raise
+    finally:
+        if directory is not None:
+            os.close(directory)
 
 
 def _client_action(args):

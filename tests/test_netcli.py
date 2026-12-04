@@ -1,5 +1,6 @@
 """Exercise the foreground hub and owner invite CLI using disposable local state."""
 from contextlib import closing, redirect_stderr, redirect_stdout
+import errno
 import io
 import json
 import os
@@ -366,6 +367,82 @@ class HubCommandTests(unittest.TestCase):
                 self.run_cli("remote", "invite", "--name", "desk", "--line-file", str(target), ok=False)
             self.assertEqual(target.exists(), replace)
         self.assertEqual(target.read_text(encoding="utf-8"), "someone else's\n")
+
+    @unittest.skipIf(os.name == "nt", "--line-file fails closed on Windows")
+    def test_invite_cleanup_uses_the_open_folder_when_it_has_been_moved(self):
+        from agent_huddle import netcli, server
+        from agent_huddle.grants import PairingStore
+        with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
+            self.run_cli("serve")
+        folder, moved = self.top / "outgoing", self.top / "renamed"
+        folder.mkdir(mode=0o700)
+        target = folder / "desk.line"
+
+        def fail_after_move(**_):
+            folder.rename(moved)
+            raise OSError("issuance interrupted")
+
+        with mock.patch.object(PairingStore, "create_invite", side_effect=fail_after_move):
+            error = self.run_cli("remote", "invite", "--name", "desk", "--line-file", str(target), ok=False)
+        self.assertEqual(error["error"], "issuance interrupted")
+        self.assertEqual(list(moved.iterdir()), [])
+
+    @unittest.skipIf(os.name == "nt", "--line-file fails closed on Windows")
+    def test_invite_write_failure_removes_its_file_and_only_its_undelivered_code(self):
+        from agent_huddle import netcli, server
+        from agent_huddle.grants import PairingStore
+        with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
+            self.run_cli("serve")
+        self.run_cli("remote", "invite", "--name", "prior")
+        target = self.top / "failed.line"
+        with mock.patch.object(os, "fsync", side_effect=OSError("file sync failed")):
+            error = self.run_cli("remote", "invite", "--name", "desk", "--line-file", str(target), ok=False)
+        self.assertEqual(error["error"], "file sync failed")
+        self.assertFalse(target.exists())
+        store = PairingStore(self.root / "network.sqlite3")
+        with store._connection(read_only=True, operator=True) as db:
+            self.assertEqual(db.execute("SELECT name FROM invites").fetchall(), [("prior",)])
+
+    @unittest.skipIf(os.name == "nt", "--line-file fails closed on Windows")
+    def test_invite_directory_open_errors_are_reported_before_issuing_a_code(self):
+        from agent_huddle import netcli, server
+        from agent_huddle.grants import PairingStore
+        with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
+            self.run_cli("serve")
+        folder = self.top / "delivery"
+        folder.mkdir(mode=0o700)
+        target = folder / "desk.line"
+        real_open = os.open
+
+        def failed_open(path, flags, *args, **kwargs):
+            if Path(path).name == folder.name and flags & os.O_DIRECTORY:
+                raise OSError(errno.ELOOP, "too many levels of symbolic links")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=failed_open), \
+                mock.patch.object(PairingStore, "create_invite") as mint:
+            result = self.run_cli("remote", "invite", "--name", "desk", "--line-file", str(target), ok=False)
+        self.assertIn("no link", result["error"])
+        mint.assert_not_called()
+        self.assertFalse(target.exists())
+
+    @unittest.skipIf(os.name == "nt", "--line-file fails closed on Windows")
+    def test_invite_open_closes_the_descriptor_if_stream_initialization_fails(self):
+        from agent_huddle import netcli, server
+        with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
+            self.run_cli("serve")
+        target = self.top / "stream.line"
+        with mock.patch.object(os, "fdopen", side_effect=OSError("stream unavailable")) as stream:
+            self.run_cli("remote", "invite", "--name", "desk", "--line-file", str(target), ok=False)
+        fd = stream.call_args.args[0]
+        try:
+            os.fstat(fd)
+        except OSError as error:
+            self.assertEqual(error.errno, errno.EBADF)
+        else:
+            os.close(fd)
+            self.fail("the failed stream left its file descriptor open")
+        self.assertFalse(target.exists())
 
     def test_expiry_units(self):
         from agent_huddle import netcli
