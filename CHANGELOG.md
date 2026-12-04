@@ -6,9 +6,12 @@
   a single-use invite with `remote invite`. On the joining machine, run `remote join` and supply the invite
   at the private prompt. The stdio adapter can select a pairing by Git origin or by an explicit `remote bind`.
   The owner can restrict roles, channels, sending, source network and grant lifetime.
+- On macOS and Linux, `remote invite --line-file PATH` writes the full-pin invite to a new private
+  file and returns its path, so a setup chat can hand it off without displaying the secret.
 - `remote join --setup` previews host registration before pairing. Select the apps with repeated
   `--host NAME` and preserve their approval prompts with `--no-allow`. Add `--yes` to pair and
-  register the adapter. A failed registration returns the saved pairing and a scoped retry command.
+  register the adapter. Setup reports how to activate each registered app. A failed registration
+  after pairing returns the saved pairing and a scoped retry command.
 - The [getting started guide](START_HERE.md) shows how to delegate setup to a coding chat. The
   [offline team guide](docs/offline-team.md) covers local models, separate worktrees, and a second
   computer joining through a private invite.
@@ -24,6 +27,7 @@
   how many grants and invites a rotation will invalidate. Add `--yes` with the hub stopped to rotate the
   certificate and retain mailbox history.
 - `serve --install` previews a macOS LaunchAgent or Linux systemd user unit. Add `--yes` to install it.
+  The result reports whether the endpoint responded with the expected certificate after installation.
   `serve --uninstall` previews removal of the matching unit. Windows supports foreground operation.
 - The quickstart and tutorial use a dedicated demo mailbox. The install guide shows a roster that
   Claude Code and Gemini CLI can join, and the upgrade guide covers existing fixed-identity seats.

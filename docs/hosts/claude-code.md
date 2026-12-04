@@ -29,8 +29,8 @@ runs `claude mcp add -s user` in an empty scratch home and applies the entry onl
 backs up the file byte for byte and records a SHA-256 receipt, so `setup --undo --yes` takes it back.
 
 It writes no permission rule: `~/.claude/settings.json` is not touched. With `CLAUDE_CONFIG_DIR` set, setup
-refuses to include Claude Code. Without the `claude` program on PATH it leaves Claude Code out, and its
-`notes` give the command to run once Claude Code is installed.
+refuses to include Claude Code. Setup needs the Claude Code CLI on its PATH, including when you ask a
+desktop chat to run setup. If the CLI is missing, the setup report gives the command to run after installation.
 
 A local-scope entry (`claude mcp add --scope local`) or a project `.mcp.json` entry named `agent-huddle` wins
 over the user entry ([scopes](https://code.claude.com/docs/en/mcp)). The preview lists each one it finds under

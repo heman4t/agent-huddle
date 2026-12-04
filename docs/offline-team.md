@@ -72,8 +72,10 @@ addresses, paths, roles and channel.
      --from 192.168.50.11/32 --expires 8h --line-file "$invite_dir/workstation-2.invite"
    ```
 
-   The private file contains the one-use invite and the full certificate pin. Move it promptly over
-   a trusted local connection or removable media. The invite expires within ten minutes. The eight
+   Before moving the file, check that `addresses` in the receipt lists the hub's LAN address.
+   A loopback address works if the joining machine has a tunnel to the hub. The private file
+   contains the one-use invite and the full certificate pin. Move it promptly over a trusted
+   local connection or removable media. The invite expires within ten minutes. The eight
    hours above apply to the resulting machine grant. Keep the invite out of transcripts and logs.
    On a Windows hub, use the trusted-login handoff below, or issue the full-pin invite in your own
    terminal and enter it at the joining computer's private prompt.
