@@ -1152,14 +1152,8 @@ def _registration_preview(edit):
             "before_sha256": _file_hash(edit.before), "after_sha256": _file_hash(edit.after)}
 
 
-def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, allow=True,
-          python=None, codex_home=None, state=None):
-    """One setup invocation. The caller prints this report and maps a false `ok` or a refused plan to exit 2."""
-    if check and (yes or undo):
-        raise ValueError("setup --check is a separate read-only operation")
-    if undo and names:
-        raise ValueError("setup --undo restores the recorded setup; omit host selection")
-    home, workspace = Path(home), Path(workspace)
+def preflight_setup(home: Path, workspace: Path, names=None, *, python=None, codex_home=None, state=None):
+    """Check the setup paths and selected hosts without planning registrations or changing any state."""
     python = Path(python or sys.executable)  # Preserve the venv path even when its interpreter is a symlink.
     codex_home = Path(codex_home or os.environ.get("CODEX_HOME") or home / ".codex")
     if not all(p.is_absolute() for p in (home, workspace, python, codex_home)):
@@ -1171,12 +1165,6 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
     key = config / "agent-huddle" / "machine.key"
     _setup_path(state)
     _setup_path(key)
-    paths = {p for candidates in _user_config_paths(home, codex_home).values() for p in candidates}
-    paths.add(key)
-    if undo:
-        result = undo_edits(state, yes=yes, home=home, allowed_paths=paths)
-        return {"operation": "undo", "applied": yes, "ok": result["receipt_found"] and not result["kept"], "result": result}
-
     names = tuple(dict.fromkeys(names)) if names is not None else detected_hosts(home, codex_home)
     for name in names:
         if name not in _HOST_CLIENTS:
@@ -1186,6 +1174,24 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
         raise ValueError("setup does not manage a redirected CLAUDE_CONFIG_DIR")
     if "gemini-cli" in names and Path(os.environ.get("GEMINI_CLI_HOME") or home) != home:
         raise ValueError("setup does not manage a redirected GEMINI_CLI_HOME")
+    return python, codex_home, state, key, names
+
+
+def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, allow=True,
+          python=None, codex_home=None, state=None):
+    """One setup invocation. The caller prints this report and maps a false `ok` or a refused plan to exit 2."""
+    if check and (yes or undo):
+        raise ValueError("setup --check is a separate read-only operation")
+    if undo and names:
+        raise ValueError("setup --undo restores the recorded setup; omit host selection")
+    home, workspace = Path(home), Path(workspace)
+    python, codex_home, state, key, names = preflight_setup(
+        home, workspace, () if undo else names, python=python, codex_home=codex_home, state=state)
+    paths = {p for candidates in _user_config_paths(home, codex_home).values() for p in candidates}
+    paths.add(key)
+    if undo:
+        result = undo_edits(state, yes=yes, home=home, allowed_paths=paths)
+        return {"operation": "undo", "applied": yes, "ok": result["receipt_found"] and not result["kept"], "result": result}
     if check:
         report = check_setup(home, workspace, python, names, codex_home)
         for row in report["hosts"]:

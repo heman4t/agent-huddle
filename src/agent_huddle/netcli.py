@@ -287,20 +287,16 @@ def _client_action(args):
         raise ValueError("--yes applies --setup; use remote join alone for pairing")
     if (args.host or args.no_allow) and not args.setup:
         raise ValueError("--host and --no-allow choose what --setup registers; add --setup")
-    if args.host:
-        from .hostconfig import _HOST_CLIENTS
-        for name in args.host:
-            if name not in _HOST_CLIENTS:  # Before the one-use invite is read, so a typo cannot spend it.
-                raise ValueError(f"unknown setup host: {name}")
     workspace = (args.workspace or Path.cwd()).absolute()
     if args.setup:
-        from .hostconfig import setup
+        from .hostconfig import preflight_setup, setup
         if not args.yes:
             preview = setup(Path.home(), workspace, args.host, yes=False, allow=not args.no_allow)
             emit({"paired": False, "setup": preview})
             if not preview["ok"]:
                 raise ValueError(setup_unfinished(preview))
             return
+        preflight_setup(Path.home(), workspace, args.host)
     clientconf.preflight_pairing(workspace=args.workspace)
     if args.code_arg is not None:
         line = args.code_arg

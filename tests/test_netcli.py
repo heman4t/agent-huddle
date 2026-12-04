@@ -131,6 +131,26 @@ class HubCommandTests(unittest.TestCase):
             stream.readline.assert_not_called()
             pair.assert_not_called()
 
+    def test_setup_rejects_invalid_paths_and_host_overrides_before_reading_invite(self):
+        from agent_huddle import remote
+        home = self.top / "client"
+        (home / ".gemini" / "tmp").mkdir(parents=True)
+        env = {"HOME": str(home), "USERPROFILE": str(home), "PATH": str(home / "empty-bin")}
+        cases = [
+            (("--host", "claude-code"), {"CLAUDE_CONFIG_DIR": str(home / "other")}, "CLAUDE_CONFIG_DIR"),
+            ((), {"GEMINI_CLI_HOME": str(home / "other")}, "GEMINI_CLI_HOME"),
+            (("--host", "cursor"), {"CODEX_HOME": "relative"}, "absolute"),
+            (("--host", "cursor"), {"LOCALAPPDATA" if os.name == "nt" else "XDG_STATE_HOME": "relative"}, "absolute"),
+        ]
+        for flags, override, reason in cases:
+            with self.subTest(override=override), mock.patch.dict(os.environ, {**env, **override}, clear=True), \
+                    mock.patch.object(sys, "stdin", io.StringIO("unused-invite\n")) as stream, \
+                    mock.patch.object(remote, "pair_remote", side_effect=ValueError("invite submitted")) as pair:
+                refusal = self.run_cli("remote", "join", "--setup", "--yes", *flags, "--code-stdin", ok=False)
+                self.assertIn(reason, refusal["error"])
+                self.assertEqual(stream.tell(), 0)
+                pair.assert_not_called()
+
     def test_saved_remote_pairing_reports_setup_and_can_retry_failed_registration_without_a_new_invite(self):
         from agent_huddle import clientconf, hostconfig, remote
         credential = "secret-of-paired-machine"
