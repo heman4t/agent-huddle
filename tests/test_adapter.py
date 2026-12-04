@@ -484,6 +484,77 @@ class AdapterTests(unittest.TestCase):
         self.assertIsNone(deliver(resumed, delivered))
         self.assertEqual(delivered.call_count, 2)
 
+    def joined_with_pending_request(self):
+        receiver = self.adapter()
+        meta = {"threadId": "request-owner"}
+        self.call(receiver, "huddle_join", meta=meta)
+        chat = next(iter(receiver._chats.values()))
+        self.message("pending", "cursor-build", chat.seat.identity)
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET kind='request' WHERE message_id='pending'")
+        return receiver, chat, meta
+
+    def assert_released_before_wake(self, stop):
+        from concurrent.futures import ThreadPoolExecutor
+        from agent_huddle.wake import WakeCursor
+
+        receiver, chat, meta = self.joined_with_pending_request()
+        seat = chat.seat
+        cursor = WakeCursor.for_seat(self.root, seat.project, seat.identity, self.env)
+        reserved, resume = threading.Event(), threading.Event()
+        save = WakeCursor._save
+
+        def paused_save(cursor, mid):
+            save(cursor, mid)
+            if mid is not None:
+                reserved.set()
+                self.assertTrue(resume.wait(5))
+
+        notify = mock.Mock(return_value=True)
+        with mock.patch.object(WakeCursor, "_save", paused_save), ThreadPoolExecutor() as workers:
+            wake = workers.submit(receiver._notify_request, chat, seat, receiver._leases[seat.lease_file], notify)
+            try:
+                self.assertTrue(reserved.wait(2))
+                workers.submit(stop, receiver, meta).result(timeout=2)
+            finally:
+                resume.set()
+            self.assertIs(wake.result(timeout=2), False)
+        notify.assert_not_called()
+        self.assertIsNone(cursor.read(), "the successor must still be able to announce this request")
+
+    def test_close_while_saving_wake_receipt_preserves_request_for_successor(self):
+        self.assert_released_before_wake(lambda receiver, meta: receiver.close())
+
+    def test_leave_while_saving_wake_receipt_preserves_request_for_successor(self):
+        self.assert_released_before_wake(lambda receiver, meta: receiver.leave({}, meta))
+
+    def test_external_release_while_saving_wake_receipt_preserves_request_for_successor(self):
+        def release(receiver, meta):
+            with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+                db.execute("DELETE FROM seats WHERE project='demo' AND identity='codex-build'")
+        self.assert_released_before_wake(release)
+
+    def test_close_remains_bounded_when_a_host_was_already_called(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        receiver, chat, _ = self.joined_with_pending_request()
+        seat = chat.seat
+        called, resume = threading.Event(), threading.Event()
+
+        def notify(*args):
+            called.set()
+            self.assertTrue(resume.wait(5))
+            return True
+
+        with ThreadPoolExecutor() as workers:
+            wake = workers.submit(receiver._notify_request, chat, seat, receiver._leases[seat.lease_file], notify)
+            try:
+                self.assertTrue(called.wait(2))
+                workers.submit(receiver.close).result(timeout=2)
+            finally:
+                resume.set()
+            self.assertTrue(wake.result(timeout=2))
+
     def test_uncertain_host_delivery_advances_cursor_but_selection_or_known_failure_does_not(self):
         from agent_huddle.wake import WakeCursor
         from contextlib import redirect_stderr

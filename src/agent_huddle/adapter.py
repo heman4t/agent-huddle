@@ -189,6 +189,7 @@ class _Chat:
     attachment: str | None = field(default=None, repr=False)
     listener: _RequestWatch | None = field(default=None, repr=False)
     wake_problem: str | None = None
+    admitting: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def stop_listening(self):
         if self.listener is not None:
@@ -366,7 +367,8 @@ class Adapter:
         with the same key re-attaches, and another chat of the same role may take a seat whose lease is free."""
         with self._lock:
             self._closing.set()
-            for chat in self._chats.values():
+            chats = list(self._chats.values())
+            for chat in chats:
                 chat.stop_listening()
             held, self._leases = list(self._leases.values()), {}
             remotes = [chat.seat for chat in self._chats.values() if isinstance(chat.seat, RemoteSeat)]
@@ -383,6 +385,9 @@ class Adapter:
             closing.append(thread)
         for thread in closing:
             thread.join(max(0.0, deadline - time.monotonic()))
+        for chat in chats:
+            if chat.admitting.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                chat.admitting.release()
 
     def _lease_state(self, seat: _Seat) -> str:
         with self._lock:
@@ -398,10 +403,12 @@ class Adapter:
             return remote.remote_wake_request(seat.hub_id, **seat.options(), agent=seat.identity,
                                               after=after, seconds=timeout, cancel=cancel)
 
-        if paired and seconds and remote_request(cursor.read(), seconds) is None:
-            return None
+        def current():
+            # Caller holds the adapter lock. Joining the same role in another chat cannot authorize this listener.
+            return (not self._closing.is_set() and chat.seat is seat
+                    and (paired or self._leases.get(seat.lease_file) is entry))
 
-        def select(after):
+        def candidate(after):
             if paired:
                 return remote_request(after, 0)
             with _mail(seat, read_only=True, settled=True) as box:
@@ -409,15 +416,42 @@ class Adapter:
                     return next_request(box.db, seat.project, seat.identity, after)
                 return None
 
-        # Release the long poll before locking the chat. Its attachment may have been replaced, the
-        # message withdrawn, or another process may have advanced the cursor during the wait.
-        with chat.joining:
+        checkpoint = pending = None
+        if paired and seconds:
+            checkpoint = cursor.read()
+            pending = remote_request(checkpoint, seconds)
+            if pending is None:
+                return None
+        previous = None
+
+        def select(after):
+            nonlocal previous
+            previous = after
             with self._lock:
-                if chat.seat is not seat or self._closing.is_set():
+                if not current():
                     return None
-                if not paired and self._leases.get(seat.lease_file) is not entry:
-                    return None
-            return cursor.deliver(select, lambda mid: notify(seat.identity, seat.channel, mid))
+            if pending is not None and after == checkpoint:
+                return pending
+            return candidate(after)
+
+        def admit(mid):
+            # Reserving a receipt can block on disk. Leave and close may complete while the reservation
+            # is being made. Only enter the host after checking the current owner and mail again.
+            with chat.admitting, chat.joining:
+                with self._lock:
+                    if not current():
+                        return False
+                try:
+                    if candidate(previous) != mid:
+                        return False
+                except (OSError, sqlite3.Error, ValueError):
+                    return False  # No host call occurred. Restore the receipt before retrying authorization.
+                with self._lock:
+                    if not current():
+                        return False
+                return notify(seat.identity, seat.channel, mid)
+
+        return cursor.deliver(select, admit)
 
     def _wake_report(self, chat):
         if not self._wake_requests or chat is None:
@@ -687,8 +721,9 @@ class Adapter:
                         entry[1].close()
 
         try:
-            return team_leave_registration(seat.registration, seat.role, seat.session, seat.channel,
-                                           before_leave=check, after_commit=left)
+            with chat.admitting:
+                return team_leave_registration(seat.registration, seat.role, seat.session, seat.channel,
+                                               before_leave=check, after_commit=left)
         except ProtocolError:  # the seat may have gone meanwhile (a CLI leave, say), its record with it
             self._active(chat)  # which then lets the lease go too; a seat still held keeps it
             raise
