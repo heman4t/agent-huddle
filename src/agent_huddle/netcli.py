@@ -228,17 +228,40 @@ def _invite(args, hub, store, project, agents, registration):
         code = store.create_invite(name=args.name, from_cidr=args.from_cidr, grant_expires_at=expiry, **grant)
         emit({**receipt, "join_line": pairing.join_line(((host, port),), code, fp if args.full_pin else None)})
         return
+    path = _line_file(args.line_file)
     # Created before the invite, so a refused path issues nothing. O_EXCL also refuses a link at the path.
-    fd = os.open(args.line_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    created = os.fstat(fd)
     try:
         with os.fdopen(fd, "wb") as handle:
             code = store.create_invite(name=args.name, from_cidr=args.from_cidr, grant_expires_at=expiry, **grant)
             # The file is the only copy, and its reader cannot compare a short key by eye, so it carries the full pin.
             handle.write(pairing.join_line(((host, port),), code, fp).encode("ascii") + b"\n")
     except BaseException:
-        args.line_file.unlink()
+        try:
+            current = path.lstat()
+        except FileNotFoundError:
+            current = None
+        if current is not None and (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+            path.unlink()  # Only the file this run created; never one that replaced it.
         raise
-    emit({**receipt, "line_file": str(args.line_file)})
+    emit({**receipt, "line_file": str(path)})
+
+
+def _line_file(requested):
+    """The invite file's path, in an existing private folder reached through no link."""
+    if os.name == "nt":
+        raise ValueError("--line-file cannot verify a private file on Windows, where folders pass on inherited "
+                         "access; print the line and enter it at remote join's private prompt instead")
+    path = requested.absolute()
+    try:
+        if path.parent.resolve(strict=True) != path.parent:
+            raise ValueError
+        _private(path.parent, directory=True)
+    except (ValueError, OSError):
+        raise ValueError("--line-file needs an existing folder that only you can use (mode 0700), "
+                         "reached through no link") from None
+    return path
 
 
 def _client_action(args):
@@ -264,6 +287,11 @@ def _client_action(args):
         raise ValueError("--yes applies --setup; use remote join alone for pairing")
     if (args.host or args.no_allow) and not args.setup:
         raise ValueError("--host and --no-allow choose what --setup registers; add --setup")
+    if args.host:
+        from .hostconfig import _HOST_CLIENTS
+        for name in args.host:
+            if name not in _HOST_CLIENTS:  # Before the one-use invite is read, so a typo cannot spend it.
+                raise ValueError(f"unknown setup host: {name}")
     workspace = (args.workspace or Path.cwd()).absolute()
     if args.setup:
         from .hostconfig import setup
