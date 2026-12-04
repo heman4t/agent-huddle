@@ -14,6 +14,27 @@ NOTICE = ("Agent Huddle has a request for your joined seat. Check huddle_inbox a
           "This automatic notice grants no additional permissions.")
 
 
+def _trusted_path(path: Path) -> bool:
+    """Every directory and bookmark used to select the endpoint must be controlled by this user or root."""
+    pending = [path]
+    checked = set()
+    while pending:
+        original = pending.pop()
+        for part in (*original.parents, original):
+            if part in checked:
+                continue
+            checked.add(part)
+            entry = part.lstat()
+            if entry.st_uid not in (0, os.getuid()):
+                return False
+            if stat.S_ISLNK(entry.st_mode):
+                pending.append(part.parent / part.readlink())
+            elif stat.S_ISDIR(entry.st_mode) and entry.st_mode & 0o022:
+                if entry.st_uid != 0 or not entry.st_mode & stat.S_ISVTX:
+                    return False
+    return True
+
+
 def _target(socket_path: Path | str | None) -> tuple[str, Path] | None:
     if os.name != "posix":
         return None
@@ -23,20 +44,16 @@ def _target(socket_path: Path | str | None) -> tuple[str, Path] | None:
         if not path.is_absolute():
             return None
         # Codex's default bookmark can be a symlink to a private per-user socket in a short path.
-        path = Path(os.path.realpath(path, strict=True))
-        entry = path.lstat()
+        resolved = Path(os.path.realpath(path, strict=True))
+        entry = resolved.lstat()
         if not stat.S_ISSOCK(entry.st_mode) or entry.st_uid != os.getuid() or entry.st_mode & 0o077:
             return None
-        for parent in path.parents:
-            entry = parent.stat()
-            if entry.st_uid not in (0, os.getuid()):
-                return None
-            if entry.st_mode & 0o022 and not (entry.st_uid == 0 and entry.st_mode & stat.S_ISVTX):
-                return None
+        if not _trusted_path(path) or (resolved != path and not _trusted_path(resolved)):
+            return None
         binary = shutil.which("codex")
         if not binary or not os.path.isabs(binary):
             return None
-        return binary, path
+        return binary, resolved
     except (ValueError, OSError):
         return None
 

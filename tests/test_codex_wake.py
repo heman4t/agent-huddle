@@ -60,6 +60,17 @@ class CodexWakeTests(unittest.TestCase):
             self.assertTrue(codex_wake.notify(None, self.thread))
         self.assertIn(f"unix://{self.socket}", self.run_queue.call_args.args[0])
 
+    def test_socket_bookmark_cannot_route_through_a_writable_directory(self):
+        public = self.top / "writable"
+        public.mkdir()
+        public.chmod(0o777)
+        (public / "redirect").symlink_to(self.socket)
+        bookmark = self.top / "bookmark"
+        bookmark.symlink_to(public / "redirect")
+        self.assertFalse(codex_wake.notify(bookmark, self.thread))
+        self.assertFalse(codex_wake.available(bookmark))
+        self.run_queue.assert_not_called()
+
     def test_readiness_needs_a_listening_private_socket_and_sends_no_command(self):
         self.assertFalse(codex_wake.available(self.socket))
         self.listener.listen(1)
