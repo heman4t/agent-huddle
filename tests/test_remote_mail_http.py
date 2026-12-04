@@ -15,7 +15,8 @@ import unittest
 from agent_huddle import pairing, tlspin
 from agent_huddle.clientconf import load_saved_pairing, save_pairing
 from agent_huddle.grants import PairingStore
-from agent_huddle.remote import pair_remote, remote_ack, remote_inbox, remote_join, remote_send, remote_show
+from agent_huddle.remote import (pair_remote, remote_ack, remote_inbox, remote_join, remote_leave, remote_send,
+                                 remote_show)
 from agent_huddle.server import PairingServer
 
 
@@ -51,7 +52,7 @@ class RemoteMailHTTPTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         return json.loads(run.stdout)
 
-    def machine(self, role, *, send_allowed=True):
+    def machine(self, role, *, send_allowed=True, attachment=None):
         home = self.top / role
         home.mkdir(mode=0o700)
         code = self.store.create_invite(name=role, project="demo", roles=["builder", "reviewer"], channels=["work"],
@@ -60,11 +61,12 @@ class RemoteMailHTTPTests(unittest.TestCase):
         line = pairing.join_line((self.address,), code, self.pin)
         receipt = save_pairing(pair_remote(line), home=home)
         machine = load_saved_pairing(receipt["hub_id"], home=home)
-        joined = remote_join(receipt["hub_id"], home=home, expected_project="demo", role=role, key=self.key, channel="work")
+        joined = remote_join(receipt["hub_id"], home=home, expected_project="demo", role=role, key=self.key,
+                             channel="work", attachment=attachment)
         self.assertEqual(joined["identity"], role + "-work")
         return machine
 
-    def post(self, machine, op, body, expected=200, *, include_key=True):
+    def post(self, machine, op, body, expected=200, *, include_key=True, attachment=None):
         ctx = tlspin.pinned_context(machine.peer_der)
         with closing(HTTPSConnection(*self.address, context=ctx, timeout=10)) as conn:
             conn.auto_open = 0
@@ -74,6 +76,8 @@ class RemoteMailHTTPTests(unittest.TestCase):
                        "Authorization": "Bearer " + machine.record["credential"]}
             if op != "join" and include_key:
                 headers["X-Huddle-Seat-Key"] = self.key
+            if attachment is not None:
+                headers["X-Huddle-Attachment"] = attachment
             conn.request("POST", "/v1/" + op, body=json.dumps(body).encode(), headers=headers)
             with closing(conn.getresponse()) as response:
                 self.assertEqual(response.status, expected, op)
@@ -155,6 +159,46 @@ class RemoteMailHTTPTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "401"):
             remote_ack(hub, **second, agent="reviewer-work", message_id="question", state="failed")
 
+    def test_a_remote_chat_leaves_only_its_own_seat_and_its_mail_stays(self):
+        builder = self.machine("builder")
+        attachment = secrets.token_hex(16)
+        reviewer = self.machine("reviewer", send_allowed=False, attachment=attachment)
+        self.post(builder, "send", {"sender": "builder-work", "recipient": "reviewer-work", "id": "kept",
+                                    "body": "still here"})
+        mine = {"agent": "reviewer-work"}
+        self.post(builder, "leave", mine, 403)  # no machine gives up another seat
+        self.post(reviewer, "leave", mine, 403, include_key=False, attachment=attachment)
+        self.post(reviewer, "leave", mine, 403)
+        for body in ({}, {"agent": 7}, {**mine, "extra": 1}, ["reviewer-work"]):
+            with self.subTest(body=body):
+                self.post(reviewer, "leave", body, 400, attachment=attachment)
+
+        def held(identity):
+            return {row["identity"]: row["held"] for row in self.local("channels", "--project", "demo")}[identity]
+
+        self.assertTrue(held("reviewer-work"))
+        left = {"project": "demo", "identity": "reviewer-work", "channel": "work", "status": "left"}
+        self.assertEqual(self.post(reviewer, "leave", mine, attachment=attachment), left)
+        self.assertFalse(held("reviewer-work"))
+        self.assertTrue(held("builder-work"))
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
+            leases = db.execute("SELECT identity FROM remote_seats WHERE project='demo'").fetchall()
+            self.assertIsNone(db.execute("SELECT 1 FROM remote_attachments WHERE project='demo' "
+                                         "AND identity='reviewer-work'").fetchone())
+        self.assertEqual(leases, [("builder-work",)])
+        for op, body in (("leave", mine), ("inbox", mine), ("show", {**mine, "id": "kept"})):
+            with self.subTest(after=op):
+                self.post(reviewer, op, body, 403, attachment=attachment)
+
+        hub = reviewer.record["hub_id"]
+        again = dict(home=self.top / "reviewer", expected_project="demo", key=self.key, attachment=secrets.token_hex(16))
+        self.assertEqual(remote_join(hub, **again, role="reviewer", channel="work")["identity"], "reviewer-work")
+        self.post(reviewer, "leave", mine, 403, attachment=attachment)
+        self.assertEqual(remote_show(hub, **again, agent="reviewer-work", message_id="kept")["body"], "still here")
+        self.assertEqual(remote_leave(hub, **again, agent="reviewer-work"), left)
+        with self.assertRaisesRegex(ValueError, "403"):
+            remote_leave(hub, **again, agent="reviewer-work")
+
     def test_a_remote_seat_acknowledges_only_its_own_mail(self):
         builder = self.machine("builder")
         reviewer = self.machine("reviewer")
@@ -217,6 +261,6 @@ class RemoteMailHTTPTests(unittest.TestCase):
         revoked = self.local("remote", "revoke", reader.record["machine_id"], "--project", "demo")
         self.assertTrue(revoked["revoked"])
         for op, body in (("inbox", scope), ("show", {**scope, "id": "notice"}), ("send", blocked),
-                         ("ack", {**scope, "id": "notice", "state": "running"})):
+                         ("ack", {**scope, "id": "notice", "state": "running"}), ("leave", scope)):
             with self.subTest(op=op):
                 self.post(reader, op, body, expected=401)
