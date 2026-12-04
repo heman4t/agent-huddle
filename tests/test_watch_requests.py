@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,10 +15,12 @@ import time
 import unittest
 from unittest import mock
 
-from agent_huddle import cli, mail_events, wake
+from agent_huddle import cli, codex_wake, mail_events, wake
 
 
 class WatchRequestsOnlyTests(unittest.TestCase):
+    thread = "11111111-1111-4111-8111-111111111111"
+    other = "22222222-2222-4222-8222-222222222222"
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -82,6 +85,130 @@ class WatchRequestsOnlyTests(unittest.TestCase):
             with self.subTest(args=bad_args):
                 err = self.run_cli(*bad_args, ok=False)
                 self.assertIn("--session", err["error"])
+
+    def codex_args(self, thread=None):
+        return ["watch", "--requests-only", "--codex-thread", thread or self.thread,
+                "--project", "demo", "--agent", "bob-dev", "--session", self.bob_session]
+
+    def listen(self, *args):
+        with mock.patch.object(sys, "argv", ["agent-huddle", "--root", str(self.root), *args]), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return cli.entrypoint()
+
+    def add_mail(self, mid, kind="request", reply=None):
+        now = time.time()
+        with sqlite3.connect(self.root / "mailbox.sqlite3", timeout=0.3) as db:
+            db.execute("INSERT INTO messages VALUES('demo',?,'alice-dev','bob-dev',?,'private',?,?,'queued',?,?)",
+                       (mid, reply, now, now + 3600, now, kind))
+
+    def test_native_target_requires_explicit_held_seat_session_and_canonical_thread(self):
+        for args in (self.codex_args() + ["--once"], self.codex_args()[:-2], self.codex_args()[:-1] + ["wrong"],
+                     self.codex_args("bad"), [x for x in self.codex_args() if x != "--requests-only"],
+                     [x if x != "bob-dev" else "bob" for x in self.codex_args()]):
+            with self.subTest(args=args):
+                self.assertEqual(self.listen(*args), 2)
+
+    def test_continuous_native_route_skips_backlog_and_replies_and_queues_only_the_explicit_chat(self):
+        self.add_mail("before-enrollment")
+        queued = []
+
+        def ready(_):
+            self.add_mail("a-note", kind="note")
+            self.add_mail("a-reply", reply="before-enrollment")
+            self.add_mail("a-request")
+
+        def host(endpoint, target):
+            queued.append(target)
+            # A provider callback must not hold SQLite's writer lock.
+            if len(queued) == 1:
+                self.add_mail("another-request")
+            return True
+
+        with mock.patch.object(cli, "emit", side_effect=ready), mock.patch.object(codex_wake, "notify", side_effect=host):
+            self.assertEqual(self.listen(*self.codex_args(), "--seconds", "0.15"), 0)
+        self.assertEqual(queued, [self.thread, self.thread])
+        with sqlite3.connect(self.root / "mailbox.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT DISTINCT state FROM messages").fetchall(), [("queued",)])
+
+    def test_empty_first_enrollment_is_durable_and_a_restart_recovers_offline_requests(self):
+        with mock.patch.object(codex_wake, "notify", return_value=True) as host:
+            args = self.codex_args() + ["--seconds", "0.05"]
+            self.assertEqual(self.listen(*args), 3)
+            self.add_mail("while-offline")
+            self.assertEqual(self.listen(*args), 0)
+            self.assertEqual(self.listen(*args), 3)
+            self.assertEqual(host.call_args.args[-1], self.thread)
+            host.assert_called_once()
+
+    def test_a_live_receiver_refuses_duplicate_starts_even_when_the_other_thread_differs(self):
+        refused = []
+
+        def ready(_):
+            for thread in (self.thread, self.other):
+                result = self.run_cli(*self.codex_args(thread), "--seconds", "0.05", ok=False)
+                refused.append(result["error"])
+
+        with mock.patch.object(cli, "emit", side_effect=ready):
+            self.assertEqual(self.listen(*self.codex_args(), "--seconds", "0.1"), 3)
+        self.assertTrue(all("already listening" in problem for problem in refused))
+        self.assertEqual(len(refused), 2)
+
+    def test_native_enrollment_includes_a_concurrent_writer_and_does_not_retire_existing_mail(self):
+        self.add_mail("historical")
+        with sqlite3.connect(self.root / "mailbox.sqlite3") as db:
+            db.execute("UPDATE messages SET expires_at=1 WHERE message_id='historical'")
+        save = wake.WakeCursor._save
+        writing = threading.Event()
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor() as pool:
+            def sender():
+                writing.set()
+                self.add_mail("during-enrollment")
+
+            def save_marker(cursor, value):
+                if cursor.path.suffix == ".enrolled":
+                    sent = pool.submit(sender)
+                    self.assertTrue(writing.wait(1))
+                    self.assertFalse(sent.done())
+                save(cursor, value)
+
+            with mock.patch.object(wake.WakeCursor, "_save", save_marker), \
+                    mock.patch.object(codex_wake, "notify", return_value=True) as host:
+                self.assertEqual(self.listen(*self.codex_args(), "--seconds", "0.3"), 0)
+                host.assert_called_once()
+        with sqlite3.connect(self.root / "mailbox.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT body,state FROM messages WHERE message_id='historical'").fetchone(),
+                             ("private", "queued"))
+
+    def test_native_refusal_retries_and_an_uncertain_dispatch_never_replays(self):
+        args = self.codex_args() + ["--seconds", "0.08"]
+        self.assertEqual(self.listen(*args), 3)
+        self.add_mail("deferred")
+        with mock.patch.object(codex_wake, "notify", return_value=False) as host:
+            self.assertEqual(self.listen(*args), 3)
+            host.assert_called_once()
+        self.assertIsNone(wake.WakeCursor.for_seat(self.root, "demo", "bob-dev").read())
+        with mock.patch.object(codex_wake, "notify", side_effect=TimeoutError) as host:
+            self.assertEqual(self.listen(*args), 0)
+            self.assertEqual(self.listen(*args), 3)
+            host.assert_called_once()
+
+    def test_native_release_after_reservation_restores_the_cursor_without_dispatching(self):
+        args = self.codex_args() + ["--seconds", "0.08"]
+        self.assertEqual(self.listen(*args), 3)
+        self.add_mail("pending")
+        save = wake.WakeCursor._save
+
+        def release(cursor, value):
+            save(cursor, value)
+            if value == "pending":
+                with sqlite3.connect(self.root / "mailbox.sqlite3") as db:
+                    db.execute("DELETE FROM seats WHERE project='demo' AND identity='bob-dev'")
+
+        with mock.patch.object(wake.WakeCursor, "_save", release), mock.patch.object(codex_wake, "notify") as host:
+            self.assertEqual(self.listen(*args), 2)
+            host.assert_not_called()
+        self.assertIsNone(wake.WakeCursor.for_seat(self.root, "demo", "bob-dev").read())
 
         # Vacant seat is refused immediately
         self.run_cli("leave", "--project", "demo", "--agent", "carol", "--channel", "dev", "--session", self.carol_session)
@@ -265,9 +392,10 @@ class WatchRequestsOnlyTests(unittest.TestCase):
                 delivered_ids.append(msg_id)
                 return True
 
-        def fake_next_request(db, project, identity, after):
+        def fake_next_request(db, project, identity, after, *, since=None):
             # Must be called inside a fresh BEGIN IMMEDIATE transaction.
             self.assertTrue(db.in_transaction)
+            self.assertIsNone(since)  # Generic --once still includes eligible historical requests.
             return "req-after-change" if select_calls >= 2 else None
 
         fake_changes_holder = []

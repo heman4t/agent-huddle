@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import math
@@ -169,7 +169,7 @@ class Waker:
         return True
 
 
-def next_request(db, project: str, identity: str, after: str | None) -> str | None:
+def next_request(db, project: str, identity: str, after: str | None, *, since: str | None = None) -> str | None:
     """Return one live addressed top-level request. The caller checks ownership in this same transaction.
 
     Message IDs are never reused; their rows remain after retention. Looking up the checkpoint by ID also
@@ -177,8 +177,9 @@ def next_request(db, project: str, identity: str, after: str | None) -> str | No
     """
     row = db.execute("""SELECT message_id FROM messages WHERE project=? AND recipient=?
         AND state='queued' AND kind='request' AND reply_to IS NULL AND expires_at>? AND body!=''
-        AND rowid > COALESCE((SELECT rowid FROM messages WHERE project=? AND recipient=? AND message_id=?),0)
-        ORDER BY rowid LIMIT 1""", (project, identity, time.time(), project, identity, after)).fetchone()
+        AND rowid > COALESCE((SELECT MAX(rowid) FROM messages WHERE project=? AND recipient=?
+                              AND message_id IN (?,?)),0)
+        ORDER BY rowid LIMIT 1""", (project, identity, time.time(), project, identity, after, since)).fetchone()
     return row[0] if row else None
 
 
@@ -196,15 +197,42 @@ class WakeCursor:
         directory = _plain(machine_key_path(environ).parent / "wake")
         return cls(directory / (name + ".cursor"))
 
-    def read(self) -> str | None:
-        try:
-            _private(self.path)
-            with self.path.open("rb") as stream:
-                message_id = stream.read(129).decode("ascii")
-        except FileNotFoundError:
+    def _read(self, *, allow_empty=False) -> str | None:
+        _private(self.path)
+        with self.path.open("rb") as stream:
+            message_id = stream.read(129).decode("ascii")
+        if allow_empty and message_id == "":
             return None
         validate_id(message_id)
         return message_id
+
+    def read(self) -> str | None:
+        try:
+            return self._read()
+        except FileNotFoundError:
+            return None
+
+    @contextmanager
+    def codex_listener(self):
+        """Allow exactly one continuous CLI destination per seat on this machine."""
+        self._prepare_directory()
+        lock = Lease.try_acquire(self.path.with_suffix(".listener"))
+        if lock is None:
+            raise ProtocolError("a Codex receiver is already listening for this seat")
+        with closing(lock):
+            yield
+
+    def enroll(self, db, project, identity, session, thread) -> str | None:
+        """Record the first enrollment boundary while the caller holds the seat lock and SQLite write reservation."""
+        binding = hashlib.sha256(json.dumps([session, thread]).encode()).hexdigest()
+        marker = WakeCursor(self.path.with_suffix(f".{binding}.enrolled"))
+        try:
+            return marker._read(allow_empty=True)
+        except FileNotFoundError:
+            row = db.execute("SELECT message_id FROM messages WHERE project=? AND recipient=? ORDER BY rowid DESC LIMIT 1",
+                             (project, identity)).fetchone()
+            marker._save(row[0] if row else "")
+            return row[0] if row else None
 
     def _save(self, message_id: str | None) -> None:
         if message_id is None:
@@ -221,10 +249,13 @@ class WakeCursor:
                 Path(tmp).unlink(missing_ok=True)
         _sync_dir(self.path.parent)
 
-    def deliver(self, select, notify) -> bool | None:
-        """Reserve before dispatch so a crash cannot wake a paid session twice. Restore on a known refusal."""
+    def _prepare_directory(self):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         _private(self.path.parent, directory=True)
+
+    def deliver(self, select, notify) -> bool | None:
+        """Reserve before dispatch so a crash cannot wake a paid session twice. Restore on a known refusal."""
+        self._prepare_directory()
         lease = Lease.try_acquire(self.path.with_suffix(".lock"))
         if lease is None:
             return False
