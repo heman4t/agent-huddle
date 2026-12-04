@@ -13,11 +13,15 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import socket
+import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
+import time
 
-from . import pairing, server
+from . import pairing, server, tlspin
 from .discovery import _owned, _plain, binding_lock
 from .grants import _private
 from .hostconfig import _config_bytes, _file_hash, _private_state_entry, _setup_path, _setup_write
@@ -29,6 +33,10 @@ _RECEIPT_KEYS = frozenset({"schema", "platform", "service_id", "label", "unit_na
                            "unit_path", "sha256", "endpoint", "argv"})
 _OPTIONAL_RECEIPT_KEYS = frozenset({"activated", "previous_sha256"})
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_READINESS_SECONDS = 2.0
+_READINESS_ATTEMPTS = 20
+_READINESS_INTERVAL = 0.1
+_READINESS_STEP_TIMEOUT = 0.5
 
 
 def _default_platform() -> str:
@@ -267,6 +275,67 @@ def _resolve_platform(platform: str | None) -> str | None:
     return None
 
 
+def _hub_certificate(root: Path, hub: Path) -> bytes | None:
+    """Return the hub's verified DER certificate, or None if unavailable, invalid, or mismatched."""
+    from .grants import PairingStore
+    from .netrotate import expected_pin
+    cert = hub / "cert.pem"
+    try:
+        expected = expected_pin(PairingStore(root / "network.sqlite3"))
+        _private(cert)
+        der = tlspin.load_certificate(cert)
+    except (FileNotFoundError, OSError, ValueError, sqlite3.Error):
+        return None
+    if expected is not None and pairing.fingerprint(der) != expected:
+        return None
+    return der
+
+
+def _probe_once(host: str, port: int, der: bytes, *, timeout: float) -> dict:
+    context = tlspin.pinned_context(der)
+    try:
+        raw = socket.create_connection((host, port), timeout=timeout)
+    except OSError:
+        return {"ready": False, "status": "unreachable"}
+    try:
+        with raw:
+            raw.settimeout(timeout)
+            with context.wrap_socket(raw) as tls:
+                tlspin.check_pin(tls, der)
+                return {"ready": True, "status": "verified"}
+    except ssl.SSLCertVerificationError:
+        return {"ready": False, "status": "certificate_rejected"}
+    except (ssl.SSLError, TimeoutError, OSError):
+        return {"ready": False, "status": "tls_error"}
+
+
+def _probe_readiness(root: Path, hub: Path, host: str, port: int) -> dict:
+    """Probe the advertised endpoint for TLS 1.3 + hub certificate match within bounded retries."""
+    budget = max(0.0, float(_READINESS_SECONDS))
+    attempts = max(1, int(_READINESS_ATTEMPTS))
+    interval = max(0.0, float(_READINESS_INTERVAL))
+    deadline = time.monotonic() + budget
+    last = {"ready": False, "status": "unreachable"}
+    for attempt in range(1, attempts + 1):
+        der = _hub_certificate(root, hub)
+        if der is None:
+            last = {"ready": False, "status": "certificate_unavailable"}
+        else:
+            remaining = deadline - time.monotonic()
+            step_timeout = (min(_READINESS_STEP_TIMEOUT, max(0.05, remaining))
+                            if budget > 0 else _READINESS_STEP_TIMEOUT)
+            last = _probe_once(host, port, der, timeout=step_timeout)
+            if last["ready"] or last["status"] in ("certificate_rejected", "tls_error"):
+                return last
+        if attempt >= attempts:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+    return last
+
+
 def manage_service(root: Path, hub: Path, *, action: str, bind: str | None = None, port: int | None = None,
                    yes: bool = False, home: Path | None = None, xdg_config_home: Path | None = None,
                    platform: str | None = None, python: Path | None = None,
@@ -374,78 +443,79 @@ def manage_service(root: Path, hub: Path, *, action: str, bind: str | None = Non
             if (existing is not None and existing == content and receipt is not None
                     and receipt["sha256"] == digest and activated):
                 report["status"] = "unchanged"
-                return report
-            updating = existing is not None and (existing != content or not activated)
-            was_activated = existing is not None and receipt is not None and activated
-            fresh_install = existing is None or (not was_activated and receipt is not None
-                                                 and receipt.get("previous_sha256") is None)
-            commands = _manager_commands(platform_name, label, unit_name, unit_path,
-                                         action="install", uid=active_uid, updating=updating)
-            report["commands"] = commands
-            prev_hash = None if existing is None else _file_hash(existing)
-            base_receipt = {
-                "schema": 1,
-                "platform": platform_name,
-                "service_id": service_id,
-                "label": label,
-                "unit_name": unit_name,
-                "unit_path": str(unit_path),
-                "sha256": digest,
-                "endpoint": endpoint,
-                "argv": argv,
-            }
-            pending_receipt = {**base_receipt, "activated": False, "previous_sha256": prev_hash}
-            final_receipt = {**base_receipt, "activated": True}
-            prev_receipt_bytes = _receipt_bytes(receipt) if receipt is not None else None
-            # Write the intent receipt before publishing the unit so a receipt write failure can never strand a
-            # fresh unit file as foreign, and an interruption before activation is detected on retry.
-            _setup_write(receipt_path, _receipt_bytes(pending_receipt), mode=0o600)
-            try:
-                if existing != content:
-                    _setup_write(unit_path, content, mode=0o600, missing=(existing is None),
-                                 expected=prev_hash)
-            except (OSError, ValueError):
-                if prev_receipt_bytes is None:
-                    receipt_path.unlink(missing_ok=True)
-                    _sync_dir(hub)
-                else:
-                    _setup_write(receipt_path, prev_receipt_bytes, mode=0o600)
-                raise
-            try:
-                if platform_name == "launchd":
-                    if updating:
-                        _run_step(exec_runner, commands[0], allow_unloaded_for="launchd")
-                        _run_step(exec_runner, commands[1])
+            else:
+                updating = existing is not None and (existing != content or not activated)
+                was_activated = existing is not None and receipt is not None and activated
+                fresh_install = existing is None or (not was_activated and receipt is not None
+                                                     and receipt.get("previous_sha256") is None)
+                commands = _manager_commands(platform_name, label, unit_name, unit_path,
+                                             action="install", uid=active_uid, updating=updating)
+                report["commands"] = commands
+                prev_hash = None if existing is None else _file_hash(existing)
+                base_receipt = {
+                    "schema": 1,
+                    "platform": platform_name,
+                    "service_id": service_id,
+                    "label": label,
+                    "unit_name": unit_name,
+                    "unit_path": str(unit_path),
+                    "sha256": digest,
+                    "endpoint": endpoint,
+                    "argv": argv,
+                }
+                pending_receipt = {**base_receipt, "activated": False, "previous_sha256": prev_hash}
+                final_receipt = {**base_receipt, "activated": True}
+                prev_receipt_bytes = _receipt_bytes(receipt) if receipt is not None else None
+                # Write the intent receipt before publishing the unit so a receipt write failure can never strand a
+                # fresh unit file as foreign, and an interruption before activation is detected on retry.
+                _setup_write(receipt_path, _receipt_bytes(pending_receipt), mode=0o600)
+                try:
+                    if existing != content:
+                        _setup_write(unit_path, content, mode=0o600, missing=(existing is None),
+                                     expected=prev_hash)
+                except (OSError, ValueError):
+                    if prev_receipt_bytes is None:
+                        receipt_path.unlink(missing_ok=True)
+                        _sync_dir(hub)
                     else:
-                        _run_step(exec_runner, commands[0])
-                else:
-                    for cmd in commands:
-                        _run_step(exec_runner, cmd)
-            except ValueError as error:
-                if fresh_install:
-                    unit_path.unlink(missing_ok=True)
-                    _sync_dir(unit_path.parent)
-                    receipt_path.unlink(missing_ok=True)
-                    _sync_dir(hub)
-                    raise ValueError(f"service activation failed ({error}); installed unit was rolled back") from None
-                _setup_write(unit_path, existing, mode=0o600)
-                if prev_receipt_bytes is not None:
-                    _setup_write(receipt_path, prev_receipt_bytes, mode=0o600)
-                if platform_name == "launchd":
-                    try:
-                        _run_step(exec_runner, ["launchctl", "bootstrap", f"gui/{active_uid}", str(unit_path)])
-                    except ValueError:
-                        pass
-                else:
-                    for restore_cmd in (["systemctl", "--user", "daemon-reload"],
-                                        ["systemctl", "--user", "restart", unit_name]):
+                        _setup_write(receipt_path, prev_receipt_bytes, mode=0o600)
+                    raise
+                try:
+                    if platform_name == "launchd":
+                        if updating:
+                            _run_step(exec_runner, commands[0], allow_unloaded_for="launchd")
+                            _run_step(exec_runner, commands[1])
+                        else:
+                            _run_step(exec_runner, commands[0])
+                    else:
+                        for cmd in commands:
+                            _run_step(exec_runner, cmd)
+                except ValueError as error:
+                    if fresh_install:
+                        unit_path.unlink(missing_ok=True)
+                        _sync_dir(unit_path.parent)
+                        receipt_path.unlink(missing_ok=True)
+                        _sync_dir(hub)
+                        raise ValueError(f"service activation failed ({error}); installed unit was rolled back") from None
+                    _setup_write(unit_path, existing, mode=0o600)
+                    if prev_receipt_bytes is not None:
+                        _setup_write(receipt_path, prev_receipt_bytes, mode=0o600)
+                    if platform_name == "launchd":
                         try:
-                            _run_step(exec_runner, restore_cmd)
+                            _run_step(exec_runner, ["launchctl", "bootstrap", f"gui/{active_uid}", str(unit_path)])
                         except ValueError:
                             pass
-                raise ValueError(f"service update failed ({error}); previous unit was restored") from None
-            _setup_write(receipt_path, _receipt_bytes(final_receipt), mode=0o600)
-        report["status"] = "updated" if was_activated else "installed"
+                    else:
+                        for restore_cmd in (["systemctl", "--user", "daemon-reload"],
+                                            ["systemctl", "--user", "restart", unit_name]):
+                            try:
+                                _run_step(exec_runner, restore_cmd)
+                            except ValueError:
+                                pass
+                    raise ValueError(f"service update failed ({error}); previous unit was restored") from None
+                _setup_write(receipt_path, _receipt_bytes(final_receipt), mode=0o600)
+                report["status"] = "updated" if was_activated else "installed"
+        report["readiness"] = _probe_readiness(root, hub, host, chosen_port)
         return report
 
     # action == "uninstall"
