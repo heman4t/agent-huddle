@@ -8,8 +8,10 @@ import math
 import os
 import re
 import select
+import signal
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from collections import Counter
@@ -151,6 +153,7 @@ def upgrade(db: sqlite3.Connection) -> None:
 
 class Mailbox(ChannelStore):
     def __init__(self, root: Path, routes: dict[str, frozenset[str]]):
+        self.root = Path(root)
         self.routes = routes
         # Private files, not a security boundary against the same OS account.
         os.umask(0o077)
@@ -482,10 +485,75 @@ def emit(value) -> None:
     print(json_line(value, readable=readable), flush=True)
 
 
+def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
+    if not args.once:
+        raise ProtocolError("--requests-only requires --once")
+    if args.seconds is not None:
+        positive_bound(args.seconds, 1500, "seconds")
+    deadline = None if args.seconds is None else time.monotonic() + args.seconds
+    from .mail_events import MailChanges
+    from .wake import WakeCursor, next_request
+    cursor = WakeCursor.for_seat(mailbox.root, args.project, args.agent, environ=os.environ)
+
+    def select_request(after: str | None) -> str | None:
+        with mailbox.transaction():
+            mailbox.require_session(args.project, args.agent, getattr(args, "session", None))
+            return next_request(mailbox.db, args.project, args.agent, after)
+
+    def notify(_message_id: str) -> bool:
+        emit({
+            "project": args.project,
+            "recipient": args.agent,
+            "kind": "request",
+            "notice": f"agent-huddle: new request for {args.agent}; check inbox",
+        })
+        return True
+
+    previous_sigterm = None
+    stopped = threading.Event()
+    with MailChanges(mailbox.root) as changes:
+        if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+            def _stop(*_a) -> None:
+                stopped.set()
+                changes.stop()
+
+            signal.signal(signal.SIGTERM, _stop)
+        try:
+            while not stopped.is_set():
+                delivered = cursor.deliver(select_request, notify)
+                if delivered is True:
+                    return 0
+                if stopped.is_set():
+                    return 3
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return 3
+                    wait_for = min(0.1, remaining) if delivered is False else remaining
+                    woke = changes.wait(wait_for)
+                    if stopped.is_set() or (not woke and (delivered is None or time.monotonic() >= deadline)):
+                        return 3
+                elif delivered is False:
+                    changes.wait(0.1)
+                elif not changes.wait(None):
+                    return 3
+            return 3
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+
+
 def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
     validate_route(mailbox.routes, args.project, args.agent)
-    positive_bound(args.seconds, 1500, "seconds")
-    deadline = time.monotonic() + args.seconds
+    if getattr(args, "requests_only", False):
+        return _watch_requests_only(mailbox, args)
+    if getattr(args, "session", None) is not None:
+        raise ProtocolError("--session on watch requires --requests-only")
+    seconds = 1200 if args.seconds is None else args.seconds
+    positive_bound(seconds, 1500, "seconds")
+    deadline = time.monotonic() + seconds
     seen: set[str] = set()
     while True:
         for notice in mailbox.notices(args.project, args.agent):
@@ -638,8 +706,11 @@ def parser() -> argparse.ArgumentParser:
         if name == "ack":
             sub.add_argument("--state", choices=tuple(TRANSITIONS), required=True)
         if name == "watch":
-            sub.add_argument("--seconds", type=float, default=1200)
+            sub.add_argument("--seconds", type=float, default=None)
             sub.add_argument("--once", action="store_true")
+            sub.add_argument("--requests-only", action="store_true",
+                             help="with --once: wait without polling for one eligible new root request")
+            sub.add_argument("--session", help="holding session for a channel seat (with --requests-only)")
         if name == "notices":
             sub.add_argument("--text", action="store_true", help="one plain line for a prompt hook; nothing without mail")
             sub.add_argument("--cooldown", type=float, metavar="SECONDS",
