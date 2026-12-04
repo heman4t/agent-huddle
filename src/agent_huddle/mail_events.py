@@ -1,0 +1,208 @@
+"""Interruptible, cross-process file change hints for a local Huddle mailbox.
+
+Subscribe before looking at the mailbox. After each hint recheck the addressed seat;
+changes can coalesce, include unrelated writes, or precede commit. A request claim
+under BEGIN IMMEDIATE observes the writer's commit or rollback, including in WAL mode.
+No timer, database connection, service, or sender-side configuration is needed.
+"""
+from __future__ import annotations
+
+from contextlib import ExitStack, closing
+import ctypes
+import math
+import os
+from pathlib import Path
+import select
+import sys
+import time
+
+
+class MailChanges(ExitStack):
+    """One receiver. stop() may interrupt wait() from another thread. Close after wait exits."""
+
+    def __init__(self, root: Path):
+        super().__init__()
+        self._root = Path(root)
+        self._directory = self._root.stat()
+        try:
+            if os.name == "nt":
+                self._windows(self._root)
+            else:
+                read, write = os.pipe()
+                self.callback(os.close, read)
+                self.callback(os.close, write)
+                os.set_blocking(write, False)
+
+                def stop():
+                    try:
+                        os.write(write, b"x")  # Remains readable, even for a wait started after stop.
+                    except BlockingIOError:
+                        pass
+
+                self._stop = stop
+                if hasattr(select, "kqueue"):
+                    self._kqueue(self._root, read)
+                elif sys.platform.startswith("linux"):
+                    self._inotify(self._root, read)
+                else:
+                    raise OSError("this system does not support mailbox change notifications")
+            self._last_files = self._files()
+        except BaseException:
+            self.close()
+            raise
+
+    def _files(self):
+        # A read-only WAL connection can create and remove empty sidecars of its own.
+        # Only actual database/WAL writes warrant a new mailbox query.
+        if not os.path.samestat(self._root.stat(), self._directory):
+            raise OSError("watched mailbox directory was replaced")
+        files = []
+        for name in ("mailbox.sqlite3", "mailbox.sqlite3-wal", "network.sqlite3", "network.sqlite3-wal"):
+            try:
+                info = (self._root / name).stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if info.st_size:
+                files.append((name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+        return files
+
+    def stop(self) -> None:
+        """Interrupt this receiver, including subsequent waits."""
+        self._stop()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """True on a mailbox file change; False on timeout or stop. Quiescence blocks in the kernel."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self._wait(None if deadline is None else max(0, deadline - time.monotonic())):
+            files = self._files()
+            if files != self._last_files:
+                self._last_files = files
+                return True
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+        return False
+
+    def _kqueue(self, root, stop_fd):
+        queue = self.enter_context(closing(select.kqueue()))
+        watched = {}
+
+        def close_files():
+            for fd in watched.values():
+                os.close(fd)
+
+        self.callback(close_files)
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self.callback(os.close, directory)
+        flags = select.KQ_EV_ADD | select.KQ_EV_CLEAR
+        changes = select.KQ_NOTE_WRITE | select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
+
+        def observe(fd):
+            return select.kevent(fd, filter=select.KQ_FILTER_VNODE, flags=flags, fflags=changes)
+
+        stop = select.kevent(stop_fd, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)
+        queue.control([observe(directory), stop], 0)
+
+        # SQLite's rollback journal appears/disappears at commit; a pre-existing WAL
+        # needs a vnode watch of its own. Never open/close a database or SHM fd
+        # here: on POSIX that would release SQLite's locks in this process.
+        def refresh():
+            for name in ("mailbox.sqlite3-wal", "network.sqlite3-wal",
+                         "mailbox.sqlite3-journal", "network.sqlite3-journal"):
+                fd = watched.get(name)
+                try:
+                    entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    entry = None
+                if fd is not None and entry is not None and os.path.samestat(os.fstat(fd), entry):
+                    continue
+                if fd is not None:
+                    os.close(watched.pop(name))
+                if entry is not None:
+                    try:
+                        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                    except FileNotFoundError:
+                        continue
+                    watched[name] = fd
+                    queue.control([observe(fd)], 0)
+
+        refresh()
+
+        def wait(timeout=None):
+            events = queue.control(None, 16, timeout)
+            if not events or any(e.ident == stop_fd for e in events):
+                return False
+            for e in events:
+                if e.ident == directory:
+                    if e.fflags & (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE):
+                        raise OSError("watched mailbox directory moved or removed")
+                    refresh()
+            return True
+
+        self._wait = wait
+
+    def _inotify(self, root, stop_fd):
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "cannot open inotify")
+        self.callback(os.close, fd)
+        # IN_MODIFY, MOVED_FROM/TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF. Observing
+        # directory contents includes WAL creation AND subsequent in-place writes.
+        mask = 0x2 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
+        if libc.inotify_add_watch(fd, os.fsencode(root), mask) < 0:
+            raise OSError(ctypes.get_errno(), "cannot watch mailbox directory")
+        poll = select.poll()
+        poll.register(stop_fd, select.POLLIN)
+        poll.register(fd, select.POLLIN)
+
+        def wait(timeout=None):
+            ready = dict(poll.poll(None if timeout is None else math.ceil(timeout * 1000)))
+            if stop_fd in ready or fd not in ready:
+                return False
+            os.read(fd, 65536)  # One or more hints. The mailbox query determines whether to wake.
+            return True
+
+        self._wait = wait
+
+    def _windows(self, root):
+        from ctypes import wintypes
+        from _winapi import CloseHandle, WaitForMultipleObjects
+
+        # Use the standard Windows wait wrapper for both the directory handle and the stop event.
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        first = kernel.FindFirstChangeNotificationW
+        first.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+        first.restype = wintypes.HANDLE
+        again = kernel.FindNextChangeNotification
+        again.argtypes = [wintypes.HANDLE]
+        again.restype = wintypes.BOOL
+        close = kernel.FindCloseChangeNotification
+        close.argtypes = [wintypes.HANDLE]
+        close.restype = wintypes.BOOL
+        # FILE_NOTIFY_CHANGE_FILE_NAME | SIZE | LAST_WRITE
+        changes = first(str(root.absolute()), False, 0x01 | 0x08 | 0x10)
+        if changes == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.callback(close, changes)
+        create = kernel.CreateEventW
+        create.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        create.restype = wintypes.HANDLE
+        set_event = kernel.SetEvent
+        set_event.argtypes = [wintypes.HANDLE]
+        set_event.restype = wintypes.BOOL
+        stop_event = create(None, True, False, None)
+        if not stop_event:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.callback(CloseHandle, stop_event)
+        self._stop = lambda: set_event(stop_event)
+
+        def wait(timeout=None):
+            millis = 0xFFFFFFFF if timeout is None else min(math.ceil(timeout * 1000), 0xFFFFFFFE)
+            result = WaitForMultipleObjects([stop_event, changes], False, millis)
+            if result != 1:  # WAIT_OBJECT_0 (stop) or WAIT_TIMEOUT
+                return False
+            if not again(changes):  # rearm before the caller's next scan
+                raise ctypes.WinError(ctypes.get_last_error())
+            return True
+
+        self._wait = wait
