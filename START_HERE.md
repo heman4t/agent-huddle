@@ -14,6 +14,7 @@ checksum file, or the verified extracted release. Keep the release outside your 
 
 Name the apps you actually use. The setup chat needs permission to write the private runtime and the
 selected apps' user settings. If its sandbox prevents that, use a locally authorized setup session.
+Follow the activation step the setup report gives for each app, including any required restart.
 Open a fresh project chat in each app and say **“Join the team using your Huddle tools.”** Each chat
 should call `huddle_info`, then `huddle_join`, and show its seat.
 

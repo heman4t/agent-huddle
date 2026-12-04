@@ -57,7 +57,8 @@ addresses, paths, roles and channel.
    `--host NAME` for additional requested apps. A successful adapter check verifies registration.
 2. **Start the hub.** Keep its mailbox on local disk. From the bound project on macOS or Linux,
    preview `agent-huddle serve --install --bind 192.168.50.10 --port 8770`, then apply it with
-   `--yes` to run the user-level login service. For a foreground hub, including Windows, run
+   `--yes` to run the user-level login service. Check that the receipt reports
+   `readiness.ready` as `true` before issuing an invite. For a foreground hub, including Windows, run
    `agent-huddle serve --bind 192.168.50.10 --port 8770`. Allow the project devices to reach
    that TCP port on the private interface. Git over SSH needs its own access.
 3. **Issue a scoped invite when the joining computer is ready.** In this example the joining
@@ -77,8 +78,8 @@ addresses, paths, roles and channel.
    contains the one-use invite and the full certificate pin. Move it promptly over a trusted
    local connection or removable media. The invite expires within ten minutes. The eight
    hours above apply to the resulting machine grant. Keep the invite out of transcripts and logs.
-   On a Windows hub, use the trusted-login handoff below, or issue the full-pin invite in your own
-   terminal and enter it at the joining computer's private prompt.
+   On a Windows hub, issue the full-pin invite in your own terminal and enter it at the joining
+   computer's private prompt. The trusted-login example below assumes a POSIX shell on the hub.
 4. **Pair and check access.** From the joining computer's checkout, run the following with
    `INVITE_FILE` set to the private file's path. Remove the spent invite copies after pairing.
 
@@ -110,9 +111,11 @@ with hostnames or public addresses, so the egress boundary belongs to the networ
 If the joining computer already has an authenticated LAN SSH login to the hub, the agent can carry
 out steps 3 and 4 through a pipe. Complete the preparation and selected host registration first.
 Substitute the trusted hub alias, hub checkout, installed command paths, client address and grant
-scope. The hub must already be listening. The full-pin invite stays in the pipe.
+scope. The example uses Bash on the joining computer and a POSIX shell on the hub.
+The hub must already be listening. The full-pin invite stays in the pipe.
 
-```sh
+```bash
+set -o pipefail
 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes huddle-hub \
   'cd /srv/project && agent-huddle remote invite --name workstation-2 --roles codex --channels review --from 192.168.50.11/32 --expires 8h --full-pin' |
   python3 -I -c 'import json, sys; print(json.load(sys.stdin)["join_line"])' |
