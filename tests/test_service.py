@@ -5,14 +5,19 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import socket
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
-from agent_huddle import cli, service
+from agent_huddle import cli, server, service, tlspin
+from agent_huddle.grants import PairingStore
 
 
 def _ok(argv, *, stdout="", stderr=""):
@@ -39,6 +44,9 @@ class ServiceTests(unittest.TestCase):
         self.python.parent.mkdir(parents=True)
         self.python.write_text("#!/bin/sh\n", encoding="utf-8")
         self.calls = []
+        patch_readiness = mock.patch.object(service, "_READINESS_SECONDS", 0.0, create=True)
+        patch_readiness.start()
+        self.addCleanup(patch_readiness.stop)
 
     def runner(self, responses=None):
         queue = list(responses or [])
@@ -560,3 +568,229 @@ class ServiceTests(unittest.TestCase):
         )
         self.assertEqual(unchanged["status"], "unchanged")
         self.assertEqual(self.calls, [])
+
+    def test_tls_readiness_checks_the_local_listener_again_on_unchanged_install(self):
+        self.hub.mkdir(mode=0o700)
+        cert, key = self.hub / "cert.pem", self.hub / "key.pem"
+        tlspin.create(cert, key)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            address, port = listener.getsockname()
+            args = dict(action="install", bind=address, port=port, home=self.home, platform="darwin",
+                        python=self.python, uid=501, runner=self.runner())
+            preview = service.manage_service(self.root, self.hub, **args)
+            self.assertNotIn("readiness", preview)
+            with mock.patch.object(service, "_READINESS_SECONDS", 0.12, create=True):
+                offline = service.manage_service(self.root, self.hub, yes=True, **args)
+            self.assertEqual(offline["status"], "installed")
+            self.assertEqual(offline["readiness"], {"ready": False, "status": "unreachable"})
+            original = Path(offline["receipt_path"]).read_bytes()
+            calls = self.calls.copy()
+            listener.listen(1)
+            listener.settimeout(2)
+            application_bytes = []
+
+            def accept(context):
+                try:
+                    with listener.accept()[0] as conn, context.wrap_socket(conn, server_side=True) as tls:
+                        tls.settimeout(2)
+                        application_bytes.append(tls.recv(1))
+                except ssl.SSLError:
+                    pass  # A client rejecting another certificate closes during its handshake.
+
+            def probe(context):
+                worker = threading.Thread(target=accept, args=(context,))
+                worker.start()
+                try:
+                    with mock.patch.object(service, "_READINESS_SECONDS", 1.0, create=True):
+                        return service.manage_service(self.root, self.hub, yes=True, **args)
+                finally:
+                    worker.join(3)
+                    self.assertFalse(worker.is_alive())
+
+            verified = probe(tlspin.server_context(cert, key))
+            self.assertEqual(verified["status"], "unchanged")
+            self.assertEqual(verified["readiness"], {"ready": True, "status": "verified"})
+            self.assertEqual(application_bytes, [b""])
+            other_cert, other_key = self.top / "other.pem", self.top / "other.key"
+            tlspin.create(other_cert, other_key)
+            mismatched = probe(tlspin.server_context(other_cert, other_key))
+            self.assertEqual(mismatched["readiness"], {"ready": False, "status": "certificate_rejected"})
+            self.assertEqual(self.calls, calls)
+            self.assertEqual(Path(offline["receipt_path"]).read_bytes(), original)
+
+    def test_missing_service_certificate_does_not_connect_or_roll_back_activation(self):
+        with mock.patch.object(service, "_READINESS_SECONDS", 0.1, create=True), \
+                mock.patch.object(socket, "create_connection", side_effect=AssertionError("unexpected connection")):
+            applied = service.manage_service(self.root, self.hub, action="install", yes=True, home=self.home,
+                                             platform="linux", xdg_config_home=self.xdg, runner=self.runner())
+        self.assertEqual(applied["readiness"], {"ready": False, "status": "certificate_unavailable"})
+        self.assertTrue(json.loads(Path(applied["receipt_path"]).read_bytes())["activated"])
+
+    def test_readiness_retries_until_delayed_hub_starts_and_respects_attempt_limit(self):
+        self.hub.mkdir(mode=0o700)
+        cert, key = self.hub / "cert.pem", self.hub / "key.pem"
+        tlspin.create(cert, key)
+        store = PairingStore(self.root / "network.sqlite3")
+        store.initialize()
+
+        # 1. Closed port stops after _READINESS_ATTEMPTS even with a generous timeout
+        with socket.socket() as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            port = probe_sock.getsockname()[1]
+        attempts = 0
+        real_connect = socket.create_connection
+
+        def counting_connect(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            return real_connect(*args, **kwargs)
+
+        with mock.patch.object(service, "_READINESS_SECONDS", 5.0, create=True), \
+                mock.patch.object(service, "_READINESS_ATTEMPTS", 3, create=True), \
+                mock.patch.object(service, "_READINESS_INTERVAL", 0.01, create=True), \
+                mock.patch.object(socket, "create_connection", side_effect=counting_connect):
+            res = service.manage_service(
+                self.root, self.hub, action="install", bind="127.0.0.1", port=port,
+                yes=True, home=self.home, platform="darwin", python=self.python, uid=501,
+                runner=self.runner(),
+            )
+        self.assertEqual(res["status"], "installed")
+        self.assertEqual(res["readiness"], {"ready": False, "status": "unreachable"})
+        self.assertEqual(attempts, 3)
+
+        # 2. Delayed listener startup (starts refusing, then binds & serves) converges within retry budget
+        with socket.socket() as delayed:
+            delayed.bind(("127.0.0.1", 0))
+            srv_port = delayed.getsockname()[1]
+            delayed.settimeout(2)
+            srv_ctx = tlspin.server_context(cert, key)
+            first_refused = threading.Event()
+            listening = threading.Event()
+            delayed_attempts = 0
+
+            def counting_delayed(*args, **kwargs):
+                nonlocal delayed_attempts
+                delayed_attempts += 1
+                try:
+                    return real_connect(*args, **kwargs)
+                except OSError:
+                    if delayed_attempts == 1:
+                        first_refused.set()
+                        listening.wait(2)
+                    raise
+
+            def serve_later():
+                if not first_refused.wait(2):
+                    return
+                delayed.listen(1)
+                listening.set()
+                try:
+                    with delayed.accept()[0] as conn, srv_ctx.wrap_socket(conn, server_side=True) as tls:
+                        tls.settimeout(2)
+                        tls.recv(1)
+                except (ssl.SSLError, OSError):
+                    pass
+
+            worker = threading.Thread(target=serve_later)
+            worker.start()
+            try:
+                with mock.patch.object(service, "_READINESS_SECONDS", 2.0, create=True), \
+                        mock.patch.object(service, "_READINESS_ATTEMPTS", 20, create=True), \
+                        mock.patch.object(service, "_READINESS_INTERVAL", 0.01, create=True), \
+                        mock.patch.object(socket, "create_connection", side_effect=counting_delayed):
+                    updated = service.manage_service(
+                        self.root, self.hub, action="install", bind="127.0.0.1", port=srv_port,
+                        yes=True, home=self.home, platform="darwin", python=self.python, uid=501,
+                        runner=self.runner(),
+                    )
+            finally:
+                first_refused.set()
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+            self.assertTrue(listening.is_set())
+            self.assertGreaterEqual(delayed_attempts, 2)
+            self.assertEqual(updated["status"], "updated")
+            self.assertEqual(updated["readiness"], {"ready": True, "status": "verified"})
+
+    def test_readiness_reports_tls_error_on_non_tls_listener_and_invalid_rotated_pin(self):
+        self.hub.mkdir(mode=0o700)
+        cert, key = self.hub / "cert.pem", self.hub / "key.pem"
+        tlspin.create(cert, key)
+        with socket.socket() as plain:
+            plain.bind(("127.0.0.1", 0))
+            plain.listen(1)
+            plain.settimeout(2)
+            port = plain.getsockname()[1]
+
+            def respond_plain():
+                try:
+                    with plain.accept()[0] as conn:
+                        conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                except OSError:
+                    pass
+
+            worker = threading.Thread(target=respond_plain)
+            worker.start()
+            try:
+                with mock.patch.object(service, "_READINESS_SECONDS", 1.0, create=True):
+                    res = service.manage_service(
+                        self.root, self.hub, action="install", bind="127.0.0.1", port=port,
+                        yes=True, home=self.home, platform="darwin", python=self.python, uid=501,
+                        runner=self.runner(),
+                    )
+            finally:
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+        self.assertEqual(res["status"], "installed")
+        self.assertEqual(res["readiness"], {"ready": False, "status": "tls_error"})
+        self.assertTrue(Path(res["unit_path"]).is_file())
+        self.assertTrue(json.loads(Path(res["receipt_path"]).read_bytes())["activated"])
+
+        # Tampered/unrotated pin mismatch in network.sqlite3 -> certificate_unavailable, never connects
+        store = PairingStore(self.root / "network.sqlite3")
+        store.initialize()
+        with store._connection(operator=True) as db:
+            db.execute("CREATE TABLE identity_rotation(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                       "token TEXT, pin TEXT NOT NULL, machines INTEGER NOT NULL, invites INTEGER NOT NULL)")
+            db.execute("INSERT INTO identity_rotation VALUES(1, NULL, ?, 0, 0)", ("0" * 64,))
+        with mock.patch.object(service, "_READINESS_SECONDS", 0.05, create=True), \
+                mock.patch.object(socket, "create_connection", side_effect=AssertionError("unexpected connection")):
+            mismatch_pin = service.manage_service(
+                self.root, self.hub, action="install", bind="127.0.0.1", port=port,
+                yes=True, home=self.home, platform="darwin", python=self.python, uid=501,
+                runner=self.runner(),
+            )
+        self.assertEqual(mismatch_pin["status"], "unchanged")
+        self.assertEqual(mismatch_pin["readiness"], {"ready": False, "status": "certificate_unavailable"})
+
+    def test_cli_serve_install_yes_reports_verified_readiness_with_mocked_manager(self):
+        self.run_cli("--root", str(self.root), "init", "--project", "demo", "--agents", "builder", "reviewer")
+        self.hub.mkdir(mode=0o700)
+        cert, key = self.hub / "cert.pem", self.hub / "key.pem"
+        tlspin.create(cert, key)
+        store = PairingStore(self.root / "network.sqlite3")
+        store.initialize()
+        with server.PairingServer(("127.0.0.1", 0), cert_file=cert, key_file=key, store=store) as hub_srv:
+            hub_srv.timeout = 2
+            port = hub_srv.server_port
+            worker = threading.Thread(target=hub_srv.handle_request)
+            worker.start()
+            try:
+                with mock.patch.dict(os.environ, {"HOME": str(self.home), "XDG_CONFIG_HOME": str(self.xdg)}, clear=False), \
+                        mock.patch.object(service, "_default_platform", return_value="linux"), \
+                        mock.patch.object(service, "_default_runner", side_effect=self.runner()), \
+                        mock.patch.object(service, "_READINESS_SECONDS", 1.0, create=True):
+                    applied = self.run_cli(
+                        "--root", str(self.root), "serve", "--install", "--bind", "127.0.0.1",
+                        "--port", str(port), "--yes",
+                    )
+            finally:
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+        self.assertEqual(applied["status"], "installed")
+        self.assertEqual(applied["readiness"], {"ready": True, "status": "verified"})
+        self.assertEqual(self.calls, [
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable", "--now", applied["unit_name"]],
+        ])

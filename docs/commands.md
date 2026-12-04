@@ -464,9 +464,10 @@ Press Ctrl+C to stop.
 
 On macOS and Linux, `serve --install` previews the user login service, including its path, listening endpoint
 and service-manager commands. Add `--yes` to install and activate the launchd LaunchAgent or systemd user
-unit. On Linux, the preview flags when the service will stop at logout. `serve --uninstall` previews removal.
-Add `--yes` to stop and remove the matching unit. Huddle keeps locally modified or unrecognized units.
-On Windows, run the foreground command.
+unit, then probe the advertised endpoint against the hub's TLS pin and report `readiness` without rolling
+back an installed unit. On Linux, the preview flags when the service will stop at logout. `serve --uninstall`
+previews removal. Add `--yes` to stop and remove the matching unit. Huddle keeps locally modified or
+unrecognized units. On Windows, run the foreground command.
 
 The hub generates a certificate and private key on first start. To supply the initial identity yourself,
 pass `--cert CERT_PEM --key KEY_PEM` together on the foreground command. Supply one PEM leaf certificate and
