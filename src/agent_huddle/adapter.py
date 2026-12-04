@@ -460,7 +460,8 @@ class Adapter:
             status = chat.listener.status if chat.listener else chat.wake_problem or "inactive"
         report = {"request_wake": status}
         if self.host == "codex" and status != "inactive":
-            report["native_queue_available"] = codex_wake.available(self._environ.get("AGENT_HUDDLE_CODEX_SOCKET"))
+            transport = codex_wake.route(self._environ.get("AGENT_HUDDLE_CODEX_SOCKET"))
+            report.update(native_queue_available=transport is not None, request_wake_transport=transport)
         return report
 
     def _reuse_request_wake(self, chat, meta):

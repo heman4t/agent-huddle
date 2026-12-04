@@ -595,16 +595,19 @@ class AdapterTests(unittest.TestCase):
     def test_rejoining_reuses_listener_and_reports_native_queue_availability(self):
         adapter = self.adapter(wake_on_request=True)
         meta = {"threadId": THREAD_A}
-        with mock.patch("agent_huddle.codex_wake.available", return_value=False):
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None):
             receipt = self.call(adapter, "huddle_join", meta=meta)
             self.assertIs(receipt["native_queue_available"], False)
+            self.assertIsNone(receipt["request_wake_transport"])
             self.assertEqual(receipt["request_wake"], "listening")
             chat = next(iter(adapter._chats.values()))
             first = chat.listener
             self.call(adapter, "huddle_join", meta=meta)
             self.assertIs(chat.listener, first)
-        with mock.patch("agent_huddle.codex_wake.available", return_value=True):
-            self.assertIs(self.call(adapter, "huddle_info", meta=meta)["native_queue_available"], True)
+        with mock.patch("agent_huddle.codex_wake.route", return_value="local_queue"):
+            info = self.call(adapter, "huddle_info", meta=meta)
+            self.assertIs(info["native_queue_available"], True)
+            self.assertEqual(info["request_wake_transport"], "local_queue")
         self.call(adapter, "huddle_leave", meta=meta)
         self.assertTrue(first.stopped.is_set())
 
