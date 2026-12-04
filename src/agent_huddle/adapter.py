@@ -142,11 +142,14 @@ class _RequestWatch:
         self.stopped = threading.Event()
         self.lock = threading.Lock()
         self.changes = MailChanges(seat.root) if isinstance(seat, _Seat) else None
+        self.connection = remote.WakeConnection() if isinstance(seat, RemoteSeat) else None
         self.status = "listening"
         self.check = check
 
     def stop(self):
         self.stopped.set()
+        if self.connection is not None:
+            self.connection.stop()
         with self.lock:
             if self.changes is not None:
                 self.changes.stop()
@@ -156,7 +159,7 @@ class _RequestWatch:
         try:
             while not self.stopped.is_set():
                 try:
-                    result = self.check(0 if self.changes is not None else MAX_WAIT)
+                    result = self.check(0 if self.changes is not None else MAX_WAIT, self.connection)
                 except (OSError, sqlite3.OperationalError):
                     result = False  # A transient delivery or storage failure. Keep pending work retryable.
                 except ValueError:
@@ -386,14 +389,14 @@ class Adapter:
             entry = self._leases.get(seat.lease_file)
         return "held" if entry is not None and entry[1] is not None else "waiting"
 
-    def _notify_request(self, chat, seat, entry, notify, *, seconds=0):
+    def _notify_request(self, chat, seat, entry, notify, *, seconds=0, cancel=None):
         """Deliver a body-free notice only to the current owner. An unanswered post can retry."""
         paired = isinstance(seat, RemoteSeat)
         cursor = WakeCursor.for_seat(seat.hub_id if paired else seat.root, seat.project, seat.identity, self._environ)
 
         def remote_request(after, timeout):
             return remote.remote_wake_request(seat.hub_id, **seat.options(), agent=seat.identity,
-                                              after=after, seconds=timeout)
+                                              after=after, seconds=timeout, cancel=cancel)
 
         if paired and seconds and remote_request(cursor.read(), seconds) is None:
             return None
@@ -448,12 +451,12 @@ class Adapter:
             def notify(identity, channel, message_id):
                 return codex_wake.notify(socket_path, target)
 
-        def check(seconds):
+        def check(seconds, connection):
             with self._lock:
                 if self._closing.is_set() or chat.seat is not seat:
                     return None
                 entry = self._leases.get(seat.lease_file) if isinstance(seat, _Seat) else None
-            return self._notify_request(chat, seat, entry, notify, seconds=seconds)
+            return self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection)
 
         try:
             listener = _RequestWatch(seat, check)
