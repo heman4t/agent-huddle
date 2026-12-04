@@ -53,7 +53,8 @@ takes it back.
 ## What still asks
 
 - **Cursor's own approval of MCP tools.** Setup writes none. How often it asks: UNVERIFIED.
-- **The setup itself**: the preview, then `--yes`, run by you.
+- **Host registration.** You can run it yourself or ask a local agent in this chat to preview the changes
+  for this app and apply them after you approve.
 
 ## What cannot be done
 

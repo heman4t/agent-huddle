@@ -65,7 +65,8 @@ only if it equals the preview. It backs up the file byte for byte and records a 
   server.
 - **Folder trust, once per folder**, when Gemini CLI's folder trust is on: in a folder you have not trusted it
   starts no MCP servers, so the huddle tools are missing there.
-- **The setup itself**: the preview, then `--yes`, run by you.
+- **Host registration.** You can run it yourself or ask a local agent in this chat to preview the changes
+  for this app and apply them after you approve.
 
 ## What cannot be done
 

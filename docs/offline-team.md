@@ -12,9 +12,10 @@ In a local coding agent with the verified release and project folder available, 
 > Check that the project environment blocks outside connections. Have the builder send a test request
 > and the reviewer answer it. Show me the two seats and the completed request.
 
-An agent can prepare the worktrees and mailbox. If you control how the local sessions start, have
-each session's launcher claim its assigned seat and retain the join receipt for dispatching its mail.
-This also works with models that struggle to discover tools. [Local launcher and session IDs](../INSTALL.md)
+Have the setup chat name the selected apps when it previews and applies host registration. In each
+new app chat, ask it to call `huddle_info` and `huddle_join`. Give both apps access to the same
+project and assign them distinct roles. The [getting started guide](../START_HERE.md) gives an
+example for Claude Code and Codex.
 
 For a strictly offline project, enter the request in a local-model session inside the isolation
 boundary described below.
@@ -44,29 +45,56 @@ with only the local tools this project needs. [Ollama FAQ](https://docs.ollama.c
 
 ## Connect the machines
 
-1. Pick a hub with a stable private address. Keep its mailbox on local disk. Allow TCP 8770 to that
-   address from project machines. If Git uses SSH, separately allow those machines to the Git service.
-2. From the hub's bound project, start the listener. In another terminal in the same checkout, issue
-   one invite per joining machine. The example gives one machine the `codex` role in channel `dev` for
-   eight hours. Substitute the actual hub and client addresses, roles and channel.
+The setup chat needs local permission to write the runtime, private pairing record and selected
+apps' settings. It can run the following steps after you approve their scope. The commands use
+`agent-huddle` for the private installation's executable. Substitute your machines' actual
+addresses, paths, roles and channel.
+
+1. **Prepare the joining computer first.** Open a checkout of the project that has no local Huddle
+   binding. Install the [runtime only](../INSTALL.md#runtime-only-on-a-second-computer). Preview
+   `agent-huddle setup --host codex --no-allow` for the example below, apply the same command
+   with `--yes` after approval, then run `agent-huddle setup --host codex --check`. Repeat
+   `--host NAME` for additional requested apps. A successful adapter check verifies registration.
+2. **Start the hub.** Keep its mailbox on local disk. From the bound project on macOS or Linux,
+   preview `agent-huddle serve --install --bind 192.168.50.10 --port 8770`, then apply it with
+   `--yes` to run the user-level login service. For a foreground hub, including Windows, run
+   `agent-huddle serve --bind 192.168.50.10 --port 8770`. Allow the project devices to reach
+   that TCP port on the private interface. Git over SSH needs its own access.
+3. **Issue a scoped invite when the joining computer is ready.** In this example the joining
+   machine uses the `codex` seat in channel `review`; a hub chat with a different role joins that
+   same channel. If the hub already uses `codex` in another channel, it can keep that seat.
+   On the hub, choose a new private directory outside checkouts and synced folders. For example
+   on macOS or Linux:
 
    ```sh
-   agent-huddle serve --bind 192.168.50.10 --port 8770
+   invite_dir=$(mktemp -d)
+   agent-huddle remote invite --name workstation-2 --roles codex --channels review \
+     --from 192.168.50.11/32 --expires 8h --line-file "$invite_dir/workstation-2.invite"
    ```
+
+   The private file contains the one-use invite and the full certificate pin. Move it promptly over
+   a trusted local connection or removable media. The invite expires within ten minutes. The eight
+   hours above apply to the resulting machine grant. Keep the invite out of transcripts and logs.
+4. **Pair and check access.** From the joining computer's checkout, run the following with
+   `INVITE_FILE` set to the private file's path. Remove the spent invite copies after pairing.
 
    ```sh
-   agent-huddle remote invite --name workstation-2 --roles codex --channels dev \
-     --from 192.168.50.11/32 --expires 8h --full-pin
+   agent-huddle remote join --workspace . --code-stdin < "$INVITE_FILE"
+   agent-huddle remote status
    ```
 
-3. Share the single-use invite through a trusted local channel. In the joining computer's checkout,
-   run `agent-huddle remote join --workspace .` and enter it at the private prompt. Keep the invite
-   out of Git, model transcripts and terminal recordings. If the agent needs host registration,
-   preview it with `agent-huddle setup` and apply the selected registrations. [Pairing and registration](commands.md#agent-huddle-remote)
-4. Run `agent-huddle remote status` in that checkout. Open the agent in the project and have it call
-   `huddle_info` and `huddle_join`. Check the returned project and seat, then exchange a fresh challenge
-   with another agent. The status command verifies machine access. A registered adapter can pass its
-   startup check even when the model never calls a Huddle tool.
+   Check the project, roles and channels in the authenticated status. If pairing says the **new
+   credential was not saved**, the hub has already consumed the invite. Use `remote list` on the
+   hub, revoke the new machine ID, correct the reported problem and issue a fresh invite. A receipt
+   that says the credential **was saved** gives recovery steps for the remaining workspace binding.
+5. **Verify the chats.** Open a new chat in each named app and ask each to call `huddle_info`,
+   then `huddle_join` for channel `review`. Give only the hub chat one fresh word and ask it to
+   send a request to the other seat. Give only the joining chat a second word and ask it to read
+   the request and reply with both. In the hub chat, read back both words. Check for actual
+   `huddle_send` and `huddle_read` calls in the two apps. A paired client's remote reads include
+   `from_machine`. The hub operator can inspect a **local** adapter seat with the read-only
+   `agent-huddle --root MAILBOX seats release --project PROJECT --seat SEAT` preview. Its `host`
+   field is the adapter's reported host. Keep the preview's `--yes` switch off.
 
 An invite without explicit restrictions grants all configured roles, all channels and sending, and the
 machine grant lasts until revoked. A machine's source address supplements its private credential.
@@ -75,21 +103,20 @@ with hostnames or public addresses, so the egress boundary belongs to the networ
 
 ### Let the agent pair over an existing trusted login
 
-With a working, authenticated LAN SSH login to the hub, the agent on the second computer can do the
-handoff for you. Run the following from its project checkout after authorizing pairing and registration
-in the detected agent hosts. Substitute the trusted hub alias, the hub's bound checkout, the installed
-command paths if needed, and the role and channel you want. The hub must already be listening on its LAN
-address. The invite goes through a pipe and stays out of the chat and command arguments.
+If the joining computer already has an authenticated LAN SSH login to the hub, the agent can carry
+out steps 3 and 4 through a pipe. Complete the preparation and selected host registration first.
+Substitute the trusted hub alias, hub checkout, installed command paths, client address and grant
+scope. The hub must already be listening. The full-pin invite stays in the pipe.
 
 ```sh
 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes huddle-hub \
-  'cd /srv/project && agent-huddle remote invite --name workstation-2 --roles codex --channels dev --expires 8h --full-pin' |
+  'cd /srv/project && agent-huddle remote invite --name workstation-2 --roles codex --channels review --from 192.168.50.11/32 --expires 8h --full-pin' |
   python3 -I -c 'import json, sys; print(json.load(sys.stdin)["join_line"])' |
-  agent-huddle remote join --workspace . --code-stdin --setup --yes
+  agent-huddle remote join --workspace . --code-stdin
 ```
 
-Have the agent run `remote status` and verify a reply from the intended peer. If the two machines
-have no trusted login yet, use the private invite prompt above for their first introduction.
+Have the agent check the exit status, run `remote status` and verify the two-word reply from the
+intended peer as in step 5.
 
 ## Work on one project
 

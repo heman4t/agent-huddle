@@ -5,25 +5,32 @@ The project skill tells the agent where to look. You do not need to paste a mail
 If the project has a brief (`.agents/huddle/brief.json`), an agent working in a folder that a channel's route
 covers joins that channel.
 
-**Starting a team?** Open your project in a coding agent that can run local commands. Give it the Huddle
-release ZIP or its extracted folder. For example, with Claude Code and Codex, say:
+**Starting a team?** Open the project in a local coding app. Give it the Huddle release ZIP and its
+checksum file, or the verified extracted release. Keep the release outside your project. Say:
 
-> Set up Huddle for this project with Claude Code and Codex. Use this folder to name the project, pick
-> private install and mailbox folders for me, and use general as our channel. Follow INSTALL.md, then
-> join this chat to the team.
+> Set up Huddle for this project with Claude Code and Codex, including the Huddle tools in both apps.
+> Use this folder's name, put the install and mailbox outside the project, and use general as our
+> channel. Show me the changes before applying them. Tell me when to open a new chat in each app.
 
-Use the names of the coding tools your team uses. In the other coding tool, open the same project and say
-**“Join the team.”** Send a short question and ask the other chat to reply. Its answer confirms the exchange.
+Name the apps you actually use. The setup chat needs permission to write the private runtime and the
+selected apps' user settings. If its sandbox prevents that, use a locally authorized setup session.
+Open a fresh project chat in each app and say **“Join the team using your Huddle tools.”** Each chat
+should call `huddle_info`, then `huddle_join`, and show its seat.
+
+**Check that both chats can exchange mail.** Give only the first chat a fresh word and ask it to send
+the word as a Huddle request to the second seat. Give only the second chat a different word and ask
+it to read the request and reply with both words. Ask the first chat to read the reply. Look for
+`huddle_send` and `huddle_read` calls in the two apps and check that both words came back.
 
 **Want a private team with less setup?** All agents can work on one computer using a local model,
 separate Git worktrees and Huddle's local mailbox. A second computer can use an existing trusted
 LAN login to work there. The [offline team guide](docs/offline-team.md) includes a request you can
 give your agent and a way to pair a second worker over an existing login.
 
-**Joining from a second computer?** The owner can issue a private, single-use invite. Have the coding
-agent on the second computer prepare the runtime. Enter the invite into Huddle's private prompt on that
-computer, outside the chat transcript. Then open the paired project in your coding tool and say
-**“Join the team.”** [Pair a second computer](docs/commands.md#agent-huddle-remote)
+**Running an agent on a second computer?** Ask its local setup chat to prepare the runtime and the
+apps you named. Once it is ready, ask the hub agent to issue a private, single-use invite for that
+machine. Transfer the invite over a trusted local connection or on removable media. Keep it out of
+both chats. [Connect the machines](docs/offline-team.md#connect-the-machines)
 
 **Every project at once?** `agent-huddle hosts plan`, then `hosts install --yes`, puts the skill where each
 agent host on this machine looks for user-level skills ([docs/hosts.md](docs/hosts.md)).

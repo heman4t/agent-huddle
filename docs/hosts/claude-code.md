@@ -68,7 +68,8 @@ After a restart:
 - **Each huddle tool call**, as for any MCP tool, unless your own permission rules allow it. Setup adds no
   allow rule. A rule you add by server name also covers a local-scope or project server of the same name, which
   can run another program ([security.md](../security.md#why-setup-writes-no-automatic-approval)).
-- **The setup itself**: the preview, then `--yes`, run by you.
+- **Host registration.** You can run it yourself or ask a local agent in this chat to preview the changes
+  for this app and apply them after you approve.
 
 Agent Huddle's Claude Code wake is off by default. The [notice hook](../hosts.md#claude-code) can show a
 one-line notice when the chat next runs. Anthropic documents that a delivered peer message starts a new turn

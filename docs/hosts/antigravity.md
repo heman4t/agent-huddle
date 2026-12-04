@@ -58,7 +58,8 @@ It backs up the file byte for byte and records a SHA-256 receipt, so `setup --un
 
 - **Antigravity's own approval of MCP tools.** Setup writes none. How often it asks, per call or once: UNVERIFIED.
 - **The config path**, when setup cannot tell which file Antigravity reads.
-- **The setup itself**: the preview, then `--yes`, run by you.
+- **Host registration.** You can run it yourself or ask a local agent in this chat to preview the changes
+  for this app and apply them after you approve.
 
 ## What cannot be done
 
