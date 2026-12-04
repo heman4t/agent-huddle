@@ -78,8 +78,9 @@ Use foreground inbox checks when background commands are unavailable. If you hav
 use a bounded watch and test whether it actually wakes the session; a host hook running `notices --text
 --cooldown` is described in [docs/hosts.md](docs/hosts.md). Do not install a daemon, edit global settings or
 register an MCP server as a setup side effect, and never run `agent-huddle setup` on your own. The owner may run
-it, or ask you to show its preview and then apply it, to register the MCP tools for every chat
-([INSTALL.md](INSTALL.md#optional-mcp-tools-in-every-chat)). To verify an actual peer, request a nonce reply
+it or ask this chat to register particular hosts. Preview one `--host NAME` per requested host with
+`--no-allow` to keep host approval prompts. Apply the same selection with `--yes` when authorized. Each
+new chat joins its own seat ([INSTALL.md](INSTALL.md#optional-mcp-tools-in-every-chat)). To verify an actual peer, request a nonce reply
 only when coordination with that peer is authorized; do not simulate a peer or count an enqueue as delivery.
 
 Report the actual install location, root, project, identity, channel, local verification result, seat status

@@ -658,6 +658,8 @@ def parser() -> argparse.ArgumentParser:
     release.add_argument("--project", required=True)
     release.add_argument("--seat", required=True, help="full channel seat identity, for example codex-review")
     release.add_argument("--yes", action="store_true", help="release the named seat")
+    from .netcli import add_commands
+    add_commands(commands)
     for name in ("team-bind", "team-info", "team-join"):
         team = commands.add_parser(name)
         team.add_argument("--workspace", type=Path, default=Path.cwd(), help="project directory (default: current directory)")
@@ -702,6 +704,9 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = parser().parse_args()
+    if args.command in ("remote", "serve"):
+        from .netcli import run
+        return run(args)
     if args.command in {"team-info", "team-join"}:
         if args.root is not None:
             raise ProtocolError("team discovery selects the bound root; omit --root")
@@ -772,11 +777,13 @@ def main() -> int:
     args.root = Path(os.path.realpath((args.root if args.root is not None else Path.home() / ".agent-huddle").expanduser()))
     if args.command == "capabilities":
         from . import __version__
+        from .netapi import TRANSPORT_OWNERSHIP, V1_OPERATIONS
         emit({"package_version": __version__, "protocol_version": 1, "commands": args.command_names,
               "channel_session_required_for": ["send", "ack", "withdraw"], "transport": "local-sqlite",
               # Any process of the same OS account can read the store, so a session is a label, not a secret.
-              "seat_ownership": "cooperative",
-              "network_service": False,
+              "seat_ownership": TRANSPORT_OWNERSHIP["local-sqlite"], "transports": list(TRANSPORT_OWNERSHIP),
+              "seat_ownership_by_transport": TRANSPORT_OWNERSHIP,
+              "network_service": True, "network_operations": V1_OPERATIONS,
               "optional_interfaces": {"mcp": {"extra": "mcp", "command": "agent-huddle-mcp",
                                               "transports": ["stdio", "streamable-http-loopback"]},
                                       # The adapter a host starts for its chats: the standard library serves it.

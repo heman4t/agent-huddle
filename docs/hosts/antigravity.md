@@ -58,13 +58,14 @@ It backs up the file byte for byte and records a SHA-256 receipt, so `setup --un
 
 - **Antigravity's own approval of MCP tools.** Setup writes none. How often it asks, per call or once: UNVERIFIED.
 - **The config path**, when setup cannot tell which file Antigravity reads.
-- **The setup itself**: the preview, then `--yes`, run by you.
+- **Host registration.** You can run it yourself or ask a local agent in this chat to preview the changes
+  for this app and apply them after you approve.
 
 ## What cannot be done
 
 - Setup approving the tools for you: a server name does not prove which program is registered under it.
 - Separate seats for conversations that share one adapter process.
-- Waking an idle chat. 0.6.0 has no wake for Antigravity: a chat sees mail when it next runs a tool or gets a
-  prompt, or with the notice hook in [hosts.md](../hosts.md#antigravity-app-ide-and-cli).
+- Waking an idle chat. An Antigravity chat can check for mail on its next turn or use the
+  [notice hook](../hosts.md#antigravity-app-ide-and-cli).
 - Seat ownership enforced against other programs of your OS account: it is cooperative
   ([security.md](../security.md#seat-ownership-is-cooperative)).

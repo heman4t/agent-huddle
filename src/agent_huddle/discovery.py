@@ -1,6 +1,7 @@
 """Local, read-only discovery of an explicitly bound workspace; no global registry."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import errno
 import json
 import os
@@ -34,6 +35,14 @@ _STAGED = ".agent-huddle-"
 
 class Unbound(ProtocolError):
     """discover() found no team descriptor at all, as opposed to one it refused."""
+
+
+class RemoteBinding(ProtocolError):
+    """The nearest workspace marker selects remote pairing; local discovery must stop here."""
+
+    def __init__(self, path: Path):
+        super().__init__(f"workspace has a remote binding at {path}")
+        self.path = path
 
 
 def _mode(path: Path, follow: bool = False) -> int:
@@ -357,6 +366,15 @@ def _resolve(team_file: Path, obj: dict, store: bool = True) -> dict:
             "default_channel": raw_channel, "team_file": str(team_file)}
 
 
+def _check_remote(team_file: Path) -> None:
+    remote = team_file.with_name("remote.json")
+    if _mode(remote):
+        if _mode(team_file):
+            raise ProtocolError(f"workspace has both team.json and remote.json: {team_file.parent}")
+        _file(remote, "remote workspace descriptor")
+        raise RemoteBinding(remote)
+
+
 def _marker(directory: Path) -> Path:
     team_file = directory / _TEAM
     marker = _mode(team_file.parent)
@@ -366,6 +384,7 @@ def _marker(directory: Path) -> Path:
         raise ProtocolError(f"workspace marker directory is not a directory: {team_file.parent}")
     if marker:
         _owned(team_file.parent, "workspace marker directory")
+        _check_remote(team_file)
     return team_file
 
 
@@ -416,10 +435,40 @@ def workspace_root(workspace: Path) -> Path:
         launcher = stat.S_ISDIR(folder) and stat.S_ISREG(_mode(marker.parent / "join.py"))
         if launcher:
             _owned(marker.parent, "workspace marker directory")
-        if _mode(marker) or launcher or git_boundary:
+        if _mode(marker) or _mode(marker.with_name("remote.json")) or launcher or git_boundary:
             directory = candidate
             break
     return directory
+
+
+@contextmanager
+def binding_lock(directory: Path):
+    """Serialize publication of team.json and remote.json without leaving a file in an idle workspace."""
+    directory.mkdir(mode=0o700, exist_ok=True)
+    _owned(_plain(directory), "workspace marker directory")
+    if os.name == "nt":
+        # Exclusive creation grants one publisher entry. Windows removes this name when its sole handle closes,
+        # including on process exit. Never open or remove an existing file under this name.
+        import time
+        lock = directory / ".agent-huddle-binding.lock"
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY, 0o600)
+                break
+            except FileExistsError:
+                if time.monotonic() >= deadline:
+                    raise ProtocolError(f"workspace binding is busy at {lock}; retry when the binder finishes") from None
+                time.sleep(0.02)
+    else:
+        import fcntl
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if os.name != "nt":
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def bind(workspace: Path, root: Path, project: str, default_channel: str | None, aliases: dict[str, str]) -> dict:
@@ -427,6 +476,13 @@ def bind(workspace: Path, root: Path, project: str, default_channel: str | None,
     concurrent binders cannot overwrite it."""
     directory = workspace_root(workspace)
     team_file = directory / _TEAM
+    _check_remote(team_file)
+    if not _mode(team_file) and stat.S_ISREG(_mode(directory / ".git")):
+        # With no marker of its own a linked checkout may already use its main checkout's remote binding.
+        try:
+            discover(workspace, store=False)
+        except Unbound:
+            pass
     actual = _plain(root)
     stored = actual.relative_to(directory).as_posix() if actual.is_relative_to(directory) else str(actual)
     if not Path(stored).is_absolute() and not _portable(stored):
@@ -438,8 +494,12 @@ def bind(workspace: Path, root: Path, project: str, default_channel: str | None,
     payload = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode()
     if len(payload) > _MAX_DESCRIPTOR:
         raise ProtocolError("workspace descriptor exceeds 64 KiB")
-    team_file.parent.mkdir(mode=0o700, exist_ok=True)
-    _owned(_plain(team_file.parent), "workspace marker directory")
+    with binding_lock(team_file.parent):
+        _check_remote(team_file)  # A remote bind may have completed since our preflight.
+        return _publish_binding(team_file, resolved, payload)
+
+
+def _publish_binding(team_file, resolved, payload):
     def existing():
         if _resolve(team_file, _read(team_file)) != resolved:
             raise ProtocolError("a different team binding already exists here; refusing to overwrite it")

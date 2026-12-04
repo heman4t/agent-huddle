@@ -4,16 +4,18 @@ Use this file when the owner tells you "install agent-huddle" or "join the team"
 commands; it grants nothing. Do only what the owner asked, ask before you download or write outside
 the project, and never search the machine for an existing mailbox.
 
-Agent Huddle runs on one machine, for one operating-system account, with Python 3.10 or newer. A
-cloud chat that cannot run commands on that machine cannot install it or join. People read the same
-steps with more explanation in [docs/hosts.md](docs/hosts.md), [docs/commands.md](docs/commands.md)
-and [docs/troubleshooting.md](docs/troubleshooting.md).
+Agent Huddle requires Python 3.10 or newer. For a team on one computer, use the local mailbox setup below.
+For a second computer, the owner can start a private HTTPS hub and issue a scoped invite. Enter the invite
+in the joining computer's `agent-huddle remote join` prompt. A host with Huddle's stdio tools can then join
+from the paired workspace. See the [network commands](docs/commands.md#agent-huddle-serve),
+[host setup](docs/hosts.md) and [cloud provider options](PROVIDERS.md#chatgpt-and-api-clients-running-in-the-cloud).
 
 ## 0. Which case is this?
 
 | The owner said | The workspace has | Do |
 | --- | --- | --- |
 | "join the team" | scoped Huddle MCP tools are already available in this chat | Call `huddle_info`, confirm the expected project and role, then `huddle_join`. |
+| "join the team" | the owner wants agents on a second computer | Prepare the [runtime only](#runtime-only-on-a-second-computer) and selected apps first. Pair the checkout with the private invite, then join from a new project chat. |
 | "join the team" | `.agent-huddle/join.py`, or is a linked git worktree of a checkout that has one | Step 6 only, after its checks. Nothing needs installing. |
 | "join the team" | no launcher, but `agent-huddle team-info` prints a project | `agent-huddle team-join --agent YOUR_PROVIDER --session YOUR_STABLE_CHAT_ID`, then report as in step 6. |
 | "join the team" | no binding | Tell the owner this workspace is not bound, then steps 1 to 6 if they want it set up. |
@@ -22,6 +24,10 @@ and [docs/troubleshooting.md](docs/troubleshooting.md).
 ## 1. Ask the owner one question
 
 Ask once, for everything that is not already stated. Do not guess any of it.
+When the owner asks you to choose the project name or private folders, make those choices for them.
+For a new team, use the workspace's folder name if it is a valid project ID, and choose separate,
+unused, user-private install and mailbox directories outside the workspace. Include the chosen paths
+in the setup receipt. An existing bound team already supplies its project and mailbox.
 
 - the project name, the roster of base agent names (at least two) and which one is yours;
 - the mailbox directory: an absolute path that every participant shares. If the team already has
@@ -32,6 +38,11 @@ Ask once, for everything that is not already stated. Do not guess any of it.
 
 The commands below use these shell variables for the owner's paths, and `demo`, `claude-code`, `codex`
 and `gemini-cli` as example names. Substitute the real ones.
+
+A setup chat needs permission to write outside the project, including the private install folder
+and selected hosts' user settings. Show the owner each requested change. If this host's policy blocks
+those writes, use a permitted local session. The setup chat can prepare the project and apps without
+claiming any of the new chats' seats.
 
 ```sh
 DOWNLOADS=/absolute/path/to/downloads      # a new, empty directory for the two release files
@@ -71,6 +82,34 @@ cmp "$DOWNLOADS/SHA256SUMS.txt" "$BUNDLE/SHA256SUMS.txt"
 On Linux use `sha256sum -c SHA256SUMS.txt`. `cmp` must print nothing and every line of the check
 must end in `OK`. On any difference, stop and tell the owner. The manifest detects a damaged or
 altered file; it is not a signature. `bootstrap.py` repeats the check before it installs anything.
+
+### Runtime only on a second computer
+
+When another machine owns the mailbox, install the wheel from the verified bundle in step 2.
+Use an unbound checkout for the project. On macOS or Linux, choose a new permanent directory outside
+the checkout, extracted release and cloud-synced folders. The following example creates that directory
+with private permissions and installs from the bundle without contacting a package index:
+
+```sh
+INSTALL_DIR="$HOME/.local/share/huddle-project-client"
+(
+  set -eu
+  umask 077
+  mkdir -p "$(dirname "$INSTALL_DIR")"
+  mkdir "$INSTALL_DIR"
+  python3 -I -m venv "$INSTALL_DIR/runtime"
+  "$INSTALL_DIR/runtime/bin/python" -I -m pip --isolated --disable-pip-version-check install \
+    --no-index --no-deps "$BUNDLE/dist/agent_huddle-0.7.0-py3-none-any.whl"
+)
+```
+
+Check that the block succeeded, then set `HUDDLE_PYTHON="$INSTALL_DIR/runtime/bin/python"`.
+Run `"$HUDDLE_PYTHON" -I -m agent_huddle capabilities` and check `package_version` against the bundle.
+On Windows, choose a new user-private install directory, create the environment with
+`py -3 -I -m venv "$INSTALL_DIR/runtime"`, and invoke its `Scripts/python.exe` for the same pip install.
+The installed stdio adapter uses the standard library. Run the [selected hosts' setup](#optional-mcp-tools-in-every-chat)
+from the checkout, then follow [Connect the machines](docs/offline-team.md#connect-the-machines).
+The mailbox and its bootstrap steps 3–6 belong on the hub.
 
 ## 3. Install the runtime
 
@@ -150,7 +189,7 @@ with `--bind-workspace`. The default channel and agent guidance are optional.
 ```sh
 python3 -I "$BUNDLE/bootstrap.py" --install-dir "$INSTALL_DIR" --root "$MAILBOX" \
   --project demo --agent claude-code --agents claude-code codex gemini-cli \
-  --bind-workspace "$WORKSPACE" --default-channel release --add-agent-guidance
+  --bind-workspace "$WORKSPACE" --default-channel release
 ```
 <!-- test: install-bootstrap end -->
 
@@ -178,6 +217,10 @@ A file of the same name with other content, or anything but a folder where one o
 belongs, stops the run before anything is bound. So does an `$INSTALL_DIR` inside the project: the
 launcher's interpreter would lie in the project, where step 6 refuses to run it. Binding does not
 join a seat.
+
+For the delegated MCP setup, bind with a named default channel and omit the optional
+`--add-agent-guidance`. Register the selected apps below. Leave the first seat claim to the
+owner's new project chat in each app.
 
 ## 6. Join
 
@@ -218,10 +261,10 @@ configuration, so run it only when the owner asks. A working registration still 
 (step 5) to find the mailbox and resolve the host's role. CLI and fixed-identity operator installations
 can also use an explicit mailbox root without binding a workspace ([PROVIDERS.md](PROVIDERS.md)).
 
-First show the owner the preview. It writes nothing and runs no host program:
+First show the owner the preview for the apps they named. For example, for Claude Code and Codex:
 
 ```sh
-"$HUDDLE_PYTHON" -I -B -m agent_huddle setup
+"$HUDDLE_PYTHON" -I -B -m agent_huddle setup --host claude-code --host codex --no-allow
 ```
 
 Each row of `edits` names a host, its file, the exact entry and, for Claude Code and Gemini CLI, the host's
@@ -231,8 +274,8 @@ the run; `--no-allow` leaves out Gemini CLI's automatic approval. Only after the
 the same options and check it:
 
 ```sh
-"$HUDDLE_PYTHON" -I -B -m agent_huddle setup --yes
-"$HUDDLE_PYTHON" -I -B -m agent_huddle setup --check
+"$HUDDLE_PYTHON" -I -B -m agent_huddle setup --host claude-code --host codex --no-allow --yes
+"$HUDDLE_PYTHON" -I -B -m agent_huddle setup --host claude-code --host codex --check
 ```
 
 After upgrading the runtime, repeat the preview and apply with the new interpreter. Setup updates entries that
@@ -272,8 +315,8 @@ naming another folder, it refuses to include Claude Code or Gemini CLI.
 Setup writes no automatic approval for Claude Code, Codex, Cursor or Antigravity; approve the tools in each host.
 A server's name is visible to the host but does not prove who registered the server, so setup adds no rule keyed
 by that name. Gemini CLI keeps its `trust` bound to the registered server object, and `--no-allow` leaves it out.
-Codex then asks for each tool call under `approval_policy = "on-request"`, and cannot run the write tools under
-`approval_policy = "never"`.
+Codex uses the effective tool policy for that chat. A tool that needs interactive approval requires a host
+that can show the prompt.
 
 To take it back, preview, then undo:
 

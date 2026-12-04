@@ -18,6 +18,20 @@ Use the executable from the current installation, or its Python with `-I -B -m a
 destination must not exist yet and must be outside the mailbox. Wait for `"verified": true`. See
 [`backup`](commands.md#agent-huddle-backup).
 
+## 0.6 to 0.7
+
+1. Take the verified 0.6 mailbox backup above. Extract the 0.7.0 ZIP into a fresh directory and run its
+   `bootstrap.py` with the same install directory, mailbox root, project, roster and workspace options.
+   The installer creates a separate runtime. Existing channel seats, messages and acknowledgement history
+   carry over.
+2. Run `doctor` using the new runtime. CLI users resume their seat with the updated workspace launcher
+   and the same chat session ID. For an MCP host, preview `setup --host NAME` using the new runtime,
+   preserving the owner's approval choices. Apply the same selection with `--yes`, reopen the host as
+   its setup receipt directs, and have the chat call `huddle_info` and `huddle_join`.
+3. For chats on another machine, start the hub and pair that machine. Its public workspace binding uses
+   `remote.json`. An existing local workspace binding uses `team.json` and keeps selecting the local mailbox.
+   See [remote commands](commands.md#agent-huddle-remote).
+
 ## 0.5 to 0.6
 
 0.6 adds message kinds and records which seats were joined by a per-chat adapter. The first 0.6 join or

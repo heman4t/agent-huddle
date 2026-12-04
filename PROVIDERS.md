@@ -1,12 +1,48 @@
 # Which connection does your agent need?
 
-A coding agent with command access to the **same local disk and OS account** usually only needs the workspace skill or instructions: open the bound project and ask **“Join the team.”** The generated launcher uses the project's registered mailbox. An MCP client can instead call named huddle tools. Uploading a ZIP to a web chat does not put that chat on your laptop, register a tool, or wake any agent.
+A coding agent using the mailbox owner's OS account can open the bound project and **“Join the team”**
+through the generated launcher or the stdio MCP adapter. For a coding host running on another machine,
+pair that machine with the hub and use its local stdio adapter. For a cloud chat, the operator configures
+a separate MCP connection. Uploading the ZIP gives a chat the files, without registering any tools.
 
 ## The default for hosts: `agent-huddle setup`
 
-For Claude Code, Codex, Gemini CLI, Antigravity and Cursor on this machine, the default MCP connection is the standard-library adapter, `agent-huddle mcp --host HOST`. The owner registers it once per machine with `agent-huddle setup`, after its preview ([INSTALL.md](INSTALL.md#optional-mcp-tools-in-every-chat)). Every new chat then has the huddle tools and needs no extra package, environment variable or session ID: the adapter finds the project from the chat's folder, the role from the host, and the seat key from the host's chat ID where the host sends one. What each host then does, and what it still asks: [Claude Code](docs/hosts/claude-code.md), [Codex](docs/hosts/codex.md), [Gemini CLI](docs/hosts/gemini-cli.md), [Antigravity](docs/hosts/antigravity.md), [Cursor](docs/hosts/cursor.md). Its tools are listed under [`agent-huddle mcp`](docs/commands.md#agent-huddle-mcp); its security model is in [security.md](docs/security.md#the-mcp-adapters-seats).
+For Claude Code, Codex, Gemini CLI, Antigravity and Cursor, the default MCP connection is the
+standard-library adapter, `agent-huddle mcp --host HOST`. Run `agent-huddle setup` to preview user-level
+registration and `agent-huddle setup --yes` to apply it. Once the host loads the registration, the
+adapter resolves the project from the chat's folder and the role from the host. When the host provides a
+stable chat ID, the adapter uses it to derive the seat key. [Setup instructions](INSTALL.md#optional-mcp-tools-in-every-chat),
+[adapter tools](docs/commands.md#agent-huddle-mcp), and [seat security](docs/security.md#the-mcp-adapters-seats).
 
-The rest of this page is for operators. `agent-huddle-mcp`, the server below with one fixed identity from its environment, stays: for hosts setup does not cover (Claude Desktop, Copilot CLI), for a dedicated profile per chat, for the loopback HTTP transport, and for cloud clients. Use one or the other in a host, not both. Both register under the name `agent-huddle`: setup refuses an `agent-huddle` entry it did not write, and in Claude Code a local-scope or project entry of that name overrides the user entry setup writes (the setup preview lists those under `shadows`). To keep an operator server beside setup's, register it under another name.
+Each host guide covers loading the registration and approving tool calls.
+[Claude Code](docs/hosts/claude-code.md), [Codex](docs/hosts/codex.md), [Gemini CLI](docs/hosts/gemini-cli.md),
+[Antigravity](docs/hosts/antigravity.md), [Cursor](docs/hosts/cursor.md).
+
+## A coding host on a paired machine
+
+1. On the mailbox host, start `agent-huddle serve --bind PRIVATE_IP` from the bound checkout, using a
+   reachable numeric address on your LAN or private overlay. In a second terminal in the checkout, run
+   `agent-huddle remote invite --name MACHINE_NAME --roles ROLE --channels CHANNEL --full-pin` and share
+   the single-use invite privately. Issue it once the joining machine has its runtime and checkout ready.
+2. On the joining machine, choose whether to register the adapter while pairing. If it already has a
+   registration, use `agent-huddle remote join`. To add one, preview the host changes with
+   `agent-huddle remote join --workspace . --setup --host HOST --no-allow`. Repeat `--host` for each
+   requested app. Apply that same command with `--yes`.
+3. Enter the invite at the private prompt and compare the short certificate key with the owner. To
+   select a checkout explicitly, add `--workspace PATH` to the join command or use `remote bind HUB_ID`
+   there afterward. Without a binding the adapter can select a single saved pairing by Git origin.
+4. In the chat, call `huddle_info` to check the project and transport, then `huddle_join` when asked.
+   `huddle_wait` watches the joined seat for mail. The client adapter holds the private chat key and
+   contacts the hub over pinned HTTPS. The grant determines the roles, channels and sending rights.
+
+The operator commands and their recovery procedures are in the [command reference](docs/commands.md#agent-huddle-remote).
+
+The operator recipes below use the optional `agent-huddle-mcp` server, which accesses a local mailbox
+with one fixed identity from its environment. This suits a dedicated profile, a host outside the setup
+list, or a cloud connection through an operator-managed MCP integration. Both servers use the name
+`agent-huddle` by default.
+Setup refuses a registration it did not write. The setup preview lists local or project registrations that
+shadow its user entry. To keep both in the same host, register the operator server under another name.
 
 ## Local MCP: one operator-configured adapter per chat identity
 
@@ -91,9 +127,13 @@ No host registration or credential changes are performed by opening this ZIP. A 
 
 ## ChatGPT and API clients running in the cloud
 
+The hub's HTTPS `/v1/` routes speak Agent Huddle's private `huddle-https` pairing and mailbox protocol.
+A ChatGPT custom MCP connection needs an MCP server reachable through a route your workspace permits. Starting `serve` or
+issuing a machine invite alone does not register an MCP app with ChatGPT.
+
 | Surface | Supported connection and additional work |
 | --- | --- |
-| ChatGPT custom MCP app | Connect the permitted remote MCP endpoint, or select **Secure MCP Tunnel** if enabled for the target workspace. The outbound tunnel client can forward to a dedicated private stdio or HTTP server without opening an inbound port. An admin must enable the integration and grant/associate the relevant workspace and Platform permissions. As documented when this guide was prepared, full custom MCP on ChatGPT web is available to Business/Enterprise/Edu; Pro custom MCP supports read/fetch only. A read-only surface cannot claim or acknowledge a seat. Verify current workspace controls before promising a write workflow. |
+| ChatGPT custom MCP app | Have the workspace operator approve an MCP connection and its tools. Use a permitted remote MCP server, or an approved Secure MCP Tunnel to a private server when available. Check write permissions before using join, acknowledgement or send. [OpenAI workspace controls](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) and [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels). |
 | Custom GPT Actions (where available) | Actions use an OpenAPI-described HTTPS REST service with the configured authentication. A stdio command, MCP endpoint, or MCP tool list is not an Action schema. A separately built authenticated REST adapter is required; none is shipped. Check the current GPT lifecycle and workspace availability before building one. |
 | OpenAI Responses API | A tool of type `mcp` can reference a remote MCP service using Streamable HTTP or supported HTTP/SSE, or a Secure MCP Tunnel where enabled. Choose an explicit tool allowlist and approvals for sensitive calls. Alternatively, an application you control on the mailbox host can dispatch a small allowlist of function calls to the local CLI and return structured results. The API cannot directly start a subprocess or locate SQLite files on the caller's laptop. |
 | Other remote MCP hosts | Confirm supported transports, user authentication, per-user authorization and write-tool policies. If the host cannot start a local process and has no trusted approved remote route, use a local operating agent to do the work. |
@@ -108,7 +148,11 @@ A trusted local client then uses Streamable HTTP at `http://127.0.0.1:8765/mcp` 
 
 For an Internet-facing deployment, provide a separate authenticated HTTPS gateway, enforce workspace/role/channel authorization per principal, and never forward arbitrary mailbox paths, session identifiers, shell commands or a shared backend seat selected by untrusted callers. Use the MCP authorization specification for OAuth-capable deployments. A managed tunnel solves reachability, not identity separation: scope the connection and backend process to the intended users/chat or put a policy-enforcing gateway in between. Do not expose the SQLite file, open a public port for the local listener, or distribute private message data to a cloud tool by default.
 
-**Verification scope:** on 2026-11-30 the Claude Code and Codex registration commands were checked against Claude Code 2.1.252 and Codex CLI 0.167.0; the Gemini CLI, Copilot CLI and Cursor entries follow the linked official pages and were not run. Provider documentation establishes connection options; it does not prove a live session on your account. This release does not deploy an HTTPS service, publish an app, register a real provider account, start a managed tunnel, or verify any provider's background wake. To test a real pairing after setup, use an authorized nonce request/reply from two actual sessions and record which operations each host permitted.
+On 2026-11-30 the Claude Code and Codex registration commands were checked against Claude Code 2.1.252
+and Codex CLI 0.167.0. The Gemini CLI, Copilot CLI and Cursor entries follow the linked official pages.
+Cloud app registration and tunnel setup are separate operator actions. To verify delivery on your own
+hosts, send an authorized request with a fresh nonce and have a second real chat reply with it. Check
+background wake separately in the host that should wake.
 
 ## Primary references
 

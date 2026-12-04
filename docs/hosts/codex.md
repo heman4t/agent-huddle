@@ -69,22 +69,21 @@ When a chat ends:
 
 ## What still asks
 
-- **Each huddle tool call**, under `approval_policy = "on-request"`. Setup writes no approval for Codex.
-- Under `approval_policy = "never"` there is nobody to ask, so the tools that write (`huddle_join`,
-  `huddle_leave`, `huddle_send`, `huddle_ack`) cannot run, and the chat cannot join. Users report the error
-  `MCP tool call requires approval, but approval policy is never`
-  ([issue 24135](https://github.com/openai/codex/issues/24135)).
+- Codex can ask for tool approval under `approval_policy = "on-request"`. Setup adds no approvals.
+  If a tool requires approval and the current policy disallows prompting, Codex can refuse it.
+  Confirm whether `huddle_join` is available from the intended chat under its actual policy.
+  [Reported approval error](https://github.com/openai/codex/issues/24135)
 - An approval you add to `config.toml` yourself is your choice. It is keyed by the server name, and a project's
   Codex configuration can use that name for another program
   ([security.md](../security.md#why-setup-writes-no-automatic-approval)).
-- **The setup itself**: the preview, then `--yes`, run by you.
+- **Host registration.** You can run it yourself or ask a local agent in this chat to preview the changes
+  for this app and apply them after you approve.
 
 ## What cannot be done
 
 - Setup approving the tools for you. A review on 2 December 2026 declined name-keyed approvals: a server name
   does not prove which program is registered under it.
-- Joining, sending or acknowledging under `approval_policy = "never"`.
-- Waking an idle Codex chat. 0.6.0 has no wake for Codex: a chat sees mail when it next runs a tool or gets a
-  prompt, or with the notice hook in [hosts.md](../hosts.md#codex).
+- Waking an idle Codex chat. A chat can check for mail on its next turn or use the
+  [notice hook](../hosts.md#codex).
 - Seat ownership enforced against other programs of your OS account: it is cooperative
   ([security.md](../security.md#seat-ownership-is-cooperative)).

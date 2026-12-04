@@ -5,8 +5,7 @@ from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
-
-_SIDECARS = ("mailbox.sqlite3-shm", "mailbox.sqlite3-wal")
+import stat
 
 # Positional reads/inserts in protocol 1 depend on column order as well as names.
 _FIELDS = {
@@ -99,16 +98,102 @@ def _schema(db: sqlite3.Connection, *, previous: bool = False) -> bool:
     return earlier
 
 
-def _sidecars(root: Path) -> set[str]:
+def _sidecars(root: Path, name: str = "mailbox.sqlite3") -> set[str]:
     """WAL sidecar files present now. SQLite creates them for a WAL store even on a read-only open."""
-    present = {name for name in _SIDECARS if (root / name).exists()}
-    with (root / "mailbox.sqlite3").open("rb") as stream:
+    names = (name + "-shm", name + "-wal")
+    present = {sidecar for sidecar in names if (root / sidecar).exists()}
+    with (root / name).open("rb") as stream:
         wal = stream.read(20)[18:20] == b"\x02\x02"  # page-1 file format write/read versions; 2 is WAL
-    if wal and len(present) < len(_SIDECARS) and not os.access(root, os.W_OK):
-        raise ValueError("mailbox is in WAL mode: SQLite must create its mailbox.sqlite3-wal and "
-                         "mailbox.sqlite3-shm sidecar files beside the database even for a read-only "
-                         "check, but the directory is not writable")
+    if wal and len(present) < len(names) and not os.access(root, os.W_OK):
+        raise ValueError(f"{name} is in WAL mode: SQLite must create its {name}-wal and {name}-shm sidecar files "
+                         "beside the database even for a read-only check, but the directory is not writable")
     return present
+
+
+def _grant_schema(db: sqlite3.Connection, version: int) -> None:
+    """Check the tables used by a v1/v2 grant store without reading a secret hash or invite."""
+    from .grants import MACHINE_ID
+
+    expiry = (("grant_expires_at", "REAL"),) if version == 2 else ()
+    tables = {
+        "hub": (("singleton", "INTEGER"), ("hub_id", "TEXT")),
+        "invites": (("invite_key", "BLOB"), ("expires", "REAL"), ("name", "TEXT"),
+                    ("grant_json", "TEXT"), ("from_cidr", "TEXT")) + expiry,
+        "machines": (("machine_id", "TEXT"), ("name", "TEXT"), ("project", "TEXT"),
+                     ("secret_hash", "BLOB"), ("grant_json", "TEXT"), ("from_cidr", "TEXT")) + expiry,
+    }
+    nullable = {"singleton", "from_cidr", "grant_expires_at"}
+    for table, layout in tables.items():
+        if db.execute("SELECT type FROM sqlite_master WHERE name=?", (table,)).fetchone() != ("table",):
+            raise ValueError("invalid grant table")
+        columns = db.execute('SELECT name,upper(type),pk,"notnull" FROM pragma_table_info(?) ORDER BY cid',
+                             (table,)).fetchall()
+        expected = [(name, typ, i == 0, name not in nullable) for i, (name, typ) in enumerate(layout)]
+        if columns != expected:
+            raise ValueError("invalid grant table")
+    row = db.execute("SELECT hub_id FROM hub WHERE singleton=1").fetchone()
+    if row is None or not isinstance(row[0], str) or not MACHINE_ID.fullmatch(row[0]):
+        raise ValueError("invalid hub identity record")
+
+
+def _network(root: Path) -> dict | None:
+    hub, path = root / "hub", root / "network.sqlite3"
+    try:
+        info = hub.lstat()
+    except FileNotFoundError:
+        info = None
+    if info and (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("expected a private hub directory")
+    identity_files = (hub / "cert.pem", hub / "key.pem")
+    if (not any(os.path.lexists(root / (path.name + suffix)) for suffix in ("", "-wal", "-shm", "-journal"))
+            and not (info and stat.S_ISDIR(info.st_mode)
+                     and any(os.path.lexists(p) for p in (*identity_files, hub / "listen.json")))):
+        return None  # A service receipt or an empty directory can exist before the first serve.
+    if not os.path.lexists(path):
+        raise ValueError("network state is incomplete: missing pairing database")
+    from . import pairing, tlspin
+    from .grants import PairingStore, _private
+    from .netcli import _saved_endpoint
+    from .netrotate import _state
+
+    store = PairingStore(path)
+    try:
+        store._files(path)  # Check the private database, its directory and any SQLite sidecars before opening it.
+        _private(hub, directory=True)
+        for p in (hub / "service.json", hub / "serve.lock", hub / "listen.json"):
+            if os.path.lexists(p):
+                _private(p)
+    except (OSError, ValueError):
+        raise ValueError("expected a private network database, hub directory and hub files") from None
+    sidecars = _sidecars(root, path.name)
+    try:
+        with store._connection(read_only=True, operator=True) as db:
+            version, = db.execute("PRAGMA user_version").fetchone()
+            _grant_schema(db, version)
+            if db.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
+                raise ValueError("integrity check failed")
+            rotation = _state(db)
+    except (OSError, ValueError, sqlite3.Error):
+        raise ValueError("network pairing database failed its schema or integrity checks") from None
+    if rotation is not None and rotation[0] is not None:
+        raise ValueError("certificate rotation is incomplete. Run serve --rotate-cert --yes to finish.")
+    try:
+        for p in identity_files:
+            _private(p)
+        tlspin.server_context(*identity_files)  # Loads the chain and checks the key, without opening a socket.
+        pin = pairing.fingerprint(tlspin.load_certificate(identity_files[0])).hex()
+    except (OSError, ValueError):
+        raise ValueError("network TLS identity requires a matching private certificate and key") from None
+    if rotation is not None and pin != rotation[1]:
+        raise ValueError("network TLS identity differs from the saved hub fingerprint")
+    try:
+        endpoint = pairing.format_address(*_saved_endpoint(hub))
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("invalid saved network listener settings") from None
+    return {"schema_version": version, "configured_endpoint": endpoint,
+            "sidecars_created": sorted(_sidecars(root, path.name) - sidecars),
+            "checks": {"grant_schema": "ok", "quick_check": "ok", "tls_identity": "ok",
+                       "listener": "ok", "rotation": "ok", "private_files": "ok"}}
 
 
 def doctor(root: Path) -> dict:
@@ -136,10 +221,14 @@ def doctor(root: Path) -> dict:
         if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise ValueError("mailbox has foreign key violations")
         journal_mode = db.execute("PRAGMA journal_mode").fetchone()[0]
-    return {
+    result = {
         "ready": True, "read_only": True, "project_count": len(routes),
         "sqlite_version": sqlite3.sqlite_version, "journal_mode": journal_mode,
         "sidecars_created": sorted(_sidecars(root) - sidecars),
         "checks": {"configuration": "ok", "channel_schema": "ok",
                    "quick_check": "ok", "foreign_key_check": "ok"},
     }
+    network = _network(root)
+    if network is not None:
+        result["network"] = network
+    return result

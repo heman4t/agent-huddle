@@ -28,7 +28,7 @@ mailbox. For another project, use the `command_prefix` from that project's join 
 <!-- test: tutorial start -->
 ```sh
 huddle() {
-  python3 -I ~/Downloads/agent-huddle-0.6.0/huddle.py --root "$HOME/.local/share/agent-huddle-demo/mailbox" "$@"
+  python3 -I ~/Downloads/agent-huddle-0.7.0/huddle.py --root "$HOME/.local/share/agent-huddle-demo/mailbox" "$@"
 }
 cd ~/code/demo
 ```
@@ -133,7 +133,7 @@ cat > .agents/huddle/brief.json <<'EOF'
   "roles": {"claude": "Writes the change.", "codex": "Reviews it."}
 }
 EOF
-python3 -I ~/Downloads/agent-huddle-0.6.0/huddle.py team-info
+python3 -I ~/Downloads/agent-huddle-0.7.0/huddle.py team-info
 ```
 <!-- test: tutorial end -->
 

@@ -50,6 +50,15 @@ def _role(registration: dict, agents, agent: str) -> str:
     return role
 
 
+def _check_join(agents, role, session, channel):
+    if role not in agents:
+        raise ProtocolError("unknown base agent for project")
+    if not isinstance(session, str) or not SESSION.fullmatch(session):
+        raise ProtocolError("a stable session identifier is required")
+    if channel is not None:
+        channel_seats(agents, channel)
+
+
 def _candidates(found: dict, matched: list[str], seats: list[dict]) -> list[dict]:
     """The brief's channel directory for a caller who has to choose. The tool never picks by purpose."""
     if found["status"] != "present" or not found["channels"]:
@@ -107,10 +116,7 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
     routes = load_configuration(root)
     agents = roster(routes, project)
     role = _role(registration, agents, agent)
-    if not isinstance(session, str) or not SESSION.fullmatch(session):
-        raise ProtocolError("a stable session identifier is required")
-    if channel is not None:
-        channel_seats(agents, channel)
+    _check_join(agents, role, session, channel)  # Preserve local validation before opening or upgrading the store.
     # Reference data only: a missing or refused brief is reported in the receipt and never blocks the join.
     directory = brief_directory(registration)
     found = foundation(directory, agents, allowed_channels)
@@ -122,7 +128,26 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
         upgrade(db)
-        store = _JoiningStore(db, routes)
+        result = claim_channel(db, routes=routes, project=project, role=role, session=session, channel=channel,
+                               allowed_channels=allowed_channels, default_channel=registration["default_channel"],
+                               best=best, found=found, lease_claim=lease_claim, reclaimable=reclaimable,
+                               on_rollback=on_rollback)
+        return {**result, "root": str(root), "session": session}
+
+
+def claim_channel(db, *, routes, project, role, session, channel, allowed_channels, default_channel, best, found,
+                  lease_claim=None, reclaimable=None, on_rollback=None) -> dict:
+    """Choose and claim a seat in the caller's open write transaction; the caller commits or rolls it back.
+
+    role is the resolved base role. found is the grant-filtered foundation, and best contains the most-specific
+    (channel, matching pattern) pairs in order. A caller without a brief passes {"status": "absent"} and [].
+    A lease_claim that acquires a non-database resource must register its cleanup with the caller's on_rollback.
+    The result omits the local mailbox root and private session.
+    """
+    store = _JoiningStore(db, routes)
+    with store.transaction():
+        agents = roster(routes, project)
+        _check_join(agents, role, session, channel)
 
         def listed() -> list[dict]:
             """This role's live seats; a held one that reclaimable passes counts as vacant for this join."""
@@ -150,8 +175,8 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
             raise ChannelChoice("several equally specific brief routes cover this location: " + json.dumps(tied)
                                 + "; select --channel explicitly",
                                 [row for row in _candidates(found, tied, seats) if row["channel"] in tied])
-        elif registration["default_channel"] is not None:
-            name, selection = registration["default_channel"], "default"
+        elif default_channel is not None:
+            name, selection = default_channel, "default"
         else:
             seats = [r for r in listed() if allowed_channels is None or r["channel"] in allowed_channels]
             choices = [r["channel"] for r in seats if not r["held"]]
@@ -178,8 +203,7 @@ def team_join_registration(registration: dict, agent: str, session: str, channel
         taken = {row[0] for row in db.execute("SELECT identity FROM seats WHERE project=?", (project,))}
         return {"status": "already_joined" if held is not None else "joined", "selection": selection,
                 "route_path": route_path, "identity": identity, "agent": role, "channel": name, "project": project,
-                "root": str(root), "session": session, "identity_claimed": True, "peer_connection_verified": False,
-                "foundation": seated(found, agents, taken)}
+                "identity_claimed": True, "peer_connection_verified": False, "foundation": seated(found, agents, taken)}
 
 
 def team_leave_registration(registration: dict, agent: str, session: str, channel: str, *,

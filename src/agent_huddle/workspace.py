@@ -7,10 +7,9 @@ The host's own signals come first, in this order, and the first usable one decid
 4. "cwd": the adapter's working directory.
 A signal is usable when it is an absolute path to an existing directory that is neither the home folder nor a
 filesystem root. Only when no host signal is usable does a path the model supplies count ("model"), and only when it
-is absolute and inside a bound checkout. The place then resolves to a project: its team binding (discover(), also
-through a linked worktree), or else, when a pairing lookup is given, the project paired with its git origin. A place
-with neither is an error; there is no fallback to a lone paired project. A WorkspacePin keeps the first project it
-resolves and refuses any other for the rest of the chat.
+is absolute and inside a bound checkout. A local or remote marker takes precedence, including one inherited
+from a linked worktree's main checkout. For an unbound host-supplied checkout, a single saved pairing that
+grants its git origin can select the project. A WorkspacePin keeps the first local mailbox or hub and project.
 
 The origin is read from the repository's common config, through a linked worktree's commondir, without running git.
 """
@@ -25,7 +24,8 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from .channels import ProtocolError
-from .discovery import _HEADER, _MAX_CONFIG, Unbound, _owned, _scope, discover, linked_worktree
+from .discovery import _HEADER, _MAX_CONFIG, RemoteBinding, Unbound, _owned, _scope, discover, linked_worktree
+from .foundation import brief_directory
 
 _SCP = re.compile(r"(?:[^@/:]+@)?([^/:]+):(.*)\Z")  # git@host:team/repo.git
 _KEY = re.compile(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(?:=[ \t]*(.*))?\Z")
@@ -123,15 +123,17 @@ def _origin_url(config: Path) -> str | None:
     return None
 
 
+def _checkout(location: Path) -> Path | None:
+    return next((directory for directory, boundary in _scope(location) if boundary), None)
+
+
 def git_origin(location: Path) -> str | None:
     """The normalized origin of the checkout holding location; None outside a checkout or without an origin.
 
     A linked worktree reads its main repository's config through commondir, so every worktree of one repository
     has the same origin. git is never run."""
-    for directory, boundary in _scope(Path(location)):
-        if boundary:
-            break
-    else:
+    directory = _checkout(Path(location))
+    if directory is None:
         return None
     linked = linked_worktree(directory)
     url = _origin_url((linked[2] if linked is not None else directory / ".git") / "config")
@@ -167,6 +169,7 @@ class WorkspacePin:
             self._home = os.stat(Path.home() if home is None else home)
         except OSError:  # no home folder, so none to skip
             self._home = None
+        self._pairing_home = home
         self._paired = paired_lookup
         self._pin: tuple | None = None
 
@@ -187,17 +190,40 @@ class WorkspacePin:
             return None
         return Path(text)
 
-    def _locate(self, place: Path) -> tuple[str, dict | None, str]:
-        """("team", registration, project) or ("paired", None, project); raises when place has neither."""
+    def _locate(self, place: Path, *, allow_origin: bool) -> dict:
         try:
             registration = discover(place)
+        except RemoteBinding as marker:
+            from .clientconf import paired_marker_project
+            hub, project = paired_marker_project(marker.path, home=self._pairing_home)
+            # Walk only this checkout. If its Git boundary comes first, discovery inherited the main marker.
+            for directory, boundary in _scope(place):
+                if directory.samefile(marker.path.parent.parent):
+                    break
+                if boundary:
+                    directory = brief_directory({"team_file": marker.path, "via_worktree": directory})
+                    break
+            else:
+                raise ProtocolError("remote workspace binding changed during discovery")
         except Unbound:
-            origin = git_origin(place) if self._paired is not None else None
-            project = self._paired(origin) if origin is not None else None
-            if project is None:
+            directory = _checkout(place) if allow_origin else None
+            if directory is None:
                 raise
-            return "paired", None, project
-        return "team", registration, registration["project"]
+            if self._paired is not None:
+                origin = git_origin(directory)
+                project = self._paired(origin) if origin is not None else None
+                if project is None:
+                    raise
+                return {"binding": "paired", "registration": None, "project": project}
+            from .clientconf import pairing_for_checkout
+            paired = pairing_for_checkout(directory, home=self._pairing_home)
+            if paired is None:
+                raise
+            hub, project = paired
+        else:
+            return {"binding": "team", "registration": registration, "project": registration["project"]}
+        return {"binding": "paired", "registration": None, "project": project, "remote_hub_id": hub,
+                "brief_directory": str(directory)}
 
     def resolve(self, *, roots: Iterable[str] = (), claude_project_dir: str | None = None,
                 cursor_workspace: str | None = None, cwd: Path | str | None = None,
@@ -218,14 +244,19 @@ class WorkspacePin:
             if not place.is_absolute() or not os.path.isdir(place):
                 raise ProtocolError(f"workspace must be the absolute path of an existing directory: {workspace}")
         try:
-            binding, registration, project = self._locate(place)
+            located = self._locate(place, allow_origin=source != "model")
         except Unbound as error:
             raise ProtocolError(f"{place} (from {source}): {error}") from None
-        pin = (binding, None if registration is None else registration["root"], project)
+        except ProtocolError:
+            raise
+        except ValueError as error:
+            raise ProtocolError(str(error)) from None
+        registration = located["registration"]
+        pin = (located["project"], located["binding"], located.get("remote_hub_id"),
+               None if registration is None else registration["root"])
         if self._pin is None:
             self._pin = pin
-        elif pin[0::2] != self._pin[0::2] or not _same_folder(pin[1], self._pin[1]):
-            raise ProtocolError(f"this chat stays with its first project, {self._pin[2]}; {place} (from {source}) "
+        elif pin[:3] != self._pin[:3] or not _same_folder(pin[3], self._pin[3]):
+            raise ProtocolError(f"this chat stays with its first project, {self._pin[0]}; {place} (from {source}) "
                                 "belongs to another project or mailbox. Start a new chat to work there")
-        return {"workspace": os.path.realpath(place), "workspace_source": source, "project": project,
-                "binding": binding, "registration": registration}
+        return {"workspace": os.path.realpath(place), "workspace_source": source, **located}

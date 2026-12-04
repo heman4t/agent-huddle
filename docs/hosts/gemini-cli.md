@@ -65,14 +65,15 @@ only if it equals the preview. It backs up the file byte for byte and records a 
   server.
 - **Folder trust, once per folder**, when Gemini CLI's folder trust is on: in a folder you have not trusted it
   starts no MCP servers, so the huddle tools are missing there.
-- **The setup itself**: the preview, then `--yes`, run by you.
+- **Host registration.** You can run it yourself or ask a local agent in this chat to preview the changes
+  for this app and apply them after you approve.
 
 ## What cannot be done
 
 - Keeping a seat for a chat across a restart: no chat ID reaches the adapter, so a restarted chat gets the
   seat back only as the next chat of its role, once the old process has ended.
 - Skipping folder trust: setup does not write Gemini CLI's trusted folders.
-- Waking an idle chat. 0.6.0 has no wake for Gemini CLI: a chat sees mail when it next runs a tool or gets a
-  prompt, or with the notice hook in [hosts.md](../hosts.md#gemini-cli).
+- Waking an idle chat. A Gemini CLI chat can check for mail on its next turn or use the
+  [notice hook](../hosts.md#gemini-cli).
 - Seat ownership enforced against other programs of your OS account: it is cooperative
   ([security.md](../security.md#seat-ownership-is-cooperative)).

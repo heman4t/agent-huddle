@@ -108,6 +108,10 @@ class SetupCommandTests(unittest.TestCase):
         plan, _ = self.report()
         done, _ = self.report("--yes")
         self.assertEqual((done["operation"], done["applied"], done["ok"]), ("apply", True, True))
+        self.assertNotIn("activation", plan)
+        self.assertEqual(set(done["activation"]), {"claude-code", "cursor"})
+        self.assertIn("new Claude Code session", done["activation"]["claude-code"])
+        self.assertIn("Restart Cursor", done["activation"]["cursor"])
         self.assertCountEqual(done["result"]["applied"], [str(self.home / ".claude.json"), str(cursor),
                                                          str(self.config / "agent-huddle" / "machine.key")])
         entries = {edit["host"]: edit for edit in plan["edits"]}
@@ -191,6 +195,17 @@ class SetupCommandTests(unittest.TestCase):
         self.assertEqual((report["operation"], report["ok"], report["unconfigured"]), ("plan", False, ["gemini-cli"]))
         self.assertIn("gemini-cli", json.loads(run.stderr)["error"])
         self.assertEqual(self.snapshot(), before)
+
+    def test_an_old_receipt_does_not_activate_an_ambiguous_host(self):
+        for folder in ("config", "antigravity"):
+            config = self.home / ".gemini" / folder / "mcp_config.json"
+            config.parent.mkdir(parents=True)
+            config.write_text("{}")
+            if folder == "config":
+                self.report("--host", "antigravity", "--yes")
+        result, _ = self.report("--host", "antigravity", "--host", "codex", "--yes", code=2)
+        self.assertEqual(result["unconfigured"], ["antigravity"])
+        self.assertEqual(set(result["activation"]), {"codex"})
 
     def test_refusals_print_hostconfigs_message_and_write_nothing(self):
         before = self.snapshot()

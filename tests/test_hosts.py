@@ -1827,7 +1827,7 @@ class HostsTests(unittest.TestCase):
         for name, text in texts.items():
             text = " ".join(text.split())
             for needed in ("register an MCP server", "never run `agent-huddle setup` on your own",
-                           "The owner may run it"):
+                           "The owner may run it", "--host", "--no-allow", "same selection"):
                 with self.subTest(text=name, needed=needed):
                     self.assertIn(needed, text)
 

@@ -81,6 +81,75 @@ class WorkspaceSelectionTests(WorkspaceFixtures):
     def pin(self, **kwargs):
         return importlib.import_module("agent_huddle.workspace").WorkspacePin(home=self.home, **kwargs)
 
+    def save_pairing(self, hub_id, *, checkout=None, origins=()):
+        from agent_huddle import clientconf, tlspin
+        from agent_huddle.remote import PairedRemote
+        machine = "c" * 32
+        reply = dict(hub_id=hub_id, machine_id=machine, credential="ah1_" + machine + "_" + "d" * 64,
+                     project="alpha", roles=["codex"], channels=None, default_channel=None, aliases={},
+                     repo_ids=list(origins), send_allowed=True, addresses=["hub.example:8770"], server_proof="e" * 64)
+        return clientconf.save_pairing(PairedRemote(reply, tlspin.certificate(bytes(range(32)))),
+                                       home=self.home, workspace=checkout)
+
+    def test_remote_marker_uses_linked_checkouts_copy_of_a_nested_bound_directory(self):
+        main = self.base / "main"
+        nested = main / "component"
+        nested.mkdir(parents=True)
+        hub = "a" * 32
+        self.save_pairing(hub, checkout=nested)
+        self.checkout("main")
+        lane = self.linked(main)
+        place = lane / "component" / "src"
+        place.mkdir(parents=True)
+        with patch("socket.create_connection", side_effect=AssertionError("discovery connected to a hub")):
+            result = self.pin().resolve(roots=[place.as_uri()], cwd=main)
+        self.assertEqual(result, {"project": "alpha", "workspace": str(place), "workspace_source": "roots",
+                                  "binding": "paired", "registration": None, "remote_hub_id": hub,
+                                  "brief_directory": str(lane / "component")})
+
+    def test_remote_markers_pin_the_hub_and_project_and_refuse_broken_bindings(self):
+        first, second, local = self.checkout("first"), self.checkout("second"), self.local("alpha")
+        one, two = "a" * 32, "b" * 32
+        saved = self.save_pairing(one, checkout=first)
+        self.save_pairing(two, checkout=second)
+        pin = self.pin()
+        self.assertEqual(pin.resolve(cwd=first)["remote_hub_id"], one)
+        explicit = pin.resolve(cwd=self.home, workspace=str(first))
+        self.assertEqual((explicit["workspace_source"], explicit["remote_hub_id"]), ("model", one))
+        for other in (local, second):
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, "another project or mailbox"):
+                pin.resolve(cwd=other)
+        marker = Path(saved["binding"])
+        public = json.loads(marker.read_bytes())
+        marker.write_text(json.dumps({**public, "project": "other"}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "project"):
+            self.pin().resolve(cwd=first, workspace=str(second))
+        marker.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            self.pin().resolve(cwd=first)
+        marker.write_text(json.dumps({**public, "hub_id": "f" * 32}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "no saved pairing"):
+            self.pin().resolve(cwd=first)
+
+    def test_granted_origin_selects_one_hub_for_host_workspaces_and_refuses_ambiguity(self):
+        main = self.checkout("main", "git@GIT.example.invalid:Team/Project.git")
+        origin = "git.example.invalid/Team/Project"
+        lane = self.linked(main)
+        one, two = "a" * 32, "b" * 32
+        self.save_pairing(one, origins=[origin])
+        pin = self.pin()
+        result = pin.resolve(cursor_workspace=str(lane / "src"))
+        self.assertEqual((result["remote_hub_id"], result["brief_directory"]), (one, str(lane)))
+        self.assertEqual(pin.resolve(cwd=main)["remote_hub_id"], one)
+        with self.assertRaisesRegex(ValueError, "no workspace team binding"):
+            self.pin().resolve(cwd=self.home, workspace=str(main))
+        self.save_pairing(two, origins=[origin])
+        with self.assertRaisesRegex(ValueError, "multiple.*hub"):
+            self.pin().resolve(cwd=main)
+        from agent_huddle.clientconf import bind_saved_pairing
+        bind_saved_pairing(two, workspace=main, home=self.home)
+        self.assertEqual(self.pin().resolve(cwd=lane)["remote_hub_id"], two)
+
     def test_host_signal_order_before_model(self):
         roots, claude, cursor, cwd, model = (self.local(p) for p in ("root", "claude", "cursor", "cwd", "model"))
         hints = {"roots": (roots.as_uri(),), "claude_project_dir": str(claude),
@@ -201,7 +270,7 @@ class GitOriginTests(WorkspaceFixtures):
             self.assertEqual(workspace.git_origin(lane / "src"), origin)
 
     def test_linked_origin_matches_only_an_explicit_paired_lookup(self):
-        # Injection stands in for a future pairing registry. This test has no hub, remote binding or network I/O.
+        # An injected project lookup remains usable without a private pairing registry.
         workspace = importlib.import_module("agent_huddle.workspace")
         main = self.checkout("main", "https://git.example.invalid/team/paired")
         other = self.checkout("other", "https://git.example.invalid/team/unpaired")

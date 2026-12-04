@@ -42,14 +42,18 @@ def inbox_page(box, project: str, identity: str, limit: int, offset: int) -> dic
     return {"messages": [dict(zip(LISTED, row)) for row in rows[:limit]], "has_more": len(rows) > limit}
 
 
-def read_line(box, project: str, identity: str, message_id: str) -> str:
-    """One message addressed to the seat as the CLI prints it, so its body cannot pose as another line. A finished
-    message is unavailable 24 hours after its last change, as the CLI's retention pass retires it then."""
+def recipient_message(box, project: str, identity: str, message_id: str):
+    """The seat's addressed message, applying the same retention window as the CLI."""
     message = box.get(project, message_id)
     if message.recipient != identity or not message.body or (
             message.state in FINISHED and time.time() - message.updated_at >= RETENTION_SECONDS):
         raise ProtocolError("message unavailable")
-    return json_line(message.payload(), readable=True)
+    return message
+
+
+def read_line(box, project: str, identity: str, message_id: str) -> str:
+    """Render one visible message as a single CLI line."""
+    return json_line(recipient_message(box, project, identity, message_id).payload(), readable=True)
 
 
 class _ExistingMailbox(Mailbox):

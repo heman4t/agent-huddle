@@ -4,13 +4,13 @@
     "name": "heman4t"
   },
   "metadata": {
-    "description": "Agent Huddle: a local, offline mailbox where AI coding chats coordinate through named channels."
+    "description": "Agent Huddle lets AI coding chats share a mailbox on one computer or across paired machines."
   },
   "plugins": [
     {
       "name": "agent-huddle",
       "source": "plugins/agent-huddle",
-      "description": "Join and use a local, offline Agent Huddle: a mailbox where AI coding chats on one machine coordinate through named channels."
+      "description": "Join an Agent Huddle channel to exchange messages with AI coding chats on this computer or a paired machine."
     }
   ]
 }

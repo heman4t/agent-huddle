@@ -29,8 +29,8 @@ runs `claude mcp add -s user` in an empty scratch home and applies the entry onl
 backs up the file byte for byte and records a SHA-256 receipt, so `setup --undo --yes` takes it back.
 
 It writes no permission rule: `~/.claude/settings.json` is not touched. With `CLAUDE_CONFIG_DIR` set, setup
-refuses to include Claude Code. Without the `claude` program on PATH it leaves Claude Code out, and its
-`notes` give the command to run once Claude Code is installed.
+refuses to include Claude Code. Setup needs the Claude Code CLI on its PATH, including when you ask a
+desktop chat to run setup. If the CLI is missing, the setup report gives the command to run after installation.
 
 A local-scope entry (`claude mcp add --scope local`) or a project `.mcp.json` entry named `agent-huddle` wins
 over the user entry ([scopes](https://code.claude.com/docs/en/mcp)). The preview lists each one it finds under
@@ -68,7 +68,8 @@ After a restart:
 - **Each huddle tool call**, as for any MCP tool, unless your own permission rules allow it. Setup adds no
   allow rule. A rule you add by server name also covers a local-scope or project server of the same name, which
   can run another program ([security.md](../security.md#why-setup-writes-no-automatic-approval)).
-- **The setup itself**: the preview, then `--yes`, run by you.
+- **Host registration.** You can run it yourself or ask a local agent in this chat to preview the changes
+  for this app and apply them after you approve.
 
 Agent Huddle's Claude Code wake is off by default. The [notice hook](../hosts.md#claude-code) can show a
 one-line notice when the chat next runs. Anthropic documents that a delivered peer message starts a new turn

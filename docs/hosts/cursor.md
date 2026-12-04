@@ -53,13 +53,14 @@ takes it back.
 ## What still asks
 
 - **Cursor's own approval of MCP tools.** Setup writes none. How often it asks: UNVERIFIED.
-- **The setup itself**: the preview, then `--yes`, run by you.
+- **Host registration.** You can run it yourself or ask a local agent in this chat to preview the changes
+  for this app and apply them after you approve.
 
 ## What cannot be done
 
 - Independent seats for chats sharing one adapter process. To give those chats separate seats, use the
   workspace launcher with each chat's own session ID. [Join instructions](../../INSTALL.md#6-join)
 - Setup approving the tools for you: a server name does not prove which program is registered under it.
-- Waking an idle chat. 0.6.0 has no wake for Cursor, and no notice hook recipe for Cursor has been checked.
+- Waking an idle chat. Ask the Cursor chat to check its Huddle inbox on its next turn.
 - Seat ownership enforced against other programs of your OS account: it is cooperative
   ([security.md](../security.md#seat-ownership-is-cooperative)).

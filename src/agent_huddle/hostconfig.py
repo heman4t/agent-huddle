@@ -2,8 +2,8 @@
 
 Setup writes no automatic approval for Claude Code, Codex, Cursor or Antigravity. A server's name is visible to the
 host but does not prove who registered the server, so no approval is keyed by it. Gemini CLI keeps its trust bound to
-the registered server object, and --no-allow leaves it out. Codex then asks for each tool call under
-approval_policy = "on-request", and cannot run the write tools under approval_policy = "never".
+the registered server object, and --no-allow leaves it out. Codex can prompt under
+approval_policy = "on-request". A call requiring interactive approval cannot proceed under approval_policy = "never".
 """
 from __future__ import annotations
 
@@ -486,6 +486,13 @@ def undo_edits(state: Path, *, yes: bool, home: Path, allowed_paths: set[Path]) 
 
 _HOST_CLIENTS = {"claude-code": ("claude",), "codex": ("codex",), "gemini-cli": ("gemini",),
                  "antigravity": ("agy", "antigravity"), "cursor": ("cursor", "cursor-agent")}
+_ACTIVATION = {
+    "claude-code": "Start a new Claude Code session in the project.",
+    "codex": "Open a new Codex chat in the project.",
+    "gemini-cli": "Start a new Gemini CLI session in the project and review any folder trust prompt.",
+    "cursor": "Restart Cursor and open the project.",
+    "antigravity": "Open a new Antigravity chat in the project.",
+}
 _CODEX_MARK = "# >>> agent-huddle setup"
 _CODEX_END = "# <<< agent-huddle setup"
 
@@ -517,8 +524,8 @@ def approval_policy(name, allow=True):
                     "server of the same name replaces that object in Gemini CLI's settings merge.")
         return "gemini-cli: setup writes no automatic approval; Gemini CLI asks for tool consent itself."
     if name == "codex":
-        return ('codex: setup writes no automatic approval. Codex asks for each tool call under approval_policy = '
-                '"on-request", and cannot run the write tools under approval_policy = "never". Project settings can '
+        return ('codex: setup writes no automatic approval. Codex can prompt under approval_policy = "on-request". '
+                'A call requiring interactive approval cannot proceed under approval_policy = "never". Project settings can '
                 "inherit a server's approval for another executable.")
     if name in ("claude-code", "cursor", "antigravity"):
         return (f"{name}: setup writes no automatic approval; approve the tools in the host. Persistent rules keyed "
@@ -784,9 +791,14 @@ def _existing_named_grants(home, host):
 
 def make_plan(home, python, names, codex_home, owned, *, allow=False):
     """Compute user-scoped registration edits. Neither external programs nor filesystem writes are used here."""
+    edits, notes, _ = _plan_registrations(home, python, names, codex_home, owned, allow=allow)
+    return edits, notes
+
+
+def _plan_registrations(home, python, names, codex_home, owned, *, allow):
     if not home.is_absolute() or not codex_home.is_absolute() or not python.is_absolute():
         raise ValueError("home, Codex home and the adapter interpreter must be absolute paths")
-    edits, notes = [], []
+    edits, notes, managed = [], [], set()
     selected = tuple(dict.fromkeys(names or detected_hosts(home, codex_home)))
     paths = _user_config_paths(home, codex_home)
     for host in selected:
@@ -860,9 +872,10 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
         if after != before or pending:
             # The no-op completes a journal whose new bytes reached disk before the pending flag was cleared.
             edits.append(Edit(path, before, after, host, command if after != before else ()))
+        managed.add(host)
         notes.append(approval_policy(host, allow))
         notes.extend(_existing_named_grants(home, host))
-    return edits, notes
+    return edits, notes, managed
 
 
 _CHECK_PROJECT_FILES = {"claude-code": ".mcp.json", "codex": ".codex/config.toml", "cursor": ".cursor/mcp.json",
@@ -1139,14 +1152,8 @@ def _registration_preview(edit):
             "before_sha256": _file_hash(edit.before), "after_sha256": _file_hash(edit.after)}
 
 
-def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, allow=True,
-          python=None, codex_home=None, state=None):
-    """One setup invocation. The caller prints this report and maps a false `ok` or a refused plan to exit 2."""
-    if check and (yes or undo):
-        raise ValueError("setup --check is a separate read-only operation")
-    if undo and names:
-        raise ValueError("setup --undo restores the recorded setup; omit host selection")
-    home, workspace = Path(home), Path(workspace)
+def preflight_setup(home: Path, workspace: Path, names=None, *, python=None, codex_home=None, state=None):
+    """Check the setup paths and selected hosts without planning registrations or changing any state."""
     python = Path(python or sys.executable)  # Preserve the venv path even when its interpreter is a symlink.
     codex_home = Path(codex_home or os.environ.get("CODEX_HOME") or home / ".codex")
     if not all(p.is_absolute() for p in (home, workspace, python, codex_home)):
@@ -1158,12 +1165,6 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
     key = config / "agent-huddle" / "machine.key"
     _setup_path(state)
     _setup_path(key)
-    paths = {p for candidates in _user_config_paths(home, codex_home).values() for p in candidates}
-    paths.add(key)
-    if undo:
-        result = undo_edits(state, yes=yes, home=home, allowed_paths=paths)
-        return {"operation": "undo", "applied": yes, "ok": result["receipt_found"] and not result["kept"], "result": result}
-
     names = tuple(dict.fromkeys(names)) if names is not None else detected_hosts(home, codex_home)
     for name in names:
         if name not in _HOST_CLIENTS:
@@ -1173,6 +1174,24 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
         raise ValueError("setup does not manage a redirected CLAUDE_CONFIG_DIR")
     if "gemini-cli" in names and Path(os.environ.get("GEMINI_CLI_HOME") or home) != home:
         raise ValueError("setup does not manage a redirected GEMINI_CLI_HOME")
+    return python, codex_home, state, key, names
+
+
+def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, allow=True,
+          python=None, codex_home=None, state=None):
+    """One setup invocation. The caller prints this report and maps a false `ok` or a refused plan to exit 2."""
+    if check and (yes or undo):
+        raise ValueError("setup --check is a separate read-only operation")
+    if undo and names:
+        raise ValueError("setup --undo restores the recorded setup; omit host selection")
+    home, workspace = Path(home), Path(workspace)
+    python, codex_home, state, key, names = preflight_setup(
+        home, workspace, () if undo else names, python=python, codex_home=codex_home, state=state)
+    paths = {p for candidates in _user_config_paths(home, codex_home).values() for p in candidates}
+    paths.add(key)
+    if undo:
+        result = undo_edits(state, yes=yes, home=home, allowed_paths=paths)
+        return {"operation": "undo", "applied": yes, "ok": result["receipt_found"] and not result["kept"], "result": result}
     if check:
         report = check_setup(home, workspace, python, names, codex_home)
         for row in report["hosts"]:
@@ -1184,20 +1203,21 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
     found, elsewhere = _receipt_names(files, home, paths)
     owned = {target: files[name] for target, name in found.items()}
     shadows, uncertain = _shadow_files(workspace, names, home, codex_home)
-    edits, notes, refused = [], [], set()
+    edits, notes, refused, managed = [], [], set(), set()
     for name in names:
         # One host's refusal (a commented settings file, a foreign entry) leaves the other hosts to set up.
         try:
-            host_edits, host_notes = make_plan(home, python, (name,), codex_home, owned, allow=allow)
+            host_edits, host_notes, host_managed = _plan_registrations(
+                home, python, (name,), codex_home, owned, allow=allow)
         except (ValueError, OSError) as error:
             refused.add(name)
             notes.append(f"{name}: not set up. {error}")
             continue
         edits.extend(host_edits)
         notes.extend(host_notes)
+        managed.update(host_managed)
     notes.extend(map(_elsewhere_note, elsewhere))
     key_action, key_edit = _machine_key(key, owned.get(key), yes)
-    managed = ({edit.host for edit in edits} | {row["host"] for row in owned.values()}) - refused
     missing = [name for name in names if name not in managed]
     # A refused host keeps the policy recorded for its earlier registration, if any.
     policy = {name: approval_policy(name, allow) if name in managed else "No managed registration; no approval written."
@@ -1213,4 +1233,5 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
         if key_edit:
             edits.append(key_edit)
         report["result"] = apply_edits(state, edits, home=home, allowed_paths=paths, policy=policy)
+        report["activation"] = {name: _ACTIVATION[name] for name in names if name in managed}
     return report

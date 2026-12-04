@@ -65,6 +65,31 @@ class TeamCase(unittest.TestCase):
 
 
 class TeamTests(TeamCase):
+    def test_claim_uses_the_callers_open_transaction_and_returns_no_root_or_session(self):
+        from agent_huddle.team import claim_channel
+        args = dict(routes=load_configuration(self.root), project="demo", role="builder", session="only-this-client",
+                    channel=None, allowed_channels={"work"}, default_channel="other",
+                    best=[("work", "src/**")], found=ABSENT)
+        database = self.root / "mailbox.sqlite3"
+        with closing(sqlite3.connect(database)) as db, closing(sqlite3.connect(database)) as observer:
+            with self.assertRaisesRegex(RuntimeError, "transaction"):
+                claim_channel(db, **args)
+            db.execute("BEGIN IMMEDIATE")
+            receipt = claim_channel(db, **args)
+            self.assertEqual(receipt, {"status": "joined", "selection": "route", "route_path": "src/**",
+                                       "identity": "builder-work", "agent": "builder", "channel": "work",
+                                       "project": "demo", "identity_claimed": True, "peer_connection_verified": False,
+                                       "foundation": ABSENT})
+            self.assertEqual(claim_channel(db, **args)["selection"], "existing")
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(observer.execute("SELECT identity FROM seats").fetchall(), [])
+            db.rollback()
+            self.assertEqual(db.execute("SELECT identity FROM seats").fetchall(), [])
+            db.execute("BEGIN IMMEDIATE")
+            self.assertEqual(claim_channel(db, **args)["status"], "joined")
+            db.commit()
+            self.assertEqual(observer.execute("SELECT identity FROM seats").fetchall(), [("builder-work",)])
+
     def test_registered_default_alias_and_existing_session(self):
         self.bind("default")
         seat = self.join(channel="explicit")

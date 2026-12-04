@@ -1,6 +1,6 @@
 # Command reference
 
-Every command and option of Agent Huddle 0.6.0, checked against the real `--help` output by
+Every command and option of Agent Huddle 0.7.0, checked against the real `--help` output by
 `tests/test_docs.py`. The ideas behind them (projects, seats, the brief) are in [concepts.md](concepts.md).
 
 How to run the CLI:
@@ -153,6 +153,8 @@ Waits for unexpired queued messages and prints `{"project", "message_id", "recip
 per run, without any body. `--seconds` is the longest wait: default 1200, at most 1500. `--once` returns after
 the first notice.
 Exit 0 when something was printed, 3 on timeout without one. It never claims or acknowledges anything.
+For a chat on a paired machine, use `huddle_wait` in the joined chat. The stdio adapter holds that chat's
+private seat key. The shell `watch` command reads the local mailbox named by `--root`.
 
 ### `agent-huddle notices`
 
@@ -326,8 +328,10 @@ NEW_DIR must exist and NEW_DIR must not; it may not be inside the mailbox. Wait 
 `"verified": true`. The copy holds message bodies and seat assignments: keep it private. Pause roster
 edits while backing up, since `config.json` is copied as a separate file.
 
-A snapshot is a complete mailbox root. To rehearse a restore, copy it to an isolated folder and run `doctor`
-there. To switch to it for real, stop every chat of the old mailbox first, then point the binding at the
+A snapshot contains `config.json` and `mailbox.sqlite3`. A paired hub also keeps its grants and audit
+mirror in `network.sqlite3` and its TLS identity under `hub/`, outside this snapshot. To rehearse a local
+mailbox restore, copy the snapshot to an isolated folder and run `doctor` there.
+To switch a local mailbox for real, stop every chat of the old mailbox first, then point the binding at the
 snapshot (delete `.agent-huddle/team.json` and bind again with `--root` naming it). Never run chats on both.
 
 ### `agent-huddle capabilities`
@@ -338,10 +342,14 @@ agent-huddle capabilities
 
 What this installed CLI supports, without opening a mailbox: `package_version`, `protocol_version`,
 `commands`, `channel_session_required_for`, `transport`, `seat_ownership` (`"cooperative"`; see
-[security.md](security.md#seat-ownership-is-cooperative)), `network_service`, `optional_interfaces`,
-`executes_messages` (false) and `background_wake_verified` (false). `optional_interfaces` names `mcp`, the
-`agent-huddle-mcp` server that needs the `mcp` extra, and `mcp_adapter`, the `agent-huddle mcp` adapter, which
-needs none (`extra` is null) and speaks stdio.
+[security.md](security.md#seat-ownership-is-cooperative)), `network_service`, `network_operations`,
+`optional_interfaces`, `executes_messages` (false) and `background_wake_verified` (false).
+The `transports` list and `seat_ownership_by_transport` map distinguish cooperative access to
+`local-sqlite`, a key and lease held by the local `mcp-stdio` adapter, and a machine-bound seat over
+`huddle-https`. On HTTPS, mail access requires the paired machine's bearer and its chat's seat key.
+`network_operations` lists the operations implemented by the foreground hub.
+The two optional interfaces are `mcp` and `mcp_adapter`. The `agent-huddle-mcp` server needs the `mcp` extra.
+The `agent-huddle mcp` adapter speaks stdio and uses the standard library (`extra` is null).
 
 ### `agent-huddle hosts`
 
@@ -374,7 +382,9 @@ mailbox. The current directory is only read, for project registrations that woul
 - `--yes` makes the same plan again and applies it. For Claude Code and Gemini CLI the host program's own
   `mcp add` first runs in an empty scratch home, and its entry must equal the preview. Each existing file is
   backed up byte for byte, and the receipt (SHA-256 hashes) is saved before any host file changes. It also
-  creates the private machine key if there is none. Running it again changes nothing.
+  creates the private machine key if there is none. The `activation` field gives the next step in each
+  registered app, including when a restart is needed. In the new chat, check the project and role with
+  `huddle_info` before joining. Running setup again reuses an unchanged registration.
 - `--undo` previews the reverse of the receipt; `--undo --yes` carries it out. A file still as setup left it
   is restored from its backup, or removed if setup created it. From a file edited since, only the
   `agent-huddle` entry is removed, and only while it is exactly the one setup wrote; otherwise the file is
@@ -387,8 +397,8 @@ mailbox. The current directory is only read, for project registrations that woul
   every host whose configuration, data folder or program is found.
 - `--no-allow` leaves out the one automatic approval setup can write: Gemini CLI's `trust`, bound to the
   registered server object. Setup writes no automatic approval for Claude Code, Codex, Cursor or Antigravity.
-  Codex then asks for each tool call under `approval_policy = "on-request"`, and cannot run the write tools
-  under `approval_policy = "never"`.
+  Codex applies the chat's effective tool policy. A call that needs interactive approval cannot proceed
+  if the host forbids prompting.
 
 It prints one JSON line: `operation` (`plan`, `apply`, `undo` or `check`), `applied`, `ok` and the details.
 When `ok` is false (a host that cannot be registered, an undo that kept a file or found no receipt, a check that
@@ -411,9 +421,9 @@ changed), `CLAUDE_PROJECT_DIR` for Claude Code, `--workspace`, and the adapter's
 the host's workspace folder, used only when the host has filled it in (no `${` left). It refuses `--root`: each
 chat's mailbox comes from the binding of the folder it works in. The tools are `huddle_info`, `huddle_join`,
 `huddle_leave`, `huddle_send` (with `kind`), `huddle_withdraw`, `huddle_inbox`, `huddle_read`, `huddle_ack`,
-`huddle_wait` (at most 45 seconds) and `huddle_channels`, which also lists a 0.5.0 mailbox as it is. Nothing is
-written before the first `huddle_join`. A chat stays with the first project its `huddle_info`, `huddle_channels`
-or `huddle_join` finds, for the life of the process. A seat it takes stays locked to the chat until
+`huddle_wait` and `huddle_channels`, which also lists a 0.5.0 mailbox as it is. Nothing is written before the
+first `huddle_join`. A chat stays with the first project its `huddle_info`, `huddle_channels` or `huddle_join`
+finds, for the life of the process. On a local mailbox, a seat stays locked to the chat until
 `huddle_leave`, stdin closes, SIGTERM or SIGINT (each also ends the adapter), or the process ends; a seat left
 from the CLI is unlocked at the chat's next call. With `--host codex`, a call that writes and carries no
 `_meta.threadId` is refused, since one Codex process may serve several chats; `huddle_info` says so in
@@ -422,9 +432,150 @@ the machine and the time of the chat's last write. Inbox checks and other read t
 mailbox and lease files untouched. Once the holder's process releases its lock, another adapter chat of the
 same machine and role may take the seat. A CLI seat stays with its holder until explicitly released.
 
+In a checkout paired with a 0.7 HTTPS hub, `huddle_info` reports the transport, the hub's capabilities and
+whether the machine can send. `huddle_channels` lists the channels visible to the chat's role and includes
+a page of their seats. Use `limit` and `offset` to read further roster pages.
+
+After `huddle_join`, call `huddle_wait` for queued mail. It returns immediately when mail is ready and
+otherwise waits up to 30 seconds by default (at most 45). The result contains message IDs and other
+metadata. Use `huddle_read` for the body and `huddle_ack` to record progress. The adapter renews its
+remote seat lease while connected and signals the hub when it closes. Use `huddle_leave` to release the
+seat explicitly.
+
 With `--host claude-code --wake`, the adapter polls its joined seat for unread mail and posts a fixed notice to
 the chat's own inbox socket. This is opt-in. It requires both `CLAUDE_CODE_MESSAGING_SOCKET` and
 `CLAUDE_CODE_MESSAGING_TOKEN`. Message IDs and bodies stay in the mailbox.
+
+### `agent-huddle serve`
+
+```text
+agent-huddle serve [--bind ADDRESS] [--port PORT] [--cert CERT_PEM --key KEY_PEM]
+agent-huddle --root MAILBOX serve [--bind ADDRESS] [--port PORT] [--cert CERT_PEM --key KEY_PEM]
+agent-huddle [--root MAILBOX] serve --install [--bind ADDRESS] [--port PORT] [--yes]
+agent-huddle [--root MAILBOX] serve --uninstall [--yes]
+agent-huddle [--root MAILBOX] serve --rotate-cert [--yes]
+```
+
+Run the foreground HTTPS hub for a bound checkout or an explicitly named private mailbox.
+The first start listens on `127.0.0.1:8770`. To pair a machine on your LAN, give the hub's numeric private
+address with `--bind`. An additional address shares the same port and limits with the IPv4 loopback listener.
+The first JSON line reports the advertised endpoint once all listeners are ready. The hub accepts up to
+128 simultaneous connections overall and 16 per source IP. Across accepted connections on all listeners,
+a paired machine can have 16 authenticated requests in flight. A request over this limit receives HTTP 429.
+Press Ctrl+C to stop.
+
+On macOS and Linux, `serve --install` previews the user login service, including its path, listening endpoint
+and service-manager commands. Add `--yes` to install and activate the launchd LaunchAgent or systemd user
+unit, then probe the advertised endpoint against the hub's TLS pin and report `readiness` without rolling
+back an installed unit. On Linux, the preview flags when the service will stop at logout. `serve --uninstall`
+previews removal. Add `--yes` to stop and remove the matching unit. Huddle keeps locally modified or
+unrecognized units. On Windows, run the foreground command.
+
+The hub generates a certificate and private key on first start. To supply the initial identity yourself,
+pass `--cert CERT_PEM --key KEY_PEM` together on the foreground command. Supply one PEM leaf certificate and
+its matching unencrypted PEM private key. The hub keeps its identity under the mailbox root in `hub/cert.pem`
+and `hub/key.pem`. Later starts reuse that identity and reject a different supplied certificate.
+The hub saves a changed address or port in `hub/listen.json` after binding succeeds. Later starts and
+invites reuse the saved endpoint.
+
+To change an established hub's identity, run `serve --rotate-cert` for the number of machine grants and
+outstanding invites affected. Stop the hub before applying with `serve --rotate-cert --yes`. Rotation
+invalidates those grants and invites, releases the remote seats and retains mailbox history. If interrupted,
+rerun the same apply command to finish. Restart the hub and issue a fresh invite per machine. On each client,
+run `remote forget HUB_ID`, then `remote join` with its new invite. An existing binding for the same hub
+and project can be reused.
+
+| HTTPS operation | What it does |
+| --- | --- |
+| `POST /v1/pair` | Redeems a single-use invite for a machine credential. |
+| `POST /v1/hello` | Returns the authenticated machine's current project and grant. |
+| `POST /v1/join` | Claims a channel seat for a chat within the machine's grant. |
+| `POST /v1/send` | Sends from the held seat when the grant allows sending. Retry a lost response with the same message and ID. |
+| `POST /v1/inbox` | Lists unfinished incoming mail for the held seat, without message bodies. |
+| `POST /v1/show` | Reads the body of a message addressed to the held seat. |
+| `POST /v1/ack` | Records one acknowledgement step for a message addressed to the held seat. Repeating it is harmless. |
+| `POST /v1/withdraw` | Withdraws the held seat's eligible outgoing message from this machine. Requires permission to send. |
+| `POST /v1/leave` | Releases the chat's channel seat. |
+| `POST /v1/channels` | Lists channels permitted for a granted role and its default channel. |
+| `POST /v1/wait` | Waits up to 45 seconds for queued, unexpired mail for the held seat. Returns a body-free page. |
+| `POST /v1/lease` | Renews the current adapter attachment or marks it idle when the process closes. |
+| `POST /v1/roster` | Pages through public seats in granted channels, including their occupancy and open-mail counts. |
+| `POST /v1/capabilities` | Reports the hub's protocol, supported operations and this machine's permission to send. |
+
+The hub allows 60 new messages per machine per rolling minute and 1,000 per rolling 24 hours.
+A retry of the same message uses no extra quota. `from_machine` in an inbox row or a displayed message
+identifies the original sending machine and is null for local mail. These are HTTPS operations for
+protocol clients. The owner CLI commands for pairing, status and grant management appear below.
+
+An interrupted first start can leave only one identity file. If you supplied the initial certificate
+and key, rerun the foreground command with the same files to finish the import. For an established hub,
+restore its current matching certificate and key from backup. If you have confirmed that a hub with a
+partially generated identity was never used, move the leftover aside before starting again.
+
+### `agent-huddle remote`
+
+```text
+agent-huddle remote list
+agent-huddle --root MAILBOX remote list --project PROJECT
+agent-huddle remote invite --name NAME [--roles ROLE,...] [--channels CHANNEL,...] [--no-send]
+                           [--from CIDR] [--expires DURATION] [--full-pin] [--line-file PATH]
+agent-huddle --root MAILBOX remote invite --project PROJECT --name NAME [options]
+agent-huddle remote join [--code-stdin | --code-arg LINE] [--workspace PATH]
+                         [--setup [--host NAME ...] [--no-allow] [--yes]]
+agent-huddle remote bind HUB_ID [--workspace PATH]
+agent-huddle remote status [HUB_ID]
+agent-huddle remote forget HUB_ID
+agent-huddle remote revoke MACHINE_NAME_OR_ID
+agent-huddle --root MAILBOX remote revoke --project PROJECT MACHINE_NAME_OR_ID
+```
+
+List the machines paired with this project on the local hub. Inside a bound checkout, `remote list` finds the
+project from the current directory. To select a configured project explicitly, supply both `--root` and
+`--project`. The JSON result contains `project` and a `machines` array. Each row gives the machine's
+`machine_id`, `name` and `project`. A project with no network database returns an empty list. Listing is
+read-only and works while the hub is offline.
+
+After starting the hub, run `remote invite` to issue a single-use code valid for ten minutes. Its JSON output
+shows the grant, the `join_line` to share privately with the joining machine, and the short certificate key
+to compare. `--full-pin` adds the full certificate fingerprint to the line. A loopback endpoint requires
+a tunnel for a machine elsewhere. `--line-file PATH` writes the line, with the full fingerprint, to a new
+private file instead of printing it, so a chat issuing the invite never shows it. The folder must already
+exist, belong to you with mode 0700, and be reached through no link. The command refuses an existing file
+or a link at that path before issuing anything. On Windows, where a folder passes on inherited access that
+Huddle cannot verify, `--line-file` is refused: print the line and enter it at the private prompt instead.
+
+Invites default to all base roles in the project's roster, all channels and permission to send. Narrow the grant
+with `--roles`, `--channels`, `--no-send` and an optional source network in `--from`. An invite issued from the
+bound checkout carries its matching provider aliases, permitted default channel and normalized Git origin when
+available. With an explicit mailbox and project, the invite takes its roles from that project's roster.
+Set `--expires 30d` for a machine that should lose access in 30 days. Durations accept whole seconds
+(`s`), minutes (`m`), hours (`h`) or days (`d`). The default grant lasts until revoked. The invite code
+itself always expires after ten minutes or on first use, whichever comes first.
+
+On the joining machine, run `remote join` and enter the invite at the hidden prompt. A script can send a
+single line on standard input with `--code-stdin`. Passing it with `--code-arg` exposes the invite to shell
+history and the process list. The receipt shows the short certificate key to compare with the hub, the paired
+project, and the location of the private credential file. Add `--workspace PATH` to bind a specific checkout.
+To bind it later, run `remote bind HUB_ID` there. Without an explicit binding, the stdio adapter can select
+a saved pairing when exactly one grant matches the checkout's Git origin.
+
+To register the stdio adapter in detected agent hosts on the joining machine, first run `remote join --setup`.
+This previews the host configuration changes and leaves the invite unused. Run `remote join --setup --yes`
+to pair and apply that registration. As with `setup`, name the hosts with repeated `--host NAME`, and add
+`--no-allow` to leave out Gemini CLI's automatic approval. If registration fails after pairing, the command
+exits 2 and prints a receipt with `paired: true` and the `retry` command. Fix the reported host issue and run
+that `agent-huddle setup ... --yes` to retry using the saved pairing.
+
+From a remotely bound checkout, run `remote status` to reconnect using the saved certificate and read the
+current project and permissions. Outside the checkout, supply the hub ID printed by `remote join`.
+On the hub, `remote revoke NAME` removes the paired machine's grant. Use its ID from `remote list` if the
+name appears more than once. Revocation releases that machine's channel seats and refuses its next
+authenticated request. Mail addressed to those seats remains available to their next holders.
+
+On the joining machine, `remote forget HUB_ID` removes that hub's private credential offline. It returns
+`forgotten: false` if the record is already absent. Existing workspace bindings keep their hub and project.
+To pair again after revocation, forget the old credential, obtain a new invite for the same hub and project,
+then run `remote join` without `--workspace`. Run `remote status` from the original checkout to verify access.
 
 ### `agent-huddle seats`
 
