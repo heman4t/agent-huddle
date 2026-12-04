@@ -89,9 +89,11 @@ Use the UUID supplied by the host for that chat. Keep the command running while 
 seat. A new listener starts with future requests. To stop delivery, stop that command.
 [Watch arguments](../commands.md#agent-huddle-watch).
 
-The private-socket test used two idle chats. Only the addressed chat woke. In a separate Desktop test
-the local queue delivered a notice during an active turn, and the recipient read the verification
-word and sent a linked reply through Huddle. Verify idle delivery on the host you intend to use.
+The private-socket test used two idle chats. Only the addressed chat woke. The local queue also
+delivered a notice during an active Desktop turn. In a separate macOS Desktop trial, the chat's
+previous turn had ended. A Huddle note left it idle. A new top-level request addressed to its seat
+started a turn about four seconds later. Huddle recorded exactly one linked reply containing the
+fresh verification word from that request. To check delivery on your own host, follow the
 [Idle verification procedure](../hosts.md#waking-an-idle-chat).
 
 ## What still asks
