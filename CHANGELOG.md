@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2026-12-04)
 
 - Chats on paired machines can join the same channel over pinned HTTPS. On the hub, start `serve` and issue
   a single-use invite with `remote invite`. On the joining machine, run `remote join` and supply the invite
