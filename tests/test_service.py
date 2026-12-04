@@ -599,6 +599,9 @@ class ServiceTests(unittest.TestCase):
                     pass  # A client rejecting another certificate closes during its handshake.
 
             def probe(context):
+                # This handshake-only client closes immediately. TLS 1.3 session tickets can make the
+                # server's first read try to write to a closed socket before it observes the EOF.
+                context.num_tickets = 0
                 worker = threading.Thread(target=accept, args=(context,))
                 worker.start()
                 try:
