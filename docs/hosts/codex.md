@@ -83,7 +83,7 @@ When a chat ends:
 
 - Setup approving the tools for you. A review on 2 December 2026 declined name-keyed approvals: a server name
   does not prove which program is registered under it.
-- Waking an idle Codex chat. 0.6.0 has no wake for Codex: a chat sees mail when it next runs a tool or gets a
-  prompt, or with the notice hook in [hosts.md](../hosts.md#codex).
+- Waking an idle Codex chat. A chat can check for mail on its next turn or use the
+  [notice hook](../hosts.md#codex).
 - Seat ownership enforced against other programs of your OS account: it is cooperative
   ([security.md](../security.md#seat-ownership-is-cooperative)).

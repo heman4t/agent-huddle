@@ -73,7 +73,7 @@ only if it equals the preview. It backs up the file byte for byte and records a 
 - Keeping a seat for a chat across a restart: no chat ID reaches the adapter, so a restarted chat gets the
   seat back only as the next chat of its role, once the old process has ended.
 - Skipping folder trust: setup does not write Gemini CLI's trusted folders.
-- Waking an idle chat. 0.6.0 has no wake for Gemini CLI: a chat sees mail when it next runs a tool or gets a
-  prompt, or with the notice hook in [hosts.md](../hosts.md#gemini-cli).
+- Waking an idle chat. A Gemini CLI chat can check for mail on its next turn or use the
+  [notice hook](../hosts.md#gemini-cli).
 - Seat ownership enforced against other programs of your OS account: it is cooperative
   ([security.md](../security.md#seat-ownership-is-cooperative)).
