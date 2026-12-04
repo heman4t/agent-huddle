@@ -18,6 +18,7 @@ examples/provider-mcp.json pyproject.toml bootstrap.py huddle.py bundle.py examp
 src/agent_huddle/__init__.py src/agent_huddle/__main__.py src/agent_huddle/cli.py src/agent_huddle/mcp_server.py src/agent_huddle/channels.py src/agent_huddle/discovery.py src/agent_huddle/team.py src/agent_huddle/diagnostics.py src/agent_huddle/snapshot.py src/agent_huddle/foundation.py src/agent_huddle/hosts.py src/agent_huddle/notice_state.py
 src/agent_huddle/mcp_stdio.py src/agent_huddle/hostconfig.py src/agent_huddle/leases.py src/agent_huddle/chatseat.py src/agent_huddle/workspace.py src/agent_huddle/mailbox_ops.py src/agent_huddle/adapter.py src/agent_huddle/wake.py src/agent_huddle/netapi.py src/agent_huddle/pairing.py
 src/agent_huddle/mail_events.py tests/test_mail_events.py
+src/agent_huddle/codex_wake.py tests/test_codex_wake.py tests/test_watch_requests.py
 src/agent_huddle/grants.py src/agent_huddle/tlspin.py tests/test_grants.py tests/test_tlspin.py
 src/agent_huddle/netcli.py src/agent_huddle/server.py src/agent_huddle/service.py src/agent_huddle/remote.py src/agent_huddle/clientconf.py
 src/agent_huddle/netseats.py tests/test_netseats.py tests/test_remote_join_http.py

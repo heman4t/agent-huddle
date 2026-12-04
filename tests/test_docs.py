@@ -169,6 +169,15 @@ class DocumentTests(unittest.TestCase):
             with self.subTest(command=title):
                 self.assertEqual([option for option in options if option not in sections[title]], [])
 
+    def test_documented_background_watch_arms_the_joined_local_seat_with_no_timer(self):
+        from agent_huddle.cli import parser
+        guide = (ROOT / "docs" / "hosts.md").read_text(encoding="utf-8")
+        (command,) = re.findall(r"(?m)^agent-huddle (--root ROOT watch .+)$", guide)
+        args = parser().parse_args(shlex.split(command))
+        self.assertEqual((args.project, args.agent, args.session), ("PROJECT", "FULL-SEAT", "OWN_JOIN_LABEL"))
+        self.assertTrue(args.once and args.requests_only)
+        self.assertIsNone(args.seconds)
+
     def test_the_brief_concepts_shows_is_the_shipped_example(self):
         concepts = (ROOT / "docs" / "concepts.md").read_text(encoding="utf-8")
         (shown,) = re.findall(r"`examples/brief\.json` is a complete example.*?:\n\n```json\n(.*?)```", concepts, re.S)

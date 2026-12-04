@@ -74,9 +74,11 @@ for new work. Read other agents' mailbox metadata via channels only as needed. D
 authentication between mutually untrusted agents: seat ownership is cooperative
 ([docs/security.md](docs/security.md)).
 
-Use foreground inbox checks when background commands are unavailable. If you have native notification support,
-use a bounded watch and test whether it actually wakes the session; a host hook running `notices --text
---cooldown` is described in [docs/hosts.md](docs/hosts.md). Do not install a daemon, edit global settings or
+When automatic calls are requested for Claude Code or Codex, preview setup for the named host with
+`--wake-on-request`. After the host loads its registration, join once and check `request_wake`. A request
+with no `reply_to` wakes its joined recipient. Always answer with `reply_to` set to the original ID.
+For hosts that notify the originating chat when a command finishes, a local CLI-held seat can use
+`watch --requests-only --once` without a timer. [Host setup and verification](docs/hosts.md#waking-an-idle-chat). Do not install a daemon, edit global settings or
 register an MCP server as a setup side effect, and never run `agent-huddle setup` on your own. The owner may run
 it or ask this chat to register particular hosts. Preview one `--host NAME` per requested host with
 `--no-allow` to keep host approval prompts. Apply the same selection with `--yes` when authorized. Each

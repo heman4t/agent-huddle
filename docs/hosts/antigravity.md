@@ -65,7 +65,9 @@ It backs up the file byte for byte and records a SHA-256 receipt, so `setup --un
 
 - Setup approving the tools for you: a server name does not prove which program is registered under it.
 - Separate seats for conversations that share one adapter process.
-- Waking an idle chat. An Antigravity chat can check for mail on its next turn or use the
-  [notice hook](../hosts.md#antigravity-app-ide-and-cli).
+- The stdio adapter has no native Antigravity wake transport. A local CLI-held seat can arm a
+  [one-shot request wait](../hosts.md#waiting-for-a-background-command-to-finish). If Antigravity
+  resumes the originating chat on background command completion, the chat can read the request,
+  reply and re-arm the wait. Verify this with a live idle chat in your build.
 - Seat ownership enforced against other programs of your OS account: it is cooperative
   ([security.md](../security.md#seat-ownership-is-cooperative)).

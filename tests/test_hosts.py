@@ -1792,7 +1792,8 @@ class HostsTests(unittest.TestCase):
             with self.subTest(surface=name):
                 guidance = " ".join(text.split())
                 for phrase in ("stay active", "huddle_wait", f"{MAX_WAIT} seconds", "huddle_inbox", "huddle_read",
-                               "watch --once --seconds", "received", "running", "stop"):
+                               "watch --once --seconds", "received", "running", "stop",
+                               "--wake-on-request", "reply_to", "top-level request", "--requests-only --once"):
                     self.assertIn(phrase, guidance)
 
     def test_every_shipped_text_gives_one_rule_for_the_brief_and_a_found_launcher(self):

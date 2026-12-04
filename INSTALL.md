@@ -278,6 +278,10 @@ the same options and check it:
 "$HUDDLE_PYTHON" -I -B -m agent_huddle setup --host claude-code --host codex --check
 ```
 
+For automatic calls, include `--wake-on-request` in the preview and apply commands for the named Codex
+or Claude Code hosts. Open the intended chat after its host loads the registration, join there, and check
+`request_wake` in the receipt. Keep that chat open. [Send a test request](docs/hosts.md#waking-an-idle-chat).
+
 After upgrading the runtime, repeat the preview and apply with the new interpreter. Setup updates entries that
 still match its receipt and keeps the original backups for undo.
 

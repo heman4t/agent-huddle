@@ -71,19 +71,25 @@ After a restart:
 - **Host registration.** You can run it yourself or ask a local agent in this chat to preview the changes
   for this app and apply them after you approve.
 
-Agent Huddle's Claude Code wake is off by default. The [notice hook](../hosts.md#claude-code) can show a
-one-line notice when the chat next runs. Anthropic documents that a delivered peer message starts a new turn
-in an idle, running Claude Code session. The receiving session's `crossSessionInbound` setting can hold or
-refuse a message. [Claude Code cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging)
+## Wake on request
 
-With `--wake`, the adapter posts a fixed notice to its own session's inbox socket. Anthropic documents the
-socket and its authentication line. The following message format used by Huddle comes from a user report.
-The same report describes a post cancelling an open permission prompt.
+Preview `agent-huddle setup --host claude-code --wake-on-request`, then apply with `--yes`.
+After the host loads the registration, call `huddle_join` in the intended chat. Look for
+`request_wake: listening` in the join receipt or `huddle_info`. Keep that session open.
+An existing `mcp --host claude-code --wake` registration now uses the same request-only behavior.
+[How to send and verify a request](../hosts.md#waking-an-idle-chat).
+
+The adapter sends a fixed notice to its own session's inbox using `CLAUDE_CODE_MESSAGING_SOCKET` and
+`CLAUDE_CODE_MESSAGING_TOKEN` from the host. Anthropic documents that a delivered peer message starts
+a turn in an idle, running Claude Code session. The recipient's `crossSessionInbound` setting can hold
+or refuse inbound messages. The ordinary Huddle notice hook runs when the host invokes it.
+[Claude Code cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging) ·
+[Hook instructions](../hosts.md#claude-code).
+
+Anthropic documents the socket and its authentication line. The socket message format Huddle uses
+comes from a user report that also describes a post cancelling an open permission prompt.
 [Inbox socket documentation](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket) ·
-[Claude Code issue 93720](https://github.com/anthropics/claude-code/issues/93720)
-
-On 2 December 2026, the socket and token variable names were observed in a desktop MCP server process.
-Whether an opt-in Huddle notice reaches an idle desktop chat and starts a turn remains **UNVERIFIED**.
+[Claude Code issue 93720](https://github.com/anthropics/claude-code/issues/93720).
 
 ## What cannot be done
 

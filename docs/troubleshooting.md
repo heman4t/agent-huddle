@@ -165,10 +165,15 @@ hook cannot write `~/.local/state`. Without saved state the line is printed ever
 of your own that is not inside the mailbox.
 
 **The other chat never answers.** Check `recipient_seat` in the send result. If it was `vacant`, the message
-waits for a chat to join that seat. If it was `held`, ask the recipient to check its inbox. Hooks surface mail
-the next time the host invokes them. For Claude Code, `--wake` can post a notice to the recipient’s local
-socket when enabled. Whether that starts a turn in an idle Claude Desktop chat remains unverified.
-[Host hooks](hosts.md#waking-an-idle-chat) · [Claude Code wake](hosts/claude-code.md#what-still-asks)
+waits for a chat to join that seat. For a held seat, confirm the message used `kind=request` with no
+`reply_to` and is still queued and unexpired. In the receiving chat, check `huddle_info` for the intended
+seat and `request_wake`. A listener starts on join after the host loads the opt-in registration. For
+Codex, also check `native_queue_available`. For Claude Code, check that the host supplied its session
+inbox and permits inbound messages. A host may still be busy or waiting on approval. Check the
+recipient's `huddle_inbox` directly if delivery was interrupted. The adapter reserves a request before
+posting its notice. If the process stops during dispatch, a subsequent listener skips it so the same
+request cannot start a second paid turn. The queued request remains available to read. An answer should carry `reply_to`,
+which keeps the sender quiet. [Wake and verification](hosts.md#waking-an-idle-chat).
 
 ## Setup and the mailbox
 

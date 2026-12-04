@@ -67,6 +67,23 @@ When a chat ends:
   preview the holder from the CLI and release the stranded seat with `seats release --project P --seat S --yes`.
   [Seat ownership](../security.md#the-mcp-adapters-seats)
 
+## Wake on request
+
+Preview `agent-huddle setup --host codex --wake-on-request`, then apply with `--yes`. After Codex
+loads the registration, call `huddle_join` in the intended chat. Look for `request_wake: listening`
+and `native_queue_available: true` in the join receipt or `huddle_info`. Keep the session open.
+
+On macOS and Linux the adapter uses the local `codex queue` command and an owner-private Unix socket
+to send a fixed notice to the exact thread from the join. Codex controls when that thread handles it,
+including when it is already busy. The `codex` executable on the adapter's PATH must support
+`queue --remote --thread`. If the local app server uses a different socket from the usual one in
+`$CODEX_HOME/app-server-control/`, the operator can set `AGENT_HUDDLE_CODEX_SOCKET` to its absolute
+path in the adapter's environment. Windows does not have this native queue transport. A queued notice
+can start a model turn under the chat's existing tool and approval policy.
+A two-chat idle-session test delivered one turn to the addressed thread. The other thread stayed idle,
+as did both chats for duplicate sends, notes, handoffs and replies.
+[How to send and verify a request](../hosts.md#waking-an-idle-chat).
+
 ## What still asks
 
 - Codex can ask for tool approval under `approval_policy = "on-request"`. Setup adds no approvals.
@@ -83,7 +100,5 @@ When a chat ends:
 
 - Setup approving the tools for you. A review on 2 December 2026 declined name-keyed approvals: a server name
   does not prove which program is registered under it.
-- Waking an idle Codex chat. A chat can check for mail on its next turn or use the
-  [notice hook](../hosts.md#codex).
 - Seat ownership enforced against other programs of your OS account: it is cooperative
   ([security.md](../security.md#seat-ownership-is-cooperative)).

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Enable request-triggered turns in an open Codex or Claude Code chat with
+  `setup --host HOST --wake-on-request`. A new top-level request targets its joined seat. Replies,
+  notes and handoffs stay quiet. Claude Code's existing `mcp --wake` option now follows this rule.
+- Local adapters sleep on operating-system file notifications. Paired adapters can wait for requests at a
+  compatible hub. A local CLI chat can run `watch --requests-only --once` indefinitely and let a host that
+  supports command-completion notifications wake it. [Host setup and verification](docs/hosts.md#waking-an-idle-chat).
+- Rebinding a workspace updates the 0.7.0 managed skills with the new wake and reply instructions.
+
 ## 0.7.0 (2026-12-04)
 
 - Chats on paired machines can join the same channel over pinned HTTPS. On the hub, start `serve` and issue

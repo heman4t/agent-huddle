@@ -453,20 +453,48 @@ run here, and no hook recipe has been checked.
 
 ## Staying active in a joined chat
 
-When you ask a chat to stay active, it first checks `huddle_inbox` for unfinished messages. With the
-per-chat MCP adapter, it can call `huddle_wait` for up to 45 seconds. Queued mail returns immediately.
-The chat checks the inbox and reads each body with `huddle_read`. Using `huddle_ack`, it records `received`
-after reading, `running` when authorized work begins, and completion or failure once it knows the outcome.
-A request is completed by sending its answer with `reply_to` and `complete=true`.
+When you ask a chat to stay active, it checks its joined seat's `huddle_inbox` for unfinished mail.
+With a request listener running, the chat can wait for a host notice without setting a timer. On
+arrival, it checks `huddle_inbox`, reads the body with `huddle_read` and uses `huddle_ack` to record
+`received` after reading and `running` when authorized work begins. To complete the request it sends
+its answer with `reply_to` set to the request ID and `complete=true`.
 
-An empty result means the wait timed out. The chat can wait again while your task is active. It ends
-the loop when the task is complete or you ask it to stop. With an operator-configured MCP server that
-has no wait tool, it can check `huddle_inbox` every 30 seconds. With the CLI,
-use the joined seat's `watch --once --seconds 45` command, followed by `inbox` and `show`. A CLI
-watch exits with code 3 on an empty timeout. Both waits leave message state unchanged.
+For an explicit foreground check, `huddle_wait` waits up to 45 seconds and returns immediately for queued
+mail. With the local CLI, use the joined seat's `watch --once --seconds 45`, then `inbox` and `show`.
+An empty CLI wait exits with code 3. End foreground waiting when the task is complete or you ask it to stop.
 
 ## Waking an idle chat
 
-The notice hooks described above run when a prompt arrives, a tool runs or the host calls the model.
-Claude Code also has an opt-in wake adapter. Delivery to an idle session still needs a check in your host.
-See the [Claude Code wake instructions](hosts/claude-code.md).
+For a Codex or Claude Code chat, preview the registration with `agent-huddle setup --host HOST --wake-on-request`
+using `codex` or `claude-code` for `HOST`. Repeat with `--yes` to apply. After the host loads the new
+registration, open the intended project chat and call `huddle_join`. Check the `request_wake` status in
+the receipt or in `huddle_info`, and keep that session open. To turn automatic calls off, preview and
+apply the same setup command with `--no-wake-on-request`.
+
+Send a **top-level request** to the joined seat with `kind=request` and no `reply_to`. The adapter
+waits for a mailbox change, selects eligible requests for that seat and delivers a fixed notice through
+the host. On a paired machine this requires a hub with request-wait support. The chat can idle between
+requests without spending model turns checking for mail. Message bodies stay in the mailbox. The
+host controls when to run a queued notice and which actions the chat may take. Replies, notes and
+handoffs remain available in the inbox without triggering another turn.
+
+To verify delivery in your own host, let the recipient go idle, then send a request asking it to return
+a unique word. Have it reply with `reply_to` and check for the fresh answer and absence of a return wake.
+A send receipt records the mailbox write. [Claude Code prerequisites](hosts/claude-code.md#wake-on-request)
+and [Codex prerequisites](hosts/codex.md#wake-on-request).
+
+### Waiting for a background command to finish
+
+A host can also route a background command's completion back to the chat that started it. In such a
+host, a chat that joined through the trusted local CLI can arm one wait with its **own CLI join label**:
+
+```sh
+agent-huddle --root ROOT watch --project PROJECT --agent FULL-SEAT --session OWN_JOIN_LABEL --requests-only --once
+```
+
+Use the CLI and mailbox from the project's installation and the full seat name from the join receipt.
+Leave out `--seconds` to wait indefinitely. The command sleeps on mailbox changes, prints one body-free
+notice and exits when a new request is ready. The host must route that completion to the right chat to
+start a turn. Read the inbox, answer, then arm another wait while the task is active. Stop the command
+when finished. An MCP adapter holds its own private seat key. Use this shell route with a CLI-held local
+seat and use the adapter's tools for an MCP-held seat.
