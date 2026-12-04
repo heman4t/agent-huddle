@@ -67,7 +67,7 @@ addresses, paths, roles and channel.
    on macOS or Linux:
 
    ```sh
-   invite_dir=$(mktemp -d)
+   invite_dir=$(cd "$(mktemp -d)" && pwd -P)
    agent-huddle remote invite --name workstation-2 --roles codex --channels review \
      --from 192.168.50.11/32 --expires 8h --line-file "$invite_dir/workstation-2.invite"
    ```
@@ -75,6 +75,8 @@ addresses, paths, roles and channel.
    The private file contains the one-use invite and the full certificate pin. Move it promptly over
    a trusted local connection or removable media. The invite expires within ten minutes. The eight
    hours above apply to the resulting machine grant. Keep the invite out of transcripts and logs.
+   On a Windows hub, use the trusted-login handoff below, or issue the full-pin invite in your own
+   terminal and enter it at the joining computer's private prompt.
 4. **Pair and check access.** From the joining computer's checkout, run the following with
    `INVITE_FILE` set to the private file's path. Remove the spent invite copies after pairing.
 
