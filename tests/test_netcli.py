@@ -1,9 +1,10 @@
 """Exercise the foreground hub and owner invite CLI using disposable local state."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -104,10 +105,26 @@ class HubCommandTests(unittest.TestCase):
                 mock.patch.object(remote, "pair_remote") as pair:
             report = self.run_cli("remote", "join", "--setup", "--code-stdin", "--workspace", str(self.workspace))
             self.assertEqual(report, {"paired": False, "setup": plan})
-            setup.assert_called_once_with(Path.home(), self.workspace, yes=False)
+            setup.assert_called_once_with(Path.home(), self.workspace, None, yes=False, allow=True)
             stream.readline.assert_not_called()
             pair.assert_not_called()
             self.assertIn("--setup", self.run_cli("remote", "join", "--yes", ok=False)["error"])
+
+    def test_remote_join_setup_registers_only_the_named_hosts(self):
+        # A delegated pairing must not register every detected host, nor write Gemini's trust unasked.
+        from agent_huddle import hostconfig, remote
+        plan = {"operation": "plan", "ok": True, "edits": []}
+        with mock.patch.object(hostconfig, "setup", return_value=plan) as setup, \
+                mock.patch.object(remote, "pair_remote") as pair:
+            self.run_cli("remote", "join", "--setup", "--host", "codex", "--host", "cursor", "--no-allow",
+                         "--code-stdin", "--workspace", str(self.workspace))
+            setup.assert_called_once_with(Path.home(), self.workspace, ["codex", "cursor"], yes=False, allow=False)
+            pair.assert_not_called()
+            for flags in (("--host", "codex"), ("--no-allow",)):
+                with self.subTest(flags=flags):
+                    error = self.run_cli("remote", "join", *flags, "--code-stdin", ok=False)["error"]
+                    self.assertIn("--setup", error)
+            pair.assert_not_called()
 
     def test_saved_remote_pairing_reports_setup_and_can_retry_failed_registration_without_a_new_invite(self):
         from agent_huddle import clientconf, hostconfig, remote
@@ -125,8 +142,8 @@ class HubCommandTests(unittest.TestCase):
                     return {"operation": "apply", "ok": not failure, "unconfigured": ["cursor"] if failure else []}
                 with mock.patch.object(hostconfig, "setup", side_effect=apply) as setup, \
                         mock.patch.object(sys, "stdin", io.StringIO("private-invite\n")), \
-                        mock.patch.object(sys, "argv", ["agent-huddle", "remote", "join", "--setup", "--yes",
-                                                        "--code-stdin", "--workspace", str(self.workspace)]), \
+                        mock.patch.object(sys, "argv", ["agent-huddle", "remote", "join", "--setup", "--host", "codex",
+                                                        "--yes", "--code-stdin", "--workspace", str(self.workspace)]), \
                         redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                     code = cli.entrypoint()
                 self.assertEqual(code, 2 if failure else 0)
@@ -137,9 +154,9 @@ class HubCommandTests(unittest.TestCase):
                 self.assertNotIn(credential, out.getvalue() + err.getvalue())
                 self.assertNotIn("private-invite", out.getvalue() + err.getvalue())
                 if failure:
-                    self.assertEqual(report["retry"], ["agent-huddle", "setup", "--yes"])
-                    self.assertIn("setup --yes", json.loads(err.getvalue())["error"])
-                setup.assert_called_once_with(Path.home(), self.workspace, yes=True)
+                    self.assertEqual(report["retry"], ["agent-huddle", "setup", "--host", "codex", "--yes"])
+                    self.assertIn("setup --host codex --yes", json.loads(err.getvalue())["error"])
+                setup.assert_called_once_with(Path.home(), self.workspace, ["codex"], yes=True, allow=True)
 
     def test_remote_setup_saves_the_private_record_and_registers_a_real_temporary_host_config(self):
         from agent_huddle import remote, tlspin
@@ -242,6 +259,51 @@ class HubCommandTests(unittest.TestCase):
         self.assertTrue(self.run_cli("remote", "revoke", machine["machine_id"])["revoked"])
         self.assertFalse(self.run_cli("remote", "revoke", machine["machine_id"])["revoked"])
         self.assertEqual(self.run_cli("remote", "list")["machines"], [])
+
+    def test_invite_line_file_is_new_and_private_and_keeps_the_line_out_of_the_output(self):
+        from agent_huddle import netcli, server
+        from agent_huddle.grants import PairingStore
+        with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
+            self.run_cli("serve")
+        folder = self.top / "private"
+        folder.mkdir(mode=0o700)
+        target = folder / "laptop.line"
+        previous = os.umask(0o022)  # A permissive umask, so only the explicit 0600 keeps the file private.
+        try:
+            invite = self.run_cli("remote", "invite", "--name", "desk", "--line-file", str(target))
+        finally:
+            os.umask(previous)
+        self.assertNotIn("join_line", invite)
+        self.assertEqual(invite["line_file"], str(target))
+        text = target.read_text(encoding="utf-8")
+        self.assertTrue(text.endswith("\n"))
+        self.assertNotIn(text.strip(), json.dumps(invite))
+        if os.name != "nt":
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        line = pairing.parse_join_line(text.strip())
+        store = PairingStore(self.root / "network.sqlite3")
+        nonce = pairing.new_nonce()
+        # The file carries the full pin, so the second machine can redeem it without a separate key.
+        store.redeem(peer_ip="127.0.0.1", fingerprint=line.pin, nonce=nonce,
+                     proof=pairing.client_proof(pairing.invite_key(line.code), line.pin, nonce))
+
+        def invites():
+            with closing(sqlite3.connect((self.root / "network.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+                return db.execute("SELECT count(*) FROM invites").fetchone()[0]
+
+        # An existing file, or a link, is never written through, and the refusal issues no invite.
+        target.write_text("keep\n", encoding="utf-8")
+        refused = [target]
+        if os.name != "nt":
+            link = folder / "link.line"
+            link.symlink_to(folder / "elsewhere")
+            refused.append(link)
+        for path in refused:
+            with self.subTest(path=path.name):
+                self.run_cli("remote", "invite", "--name", "desk2", "--line-file", str(path), ok=False)
+                self.assertEqual(invites(), 0)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep\n")
+        self.assertFalse((folder / "elsewhere").exists())
 
     def test_expiry_units(self):
         from agent_huddle import netcli

@@ -56,6 +56,10 @@ def add_commands(commands):
     join = actions.add_parser("join", help="pair this machine with the hub in a join line")
     join.add_argument("--workspace", type=Path, help="also bind this checkout to the paired project")
     join.add_argument("--setup", action="store_true", help="preview user-level host registration, or apply after pairing with --yes")
+    join.add_argument("--host", action="append", metavar="NAME",
+                      help="with --setup, only this host; repeat for several (default: every detected host)")
+    join.add_argument("--no-allow", action="store_true",
+                      help="with --setup, register without Gemini CLI's automatic approval (trust)")
     join.add_argument("--yes", action="store_true", help="pair and apply the requested --setup")
     source = join.add_mutually_exclusive_group()
     source.add_argument("--code-stdin", action="store_true", help="read one join line from standard input")
@@ -73,6 +77,8 @@ def add_commands(commands):
     invite.add_argument("--from", dest="from_cidr", metavar="CIDR", help="restrict the machine's source address")
     invite.add_argument("--expires", metavar="DURATION", help="grant lifetime such as 12h or 30d (default: unlimited)")
     invite.add_argument("--full-pin", action="store_true", help="include the hub's full certificate pin in the join line")
+    invite.add_argument("--line-file", type=Path, metavar="PATH",
+                        help="write the join line, with the full pin, to this new private file instead of printing it")
 
 
 def _saved_endpoint(hub):
@@ -216,9 +222,23 @@ def _invite(args, hub, store, project, agents, registration):
                  addresses=[pairing.format_address(host, port)])
     fp = _identity(hub, create=False)
     expiry = time.time() + grant_lifetime(args.expires) if args.expires is not None else None
-    code = store.create_invite(name=args.name, from_cidr=args.from_cidr, grant_expires_at=expiry, **grant)
-    emit({**grant, "name": args.name, "from_cidr": args.from_cidr, "grant_expires_at": expiry, "short_key": pairing.short_key(fp),
-          "join_line": pairing.join_line(((host, port),), code, fp if args.full_pin else None)})
+    receipt = {**grant, "name": args.name, "from_cidr": args.from_cidr, "grant_expires_at": expiry,
+               "short_key": pairing.short_key(fp)}
+    if args.line_file is None:
+        code = store.create_invite(name=args.name, from_cidr=args.from_cidr, grant_expires_at=expiry, **grant)
+        emit({**receipt, "join_line": pairing.join_line(((host, port),), code, fp if args.full_pin else None)})
+        return
+    # Created before the invite, so a refused path issues nothing. O_EXCL also refuses a link at the path.
+    fd = os.open(args.line_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            code = store.create_invite(name=args.name, from_cidr=args.from_cidr, grant_expires_at=expiry, **grant)
+            # The file is the only copy, and its reader cannot compare a short key by eye, so it carries the full pin.
+            handle.write(pairing.join_line(((host, port),), code, fp).encode("ascii") + b"\n")
+    except BaseException:
+        args.line_file.unlink()
+        raise
+    emit({**receipt, "line_file": str(args.line_file)})
 
 
 def _client_action(args):
@@ -242,11 +262,13 @@ def _client_action(args):
         raise ValueError("use the private prompt or --code-stdin; --code-arg explicitly allows a line in argv")
     if args.yes and not args.setup:
         raise ValueError("--yes applies --setup; use remote join alone for pairing")
+    if (args.host or args.no_allow) and not args.setup:
+        raise ValueError("--host and --no-allow choose what --setup registers; add --setup")
     workspace = (args.workspace or Path.cwd()).absolute()
     if args.setup:
         from .hostconfig import setup
         if not args.yes:
-            preview = setup(Path.home(), workspace, yes=False)
+            preview = setup(Path.home(), workspace, args.host, yes=False, allow=not args.no_allow)
             emit({"paired": False, "setup": preview})
             if not preview["ok"]:
                 raise ValueError(setup_unfinished(preview))
@@ -271,15 +293,17 @@ def _client_action(args):
     receipt = {**clientconf.save_pairing(paired, workspace=args.workspace), "short_key": paired.short_key}
     if args.setup:
         try:
-            result = setup(Path.home(), workspace, yes=True)
+            result = setup(Path.home(), workspace, args.host, yes=True, allow=not args.no_allow)
         except (ValueError, OSError) as error:
             result = {"ok": False, "operation": "apply", "error": str(error)}
         receipt.update(paired=True, setup=result)
         if not result["ok"]:
-            receipt["retry"] = ["agent-huddle", "setup", "--yes"]
+            retry = ["agent-huddle", "setup", *(flag for name in args.host or () for flag in ("--host", name)),
+                     *(["--no-allow"] if args.no_allow else []), "--yes"]
+            receipt["retry"] = retry
             emit(receipt)
             problem = result.get("error") or setup_unfinished(result)
-            raise ValueError(f"Pairing saved. Host registration incomplete ({problem}). Retry agent-huddle setup --yes.")
+            raise ValueError(f"Pairing saved. Host registration incomplete ({problem}). Retry {' '.join(retry)}.")
     emit(receipt)
 
 
