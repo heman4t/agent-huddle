@@ -495,22 +495,34 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     from .wake import WakeCursor, next_request
     cursor = WakeCursor.for_seat(mailbox.root, args.project, args.agent, environ=os.environ)
 
-    def select_request(after: str | None) -> str | None:
-        with mailbox.transaction():
-            mailbox.require_session(args.project, args.agent, getattr(args, "session", None))
-            return next_request(mailbox.db, args.project, args.agent, after)
+    stopped = threading.Event()
+    previous = None
+    session = args.session
 
-    def notify(_message_id: str) -> bool:
-        emit({
-            "project": args.project,
-            "recipient": args.agent,
-            "kind": "request",
-            "notice": f"agent-huddle: new request for {args.agent}; check inbox",
-        })
+    def eligible(after):
+        mailbox.require_session(args.project, args.agent, session)
+        return next_request(mailbox.db, args.project, args.agent, after)
+
+    def select_request(after):
+        nonlocal previous
+        previous = after
+        with mailbox.transaction():
+            return eligible(after)
+
+    def notify(message_id):
+        # The cursor fsync can overlap a leave, withdrawal, or acknowledgement.
+        # Serialize the one fixed output line with the seat's final eligibility check.
+        with mailbox.transaction():
+            try:
+                if stopped.is_set() or eligible(previous) != message_id:
+                    return False
+            except ProtocolError:
+                return False  # Restore the prior cursor before reporting the changed seat on the next scan.
+            emit({"project": args.project, "recipient": args.agent, "kind": "request",
+                  "notice": f"agent-huddle: new request for {args.agent}; check inbox"})
         return True
 
     previous_sigterm = None
-    stopped = threading.Event()
     with MailChanges(mailbox.root) as changes:
         if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
             previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -525,19 +537,13 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                 delivered = cursor.deliver(select_request, notify)
                 if delivered is True:
                     return 0
-                if stopped.is_set():
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if stopped.is_set() or (remaining is not None and remaining <= 0):
                     return 3
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return 3
-                    wait_for = min(0.1, remaining) if delivered is False else remaining
-                    woke = changes.wait(wait_for)
-                    if stopped.is_set() or (not woke and (delivered is None or time.monotonic() >= deadline)):
-                        return 3
-                elif delivered is False:
-                    changes.wait(0.1)
-                elif not changes.wait(None):
+                timeout = remaining
+                if delivered is False:
+                    timeout = 0.1 if remaining is None else min(0.1, remaining)
+                if not changes.wait(timeout) and delivered is None:
                     return 3
             return 3
         finally:

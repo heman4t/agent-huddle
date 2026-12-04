@@ -89,6 +89,25 @@ class WatchRequestsOnlyTests(unittest.TestCase):
                            "--session", self.carol_session, ok=False)
         self.assertIn("--session", err["error"])
 
+    def test_replacing_the_seat_before_output_preserves_the_request_for_its_successor(self):
+        self.run_cli("send", "--project", "demo", "--sender", "alice-dev", "--session", self.alice_session,
+                     "--recipient", "bob-dev", "--id", "held", "--kind", "request", "--body", "please check")
+        save = wake.WakeCursor._save
+
+        def replace_after_reservation(cursor, mid):
+            save(cursor, mid)
+            if mid == "held":
+                self.run_cli("leave", "--project", "demo", "--channel", "dev", "--agent", "bob",
+                             "--session", self.bob_session)
+                self.run_cli("join", "--project", "demo", "--channel", "dev", "--agent", "bob",
+                             "--session", "successor")
+
+        args = ("watch", "--requests-only", "--once", "--seconds", "2", "--project", "demo", "--agent", "bob-dev")
+        with mock.patch.object(wake.WakeCursor, "_save", replace_after_reservation):
+            self.run_cli(*args, "--session", self.bob_session, ok=False)
+        self.assertIsNone(wake.WakeCursor.for_seat(self.root, "demo", "bob-dev").read())
+        self.assertEqual(self.run_cli(*args, "--session", "successor")["recipient"], "bob-dev")
+
     def test_indefinite_wait_ignores_noise_wakes_once_per_root_request_and_never_auto_acks(self):
         # Pre-seed an earlier request from bob -> alice so alice can send a *reply* to bob later.
         self.run_cli("send", "--project", "demo", "--sender", "bob-dev", "--session", self.bob_session,
