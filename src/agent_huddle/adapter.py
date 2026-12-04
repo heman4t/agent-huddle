@@ -217,7 +217,7 @@ class Adapter:
         self._wake_requests = wake or wake_on_request
         if self._wake_requests and host not in ("claude-code", "codex"):
             raise ProtocolError("--wake-on-request requires Claude Code or Codex")
-        self._waker = Waker(self._environ) if self._wake_requests and host == "claude-code" else None
+        self._waker = Waker(self._environ, cooldown=0) if self._wake_requests and host == "claude-code" else None
         self._keys: ChatSeat | None = None
         self._lookup: ChatSeat | None = None  # names a chat for this process alone, with a key of its own
         self._chats: dict[str, _Chat] = {}
@@ -416,15 +416,29 @@ class Adapter:
                     return None
             return cursor.deliver(select, lambda mid: notify(seat.identity, seat.channel, mid))
 
+    def _wake_report(self, chat):
+        if not self._wake_requests or chat is None:
+            return {}
+        with self._lock:
+            status = chat.listener.status if chat.listener else chat.wake_problem or "inactive"
+        report = {"request_wake": status}
+        if self.host == "codex" and status != "inactive":
+            report["native_queue_available"] = codex_wake.available(self._environ.get("AGENT_HUDDLE_CODEX_SOCKET"))
+        return report
+
+    def _reuse_request_wake(self, chat, meta):
+        if self._wake_requests and (chat.listener is None or chat.listener.status == "unavailable"):
+            self._start_request_wake(chat, chat.seat, meta)
+
     def _start_request_wake(self, chat, seat, meta):
         """Called under the seat locks after a successful join; capture the host's exact session."""
         chat.stop_listening()
         if not self._wake_requests:
-            return {}
+            return
         if self.host == "claude-code":
             if not self._waker.enabled:
                 chat.wake_problem = "Claude Code did not supply its session inbox"
-                return {"request_wake": chat.wake_problem}
+                return
             notify = self._waker.maybe_notify
         else:
             target = meta["threadId"]
@@ -446,7 +460,6 @@ class Adapter:
             threading.Thread(target=listener.run, name="huddle-request-wake", daemon=True).start()
         except (OSError, ValueError) as error:
             chat.wake_problem = f"request listener unavailable ({type(error).__name__})"
-        return {"request_wake": chat.wake_problem or "listening"}
 
     def serve(self, *, stdin=None, stdout=None) -> None:
         try:
@@ -465,9 +478,7 @@ class Adapter:
                   "joined": None if not isinstance(seat, _Seat) else {"identity": seat.identity, "channel": seat.channel,
                                                        "lease": self._lease_state(seat)},
                   "peer_connection_verified": False}
-        if self._wake_requests and chat is not None:
-            with self._lock:
-                result["request_wake"] = chat.listener.status if chat.listener else chat.wake_problem or "inactive"
+        result.update(self._wake_report(chat))
         if self.host == "codex" and source != "thread_meta":
             result["identity_problem"] = UNTHREADED
         try:
@@ -510,12 +521,15 @@ class Adapter:
                     if self._closing.is_set():
                         threading.Thread(target=seat.idle, daemon=True).start()
                         raise ProtocolError("this adapter is shutting down")
-                    if chat.seat is not None:
-                        chat.seat.stopped.set()
-                    chat.seat = seat
-                    wake_report = self._start_request_wake(chat, seat, meta)
-                    threading.Thread(target=seat.heartbeat, args=(_HEARTBEAT,), daemon=True).start()
-            return {**result, **wake_report, "workspace_source": place["workspace_source"], "transport": "https"}
+                    if chat.seat == seat and not chat.seat.stopped.is_set():
+                        self._reuse_request_wake(chat, meta)
+                    else:
+                        if chat.seat is not None:
+                            chat.seat.stopped.set()
+                        chat.seat = seat
+                        self._start_request_wake(chat, seat, meta)
+                        threading.Thread(target=seat.heartbeat, args=(_HEARTBEAT,), daemon=True).start()
+            return {**result, **self._wake_report(chat), "workspace_source": place["workspace_source"], "transport": "https"}
         registration = place["registration"]
         root = Path(os.path.realpath(registration["root"]))
 
@@ -604,9 +618,12 @@ class Adapter:
                                                     path=Path(place["workspace"]), lease_claim=claim,
                                                     reclaimable=reclaimable)
                     with self._lock:
-                        chat.seat = _Seat(registration, result["agent"], result["channel"], result["identity"],
-                                          key.key)
-                        wake_report = self._start_request_wake(chat, chat.seat, meta)
+                        seat = _Seat(registration, result["agent"], result["channel"], result["identity"], key.key)
+                        if chat.seat == seat:
+                            self._reuse_request_wake(chat, meta)
+                        else:
+                            chat.seat = seat
+                            self._start_request_wake(chat, seat, meta)
                 break
             except ProtocolError as error:
                 # Retry outside the transaction. Only an otherwise eligible candidate could become available.
@@ -625,7 +642,7 @@ class Adapter:
                 raise
         return {**{name: result[name] for name in ("status", "selection", "route_path", "identity", "channel",
                                                    "project", "identity_claimed")},
-                **wake_report, "role": result["agent"], "identity_source": key.source, "workspace_source": place["workspace_source"],
+                **self._wake_report(chat), "role": result["agent"], "identity_source": key.source, "workspace_source": place["workspace_source"],
                 "peer_connection_verified": False, "foundation": result["foundation"]}
 
     def leave(self, arguments: dict, meta: dict) -> dict:

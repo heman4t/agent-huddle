@@ -150,11 +150,11 @@ class AdapterTests(unittest.TestCase):
             db.execute("UPDATE adapter_seats SET last_seen=? WHERE project='demo' AND identity=?",
                        (time.time() - seconds, identity))
 
-    def message(self, message_id, sender, recipient, body="hello", state="queued"):
+    def message(self, message_id, sender, recipient, body="hello", state="queued", kind="handoff"):
         now = time.time()
         with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
-            db.execute("INSERT INTO messages (project, message_id, sender, recipient, reply_to, body, created_at, expires_at, state, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                       ("demo", message_id, sender, recipient, None, body, now, now + 600, state, now))
+            db.execute("INSERT INTO messages (project, message_id, sender, recipient, reply_to, body, created_at, expires_at, state, updated_at, kind) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       ("demo", message_id, sender, recipient, None, body, now, now + 600, state, now, kind))
 
     def test_info_says_where_identity_and_workspace_come_from_and_writes_nothing(self):
         adapter = self.adapter()
@@ -425,24 +425,25 @@ class AdapterTests(unittest.TestCase):
         self.call(old, "huddle_join")
         release_seat(self.root, "demo", "cursor-build", yes=True)
         self.call(waiting, "huddle_join")
-        self.message("incoming", "codex-build", "cursor-build")
+        self.message("incoming", "codex-build", "cursor-build", kind="request")
 
-        def poll(adapter, expected):
+        def deliver(adapter, expected=None):
             before = self.record("cursor-build")
-            with mock.patch.object(adapter._closing, "wait", side_effect=[False, True]), mock.patch.object(
-                    adapter._waker, "maybe_notify") as notify, mock.patch.object(
-                    Lease, "try_acquire", side_effect=AssertionError("a wake poll tried to acquire a lease")):
-                adapter._watch_mail()
-            self.assertEqual(notify.call_args_list, [mock.call("cursor-build", "build", "incoming")] if expected else [])
+            chat = next(iter(adapter._chats.values()))
+            seat = chat.seat
+            notify = mock.Mock(return_value=True)
+            adapter._notify_request(chat, seat, adapter._leases[seat.lease_file], notify)
+            self.assertEqual(notify.call_args_list, [mock.call("cursor-build", "build", expected)] if expected else [])
             self.assertEqual(self.record("cursor-build"), before)
 
-        poll(old, False)  # it holds the old OS lock; its replacement owns the waiting registration
-        poll(waiting, True)
+        deliver(old)
+        deliver(waiting, "incoming")
         self.assertIsNone(Lease.try_acquire(lease_path(self.root, "demo", "cursor-build")))
         old.close()
         self.call(resumed, "huddle_join")
-        poll(waiting, False)  # its replacement now holds the lock under the same session
-        poll(resumed, True)
+        self.message("second-incoming", "codex-build", "cursor-build", kind="request")
+        deliver(waiting)
+        deliver(resumed, "second-incoming")
         self.assertEqual(self.call(resumed, "huddle_inbox")["messages"][0]["state"], "queued")
 
     def test_request_wake_tracks_only_unseen_live_root_requests_for_its_held_seat(self):
@@ -503,6 +504,22 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(cursor.read(), "req-1")
         self.assertTrue(cursor.deliver(lambda after: "req-2", lambda mid: True))
         self.assertEqual(cursor.read(), "req-2")
+
+    def test_rejoining_reuses_listener_and_reports_native_queue_availability(self):
+        adapter = self.adapter(wake_on_request=True)
+        meta = {"threadId": THREAD_A}
+        with mock.patch("agent_huddle.codex_wake.available", return_value=False):
+            receipt = self.call(adapter, "huddle_join", meta=meta)
+            self.assertIs(receipt["native_queue_available"], False)
+            self.assertEqual(receipt["request_wake"], "listening")
+            chat = next(iter(adapter._chats.values()))
+            first = chat.listener
+            self.call(adapter, "huddle_join", meta=meta)
+            self.assertIs(chat.listener, first)
+        with mock.patch("agent_huddle.codex_wake.available", return_value=True):
+            self.assertIs(self.call(adapter, "huddle_info", meta=meta)["native_queue_available"], True)
+        self.call(adapter, "huddle_leave", meta=meta)
+        self.assertTrue(first.stopped.is_set())
 
     def test_wake_needs_claude_opt_in_and_a_socket_and_token(self):
         from agent_huddle import adapter as module
@@ -1187,7 +1204,7 @@ class EndToEndTests(unittest.TestCase):
             self.assertNotIn(secret.casefold(), public)
 
     @unittest.skipIf(os.name == "nt", "native Windows uses a named pipe")
-    def test_opt_in_claude_wake_polls_joined_mail_without_changing_its_state(self):
+    def test_opt_in_claude_wake_ignores_notes_and_delivers_only_the_request_without_reading_it(self):
         from test_wake import Inbox, NOTICE, environ
         socket_inbox = Inbox(self)
         receiver = self.start("claude-code", args=["--wake"], **environ(socket_inbox.path))
@@ -1195,7 +1212,10 @@ class EndToEndTests(unittest.TestCase):
         sender = self.start("codex")
         meta = {"threadId": THREAD_A}
         sender.call("huddle_join", meta=meta)
-        sender.call("huddle_send", {"recipient_role": "claude-code", "message_id": "sender-chose-this",
+        sender.call("huddle_send", {"recipient_role": "claude-code", "message_id": "quiet",
+                                    "kind": "note", "body": "no answer needed"}, meta)
+        self.assertEqual(socket_inbox.received(), [])
+        sender.call("huddle_send", {"recipient_role": "claude-code", "message_id": "sender-chose-this", "kind": "request",
                                     "body": "sender-chose-the-body"}, meta)
         notices = socket_inbox.received(wait=2)
         self.assertEqual(len(notices), 1)
@@ -1204,7 +1224,7 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(notice["message"]["content"], NOTICE.format(identity="claude-code-build", channel="build"))
         inbox = receiver.call("huddle_inbox")
         self.assertEqual([(row["message_id"], row["state"]) for row in inbox["messages"]],
-                         [("sender-chose-this", "queued")])
+                         [("quiet", "queued"), ("sender-chose-this", "queued")])
 
     def test_two_threads_in_one_process_hold_two_seats(self):
         codex = self.start("codex")
