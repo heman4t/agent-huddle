@@ -382,7 +382,9 @@ mailbox. The current directory is only read, for project registrations that woul
 - `--yes` makes the same plan again and applies it. For Claude Code and Gemini CLI the host program's own
   `mcp add` first runs in an empty scratch home, and its entry must equal the preview. Each existing file is
   backed up byte for byte, and the receipt (SHA-256 hashes) is saved before any host file changes. It also
-  creates the private machine key if there is none. Running it again changes nothing.
+  creates the private machine key if there is none. The `activation` field gives the next step in each
+  registered app, including when a restart is needed. In the new chat, check the project and role with
+  `huddle_info` before joining. Running setup again reuses an unchanged registration.
 - `--undo` previews the reverse of the receipt; `--undo --yes` carries it out. A file still as setup left it
   is restored from its backup, or removed if setup created it. From a file edited since, only the
   `agent-huddle` entry is removed, and only while it is exactly the one setup wrote; otherwise the file is
