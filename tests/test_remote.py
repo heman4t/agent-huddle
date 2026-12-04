@@ -802,6 +802,34 @@ class RemoteMailTests(TestCase):
 
 
 class RemoteAdapterClientTests(TestCase):
+    def test_stop_during_connect_prevents_submission_and_caps_the_preconnection_workers(self):
+        cancel = remote.WakeConnection()
+        args = dict(key=self.key, agent="builder-dev", after=None, seconds=45, cancel=cancel)
+        self.conn.connect.side_effect = cancel.stop
+        with self.assertRaises(ConnectionError):
+            remote.remote_wake_request(self.hub, **args)
+        self.conn.request.assert_not_called()
+        with mock.patch.object(remote.WakeConnection, "_connecting") as slots:
+            slots.acquire.return_value = False
+            with self.assertRaises(ConnectionError):
+                remote.remote_wake_request(self.hub, **{**args, "cancel": remote.WakeConnection()})
+            self.assertEqual(self.conn.connect.call_count, 1)
+
+    def test_wake_retries_unavailable_hub_but_stops_on_auth_or_incompatible_protocol(self):
+        args = dict(key=self.key, agent="builder-dev", after=None, seconds=45)
+        for status, error in ((401, ValueError), (403, ValueError), (404, ValueError),
+                              (429, ConnectionError), (503, ConnectionError)):
+            with self.subTest(status=status), self.assertRaises(error):
+                self.conn.getresponse.return_value = Reply(status=status)
+                remote.remote_wake_request(self.hub, **args)
+        self.conn.getresponse.return_value = Reply(b'{"message_id":null}')
+        # A broken peer that immediately replies "no mail" must not turn listening into an HTTP spin.
+        with self.assertRaises(ConnectionError):
+            remote.remote_wake_request(self.hub, **args)
+        self.conn.getresponse.side_effect = ConnectionResetError()
+        with self.assertRaises(ConnectionError):
+            remote.remote_wake_request(self.hub, **args)
+
     def test_optional_roster_and_capabilities_fall_back_only_for_an_older_hub(self):
         for fetch in (remote.remote_roster, remote.remote_capabilities):
             self.conn.getresponse.return_value = Reply(status=404)

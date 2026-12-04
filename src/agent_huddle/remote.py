@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import closing, ExitStack
 from dataclasses import dataclass, field
 from http.client import HTTPException, HTTPSConnection, HTTPResponse
 import json
 import math
 import re
+import socket
 import ssl
+import threading
 import time
 
 from . import pairing, tlspin
@@ -20,6 +22,49 @@ from .netapi import MAX_FRAME, WireError, _json_request
 
 class PairingError(ValueError):
     """A pairing failure safe to report to the owner."""
+
+
+class _HubUnavailable(ValueError):
+    """A temporary connectivity or capacity failure."""
+
+
+class WakeConnection:
+    """Interrupt the current paired listener's socket when its chat stops or reattaches."""
+
+    # System DNS for a named hub can outlive a socket timeout. Rapid reattaches cannot pile up resolver threads.
+    _connecting = threading.BoundedSemaphore(8)
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._socket = None
+
+    def connect(self, conn):
+        if not self._connecting.acquire(blocking=False):
+            raise _HubUnavailable("Paired listeners are already connecting.")
+        try:
+            conn.connect()
+        finally:
+            self._connecting.release()
+
+    def attach(self, sock):
+        with self._lock:
+            if self._stopped:
+                raise ConnectionAbortedError("the paired request listener was stopped")
+            self._socket = sock
+
+    def detach(self):
+        with self._lock:
+            self._socket = None
+
+    def stop(self):
+        with self._lock:
+            self._stopped = True
+            if self._socket is not None:
+                try:
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # The request thread already closed its socket.
 
 
 class PairingOutcomeUnknown(PairingError):
@@ -228,7 +273,7 @@ def _checked_status(response, record):
 
 def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_project=None,
                  label: str, handle_response, extra_headers: dict[str, str] | None = None,
-                 timeout: float = 5):
+                 timeout: float = 5, cancel: WakeConnection | None = None):
     """POST JSON to a paired hub after TLS verification and exact DER comparison on the same socket.
 
     Only a connection failure before HTTP submission tries the next saved address. Once the request is sent,
@@ -254,11 +299,18 @@ def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_projec
         if remaining <= 0:
             break
         host, port = pairing.parse_address(address)
-        with closing(HTTPSConnection(host, port, context=context, timeout=remaining)) as conn:
+        if cancel is not None:
+            cancel.attach(None)  # Reject a retired listener even before the first connect or address retry.
+        # No connected socket to interrupt during connect/handshake. Bound that phase independently of the wait.
+        connect_timeout = min(remaining, 2) if cancel is not None else remaining
+        with closing(HTTPSConnection(host, port, context=context, timeout=connect_timeout)) as conn, ExitStack() as call:
             conn.auto_open = 0
             cert_mismatch = False
             try:
-                conn.connect()
+                if cancel is None:
+                    conn.connect()
+                else:
+                    cancel.connect(conn)
                 tlspin.check_pin(conn.sock, saved.peer_der)
             except ssl.SSLCertVerificationError:
                 cert_mismatch = True
@@ -269,6 +321,9 @@ def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_projec
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            if cancel is not None:
+                cancel.attach(conn.sock)
+                call.callback(cancel.detach)
             conn.sock.settimeout(remaining)
             lost = False
             try:
@@ -282,8 +337,8 @@ def _post_pinned(hub_id, path: str, payload: dict, *, home=None, expected_projec
             except (OSError, HTTPException):
                 lost = True
             if lost:
-                raise ValueError(f"Could not read the {label} response from the paired hub.")
-    raise ValueError("Hub unreachable. No credential sent.")
+                raise _HubUnavailable(f"Could not read the {label} response from the paired hub.")
+    raise _HubUnavailable("Hub unreachable. No credential sent.")
 
 
 def remote_status(hub_id, *, home=None, expected_project=None) -> dict:
@@ -705,7 +760,7 @@ def _checked_wait(response, record, *, key: str, attachment: str | None) -> dict
 
 
 def remote_wake_request(hub_id, *, key: str, agent: str, after: str | None, seconds: float,
-                        attachment=None, home=None, expected_project=None) -> str | None:
+                        attachment=None, home=None, expected_project=None, cancel: WakeConnection | None = None) -> str | None:
     """Read one eligible request ID for this exact attachment; a legacy inbox cannot distinguish all replies."""
     headers = _seat_headers(key, attachment)
     if (not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent)
@@ -713,9 +768,13 @@ def remote_wake_request(hub_id, *, key: str, agent: str, after: str | None, seco
             or not _finite_number(seconds) or not 0 <= seconds <= 45):
         raise ValueError("invalid wake-request fields")
 
+    started = time.monotonic()
+
     def checked(response, record):
         if response.status == 404:
             raise ValueError("the paired hub does not support wake on request; upgrade the hub")
+        if response.status in (429, 503):
+            raise _HubUnavailable(_WAIT_ERRORS[response.status])
         if response.status != 200:
             raise ValueError(_WAIT_ERRORS.get(response.status, f"Wake request refused (HTTP {response.status})."))
         reply = _json_request(_response_bytes(response))
@@ -725,11 +784,17 @@ def remote_wake_request(hub_id, *, key: str, agent: str, after: str | None, seco
         if mid is not None and (not isinstance(mid, str) or not ID_PATTERN.fullmatch(mid)
                 or any(secret and secret in mid for secret in (key, record["credential"], attachment))):
             raise ValueError("invalid wake-request ID")
+        if mid is None and seconds >= 1 and time.monotonic() - started < seconds - 0.25:
+            raise _HubUnavailable("The hub returned an empty wake request before the wait elapsed.")
         return mid
 
-    return _post_pinned(hub_id, "/v1/wake-request", {"agent": agent, "after": after, "seconds": seconds},
-                        home=home, expected_project=expected_project, label="wake-request",
-                        extra_headers=headers, timeout=seconds + 5.0, handle_response=checked)
+    try:
+        return _post_pinned(hub_id, "/v1/wake-request", {"agent": agent, "after": after, "seconds": seconds},
+                            home=home, expected_project=expected_project, label="wake-request",
+                            extra_headers=headers, timeout=seconds + 5.0, handle_response=checked, cancel=cancel)
+    except _HubUnavailable as error:
+        # Wake listeners retry transient network/capacity failures and stop on auth or protocol errors.
+        raise ConnectionError(str(error)) from None
 
 
 def remote_wait(hub_id, *, key: str, agent: str, seconds: int | float,

@@ -65,7 +65,7 @@ class HubLimits:
                 del self._by_source[source]
 
     @contextmanager
-    def machine_request(self, credential):
+    def machine_request(self, credential, *, wake_source=None):
         """Reserve a slot for this full bearer across listeners. The operation still authenticates it."""
         if not isinstance(credential, str) or not CREDENTIAL.fullmatch(credential):
             yield
@@ -75,6 +75,11 @@ class HubLimits:
             count = self._by_credential.get(digest, 0)
             if count >= 16:
                 raise WireError(429, "machine request limit reached")
+            # Passive listeners must leave capacity for the very send, lease and leave requests that wake them.
+            # The current connection is already counted by acquire(); the current credential slot is not.
+            if wake_source is not None and (count >= 12 or self._by_source.get(wake_source, 0) > 12
+                                            or self._connections > 120):
+                raise WireError(429, "wake listener limit reached")
             self._by_credential[digest] = count + 1
         try:
             yield
@@ -175,7 +180,8 @@ class _Request(BaseHTTPRequestHandler):
                                      limiter=self.server.limits.pairing)
                 elif self.path in _MACHINE_PATHS:
                     credential = self._bearer()
-                    request.enter_context(self.server.limits.machine_request(credential))
+                    wake_source = self.client_address[0] if self.path == "/v1/wake-request" else None
+                    request.enter_context(self.server.limits.machine_request(credential, wake_source=wake_source))
                     result = self._machine_operation(credential)
                 else:
                     raise WireError(404, "unknown operation")

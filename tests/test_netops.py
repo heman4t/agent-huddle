@@ -1,6 +1,6 @@
 """Exercise grant-scoped remote state changes and cancellable waits over pinned loopback TLS."""
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from contextlib import closing
+from contextlib import closing, ExitStack
 from http.client import HTTPSConnection
 import json
 from pathlib import Path
@@ -8,9 +8,11 @@ import sqlite3
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from agent_huddle import pairing, tlspin
+from agent_huddle import netmail, pairing, remote, tlspin
 from agent_huddle.cli import Mailbox, create_configuration, load_configuration
 from agent_huddle.grants import PairingStore
 from agent_huddle.server import PairingServer
@@ -45,7 +47,7 @@ class NetworkOperationTests(unittest.TestCase):
         return self.store.redeem(peer_ip="127.0.0.1", fingerprint=fp, nonce=nonce,
                                  proof=pairing.client_proof(pairing.invite_key(code), fp, nonce))
 
-    def request(self, machine, operation, fields, key):
+    def request(self, machine, operation, fields, key, *, attachment=None):
         conn = HTTPSConnection(*self.hub.server_address[:2], context=tlspin.pinned_context(self.der), timeout=5)
         conn.connect()
         tlspin.check_pin(conn.sock, self.der)
@@ -53,6 +55,8 @@ class NetworkOperationTests(unittest.TestCase):
                    "Authorization": "Bearer " + machine["credential"]}
         if key is not None:
             headers["X-Huddle-Seat-Key"] = key
+        if attachment is not None:
+            headers["X-Huddle-Attachment"] = attachment
         conn.request("POST", "/v1/" + operation, body=json.dumps(fields).encode(), headers=headers)
         return conn
 
@@ -181,6 +185,54 @@ class NetworkOperationTests(unittest.TestCase):
                 revoked.result(timeout=0.1)
             self.store.revoke(self.reader["machine_id"], project="demo")
             revoked.result(timeout=2)
+
+    def test_stopping_a_request_listener_interrupts_both_workers_and_a_stopped_listener_cannot_reconnect(self):
+        self.join(self.reader, "reader")
+        host, port = self.hub.server_address
+        saved = SimpleNamespace(record={**self.reader, "addresses": [f"{host}:{port}"]}, peer_der=self.der)
+        cancel = remote.WakeConnection()
+        args = dict(key=self.key, agent="reader-work", after=None, seconds=45, cancel=cancel)
+        with patch("agent_huddle.clientconf.load_saved_pairing", return_value=saved), ThreadPoolExecutor() as pool:
+            pending = pool.submit(remote.remote_wake_request, "test", **args)
+            try:
+                self.eventually(lambda: self.hub.limits._by_credential)
+            finally:
+                cancel.stop()
+            with self.assertRaises(ConnectionError):
+                pending.result(timeout=2)
+            self.eventually(lambda: not self.hub.limits._by_credential)
+            with self.assertRaises(ConnectionError), patch.object(remote, "HTTPSConnection", side_effect=AssertionError):
+                remote.remote_wake_request("test", **args)
+
+    def test_idle_request_wait_rechecks_only_on_changes_and_rejects_an_attachment_replaced_during_the_wait(self):
+        args = {"role": "reader", "key": self.key}
+        old, new = "a" * 32, "b" * 32
+        with closing(self.request(self.reader, "join", args, self.key, attachment=old)) as conn:
+            self.assertEqual(conn.getresponse().status, 200)
+        fields = {"agent": "reader-work", "after": None, "seconds": 45}
+        with patch.object(netmail, "next_request", wraps=netmail.next_request) as scans:
+            with closing(self.request(self.reader, "wake-request", fields, self.key, attachment=old)) as waiter:
+                self.eventually(lambda: scans.call_count >= 2)
+                initial = scans.call_count
+                time.sleep(0.12)
+                self.assertLessEqual(scans.call_count, initial + 1)
+                with closing(self.request(self.reader, "join", args, self.key, attachment=new)) as conn:
+                    self.assertEqual(conn.getresponse().status, 200)
+                waiter.sock.settimeout(2)
+                self.assertEqual(waiter.getresponse().status, 403)
+
+    def test_passive_request_waits_leave_capacity_for_foreground_mail_on_the_same_machine(self):
+        self.join(self.reader, "reader")
+        fields = {"agent": "reader-work", "after": None, "seconds": 45}
+        with ExitStack() as pool:
+            for _ in range(12):
+                pool.enter_context(closing(self.request(self.reader, "wake-request", fields, self.key)))
+            self.eventually(lambda: sum(self.hub.limits._by_credential.values()) == 12)
+            with closing(self.request(self.reader, "wake-request", fields, self.key)) as excess:
+                excess.sock.settimeout(2)
+                self.assertEqual(excess.getresponse().status, 429)
+            self.assertIn("network_operations", self.post(self.reader, "capabilities", {}, keyed=False))
+        self.eventually(lambda: not self.hub.limits._by_credential)
 
     def test_wait_wakes_on_local_commit_and_returns_only_live_queued_mail(self):
         self.join(self.writer, "builder")
