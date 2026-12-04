@@ -11,6 +11,7 @@ from .cli import ID_PATTERN, load_configuration
 from .mailbox_ops import LISTED, _ExistingMailbox, inbox_page, recipient_message, tool_text
 from .netapi import WireError, _json_request, _send_fields, apply_send
 from .netseats import _CHAT_KEY, grant_snapshot
+from .wake import next_request
 
 
 # The steps a recipient may record, as huddle_ack takes them; queued is where a message starts.
@@ -146,6 +147,46 @@ def _queued(db, seat):
                       (seat.project, seat.identity, time.time())).fetchall()
     messages = [{**dict(zip(LISTED, row)), "from_machine": netaudit.origin(db, seat.project, row[0])} for row in rows[:20]]
     return {"messages": messages, "has_more": len(rows) > 20, "timed_out": not rows}
+
+
+def wake_request_v1(raw, *, key, credential, peer_ip, store, check_peer, attachment=None):
+    """Long-poll for the next addressed root request. Never expose other seats' IDs or a store-wide rowid."""
+    private = (key, credential) if attachment is None else (key, credential, attachment)
+    with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
+        seat = _held_seat(db, grant, load_configuration(store.path.parent), key, attachment)
+        fields = _seat_fields(raw, {"agent", "after", "seconds"}, seat)
+        after, seconds = fields["after"], fields["seconds"]
+        if after is not None and (not isinstance(after, str) or not ID_PATTERN.fullmatch(after)):
+            raise WireError(400, "invalid request checkpoint")
+        if type(seconds) not in (float, int) or not 0 <= seconds <= 45:
+            raise WireError(400, "seconds must be between zero and 45")
+        mid = next_request(db, seat.project, seat.identity, after)
+        if mid is not None or not seconds:
+            return _public({"message_id": mid}, private)
+
+    from .mail_events import MailChanges
+    deadline = time.monotonic() + seconds
+    try:
+        with MailChanges(store.path.parent) as changes:
+            while True:
+                # Subscribe before this query. The write reservation gives a coherent view even when a
+                # filesystem hint arrived before SQLite finished publishing a commit.
+                with store.seat_transaction(credential, peer_ip=peer_ip) as (db, grant):
+                    current = _held_seat(db, grant, load_configuration(store.path.parent), key, attachment)
+                    if current != seat:
+                        raise WireError(403, "a held chat seat is required")
+                    mid = next_request(db, seat.project, seat.identity, after)
+                    if mid is not None or time.monotonic() >= deadline:
+                        return _public({"message_id": mid}, private)
+                # Check socket liveness without issuing repeated mailbox queries when nothing changed.
+                while time.monotonic() < deadline:
+                    check_peer(0)
+                    if changes.wait(min(1, max(0, deadline - time.monotonic()))):
+                        break
+    except ConnectionAbortedError:
+        raise
+    except (OSError, NotImplementedError) as error:
+        raise WireError(503, "mail change notification is unavailable on the hub") from error
 
 
 def wait_v1(raw, *, key, credential, peer_ip, store, pause=time.sleep, attachment=None):

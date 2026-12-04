@@ -27,16 +27,25 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from contextlib import closing
+import hashlib
 import json
 import math
 import os
+from pathlib import Path
+import tempfile
 import socket
 import sys
 import threading
 import time
 
 from .channels import ProtocolError, valid_channel
+from .chatseat import machine_key_path
 from .cli import validate_id
+from .discovery import _plain
+from .grants import _private
+from .leases import Lease
+from .snapshot import _sync_dir
 
 SOCKET = "CLAUDE_CODE_MESSAGING_SOCKET"
 TOKEN = "CLAUDE_CODE_MESSAGING_TOKEN"
@@ -156,6 +165,75 @@ class Waker:
             _note(f"not sent ({type(error).__name__})")  # the kind only: an error's text could hold the path
             return False
         return True
+
+
+def next_request(db, project: str, identity: str, after: str | None) -> str | None:
+    """Return one live addressed top-level request. The caller checks ownership in this same transaction.
+
+    Message IDs are never reused; their rows remain after retention. Looking up the checkpoint by ID also
+    works after VACUUM renumbers rowids. A restored mailbox missing the checkpoint restarts at its first row.
+    """
+    row = db.execute("""SELECT message_id FROM messages WHERE project=? AND recipient=?
+        AND state='queued' AND kind='request' AND reply_to IS NULL AND expires_at>? AND body!=''
+        AND rowid > COALESCE((SELECT rowid FROM messages WHERE project=? AND recipient=? AND message_id=?),0)
+        ORDER BY rowid LIMIT 1""", (project, identity, time.time(), project, identity, after)).fetchone()
+    return row[0] if row else None
+
+
+class WakeCursor:
+    """The last accepted request for this seat on this machine; never a mailbox acknowledgement."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    @classmethod
+    def for_seat(cls, root: Path | str, project: str, identity: str, environ=None):
+        # Paired callers supply the pinned hub ID; independent projects and same-named seats must not share state.
+        source = ["local", str(root.resolve())] if isinstance(root, Path) else ["hub", root]
+        name = hashlib.sha256(json.dumps([source, project, identity]).encode()).hexdigest()
+        directory = _plain(machine_key_path(environ).parent / "wake")
+        return cls(directory / (name + ".cursor"))
+
+    def read(self) -> str | None:
+        try:
+            _private(self.path)
+            with self.path.open("rb") as stream:
+                message_id = stream.read(129).decode("ascii")
+        except FileNotFoundError:
+            return None
+        validate_id(message_id)
+        return message_id
+
+    def deliver(self, select, notify) -> bool | None:
+        """Select under a seat-specific OS lock. A successful host post advances the cursor, a refusal retries."""
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private(self.path.parent, directory=True)
+        lease = Lease.try_acquire(self.path.with_suffix(".lock"))
+        if lease is None:
+            return False
+        with closing(lease):
+            message_id = select(self.read())
+            if message_id is None:
+                return None
+            validate_id(message_id)
+            # Stage the receipt *before* contacting the host so a full or read-only disk cannot start a turn.
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".wake-")
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(message_id.encode("ascii"))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    if not notify(message_id):
+                        return False
+                except TimeoutError:
+                    # The host may already have accepted the turn. Retrying could dispatch it a second time.
+                    _note("delivery uncertain; check the recipient chat before retrying its request")
+                os.replace(tmp, self.path)
+                _sync_dir(self.path.parent)
+                return True
+            finally:
+                Path(tmp).unlink(missing_ok=True)
 
 
 def _invalid(identity: object, channel: object, message_id: object) -> str | None:

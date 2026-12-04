@@ -704,6 +704,34 @@ def _checked_wait(response, record, *, key: str, attachment: str | None) -> dict
     return reply
 
 
+def remote_wake_request(hub_id, *, key: str, agent: str, after: str | None, seconds: float,
+                        attachment=None, home=None, expected_project=None) -> str | None:
+    """Read one eligible request ID for this exact attachment; a legacy inbox cannot distinguish all replies."""
+    headers = _seat_headers(key, attachment)
+    if (not isinstance(agent, str) or not ID_PATTERN.fullmatch(agent)
+            or after is not None and (not isinstance(after, str) or not ID_PATTERN.fullmatch(after))
+            or not _finite_number(seconds) or not 0 <= seconds <= 45):
+        raise ValueError("invalid wake-request fields")
+
+    def checked(response, record):
+        if response.status == 404:
+            raise ValueError("the paired hub does not support wake on request; upgrade the hub")
+        if response.status != 200:
+            raise ValueError(_WAIT_ERRORS.get(response.status, f"Wake request refused (HTTP {response.status})."))
+        reply = _json_request(_response_bytes(response))
+        if not isinstance(reply, dict) or reply.keys() != {"message_id"}:
+            raise ValueError("invalid wake-request response")
+        mid = reply["message_id"]
+        if mid is not None and (not isinstance(mid, str) or not ID_PATTERN.fullmatch(mid)
+                or any(secret and secret in mid for secret in (key, record["credential"], attachment))):
+            raise ValueError("invalid wake-request ID")
+        return mid
+
+    return _post_pinned(hub_id, "/v1/wake-request", {"agent": agent, "after": after, "seconds": seconds},
+                        home=home, expected_project=expected_project, label="wake-request",
+                        extra_headers=headers, timeout=seconds + 5.0, handle_response=checked)
+
+
 def remote_wait(hub_id, *, key: str, agent: str, seconds: int | float,
                 attachment: str | None = None, home=None, expected_project=None) -> dict:
     """Long-poll for eligible queued mail on a held remote seat over POST /v1/wait."""

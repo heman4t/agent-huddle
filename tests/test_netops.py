@@ -1,5 +1,5 @@
 """Exercise grant-scoped remote state changes and cancellable waits over pinned loopback TLS."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing
 from http.client import HTTPSConnection
 import json
@@ -142,6 +142,45 @@ class NetworkOperationTests(unittest.TestCase):
                          {"project": "demo", "identity": "reader-work", "channel": "work", "status": "left"})
         self.post(self.reader, "inbox", {"agent": "reader-work"}, 403)
         self.assertIsNone(self.post(self.reader, "channels", {"role": "reader"})["joined"])
+
+    def test_wake_request_returns_only_the_next_addressed_root_request_after_the_checkpoint(self):
+        self.join(self.writer, "builder")
+        self.join(self.reader, "reader")
+        for i in range(22):
+            self.send(f"note-{i}")
+        for name in ("request-reply", "expired", "settled", "first", "second"):
+            self.send(name)
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET kind='request' WHERE message_id NOT LIKE 'note-%'")
+            db.execute("UPDATE messages SET reply_to='note-0' WHERE message_id='request-reply'")
+            db.execute("UPDATE messages SET expires_at=1 WHERE message_id='expired'")
+            db.execute("UPDATE messages SET state='received' WHERE message_id='settled'")
+        fields = {"agent": "reader-work", "after": None, "seconds": 0}
+        self.assertEqual(self.post(self.reader, "wake-request", fields), {"message_id": "first"})
+        fields["after"] = "first"
+        self.assertEqual(self.post(self.reader, "wake-request", fields), {"message_id": "second"})
+        self.post(self.reader, "wake-request", {**fields, "agent": "builder-work"}, 403)
+        self.post(self.reader, "wake-request", {**fields, "after": 3}, 400)
+        fields["after"] = "second"
+        self.assertEqual(self.post(self.reader, "wake-request", fields), {"message_id": None})
+
+    def test_request_subscription_wakes_on_a_new_root_request_and_revocation(self):
+        self.join(self.writer, "builder")
+        self.join(self.reader, "reader")
+        fields = {"agent": "reader-work", "after": None, "seconds": 4}
+        with ThreadPoolExecutor() as pool:
+            pending = pool.submit(self.post, self.reader, "wake-request", fields)
+            self.send("ignored-handoff")
+            with self.assertRaises(FutureTimeout):
+                pending.result(timeout=0.15)
+            self.post(self.writer, "send", {"sender": "builder-work", "recipient": "reader-work",
+                                            "id": "work", "kind": "request", "body": "sample"})
+            self.assertEqual(pending.result(timeout=2), {"message_id": "work"})
+            revoked = pool.submit(self.post, self.reader, "wake-request", {**fields, "after": "work"}, 401)
+            with self.assertRaises(FutureTimeout):
+                revoked.result(timeout=0.1)
+            self.store.revoke(self.reader["machine_id"], project="demo")
+            revoked.result(timeout=2)
 
     def test_wait_wakes_on_local_commit_and_returns_only_live_queued_mail(self):
         self.join(self.writer, "builder")

@@ -17,7 +17,7 @@ from . import __version__, pairing, tlspin
 from .grants import CREDENTIAL
 from .netlease import lease_v1, valid_attachment
 from .netapi import MAX_FRAME, TRANSPORT_OWNERSHIP, V1_OPERATIONS, PairRateLimiter, WireError, _json_request, pair_v1
-from .netmail import mail_v1, wait_v1
+from .netmail import mail_v1, wait_v1, wake_request_v1
 from .netseats import channels_v1, join_v1, roster_v1
 
 
@@ -212,6 +212,8 @@ class _Request(BaseHTTPRequestHandler):
                         attachment=attachment)
             if self.path == "/v1/channels":
                 return channels_v1(body, **auth)
+            if self.path == "/v1/wake-request":
+                return wake_request_v1(body, check_peer=self._wait_peer, **auth)
             if self.path == "/v1/wait":
                 return wait_v1(body, pause=self._wait_peer, **auth)
             if self.path == "/v1/lease":

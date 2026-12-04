@@ -55,6 +55,29 @@ class RemoteAdapterLeaseTests(unittest.TestCase):
                 app.close()
             self.assertEqual(self.renewed_at(), 0)
 
+    def test_paired_adapter_delivers_and_checkpoints_one_addressed_request(self):
+        sender = self.hub.pair("claude-code")
+        self.hub.start(sender)
+        self.hub.join(sender)
+        with patch.dict(os.environ, self.peer.env, clear=True):
+            app = adapter.Adapter("codex", cwd=str(self.peer.work), environ=self.peer.env)
+            try:
+                app.join({"channel": "work"}, self.peer.meta)
+                chat = next(iter(app._chats.values()))
+                self.hub.call(sender, "send", recipient_role="codex", message_id="note", body="hello")
+                self.hub.call(sender, "send", recipient_role="codex", message_id="ask", body="check", kind="request")
+                calls = []
+
+                def notify(identity, channel, mid):
+                    calls.append((identity, channel, mid))
+                    return True
+
+                self.assertIs(app._notify_request(chat, chat.seat, None, notify, seconds=0.1), True)
+                self.assertIsNone(app._notify_request(chat, chat.seat, None, notify, seconds=0.1))
+                self.assertEqual(calls, [("codex-work", "work", "ask")])
+            finally:
+                app.close()
+
     def test_stdio_reports_hub_capabilities_and_pages_live_seats(self):
         brief = self.peer.work / ".agents" / "huddle" / "brief.json"
         brief.parent.mkdir(parents=True)

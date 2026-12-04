@@ -445,6 +445,65 @@ class AdapterTests(unittest.TestCase):
         poll(resumed, True)
         self.assertEqual(self.call(resumed, "huddle_inbox")["messages"][0]["state"], "queued")
 
+    def test_request_wake_tracks_only_unseen_live_root_requests_for_its_held_seat(self):
+        from unittest.mock import Mock
+        workspace = self.top / "requests"
+        workspace.mkdir()
+        bind(workspace, self.root, "demo", "build", {"claude-code": "cursor"})
+        self.env["CLAUDE_CODE_SESSION_ID"] = "resume-this-receiver"
+        receiver = self.adapter("claude-code", cwd=str(workspace))
+        self.call(receiver, "huddle_join")
+        for i in range(31):
+            self.message(f"other-{i}", "codex-build", "cursor-build")
+        for name in ("reply", "expired", "received", "wrong-seat", "first", "second"):
+            target = "cursor-review" if name == "wrong-seat" else "cursor-build"
+            self.message(name, "codex-build", target)
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE messages SET kind='request' WHERE message_id NOT LIKE 'other-%'")
+            db.execute("UPDATE messages SET reply_to='other-0' WHERE message_id='reply'")
+            db.execute("UPDATE messages SET expires_at=1 WHERE message_id='expired'")
+            db.execute("UPDATE messages SET state='received' WHERE message_id='received'")
+
+        def deliver(adapter, callback):
+            chat = next(iter(adapter._chats.values()))
+            seat = chat.seat
+            return adapter._notify_request(chat, seat, adapter._leases[seat.lease_file], callback)
+
+        failed = Mock(return_value=False)
+        delivered = Mock(return_value=True)
+        self.assertIs(deliver(receiver, failed), False)
+        failed.assert_called_once_with("cursor-build", "build", "first")
+        self.assertIs(deliver(receiver, delivered), True)
+        self.assertEqual(delivered.call_args.args[-1], "first")
+        receiver.close()
+        resumed = self.adapter("claude-code", cwd=str(workspace))
+        self.call(resumed, "huddle_join")
+        self.assertIs(deliver(resumed, delivered), True)
+        self.assertEqual(delivered.call_args.args[-1], "second")
+        self.assertIsNone(deliver(resumed, delivered))
+        self.assertEqual(delivered.call_count, 2)
+
+    def test_uncertain_host_delivery_advances_cursor_but_selection_or_known_failure_does_not(self):
+        from agent_huddle.wake import WakeCursor
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from unittest.mock import Mock
+        cursor = WakeCursor.for_seat(self.root, "demo", "cursor-build", self.env)
+        notify = Mock(side_effect=TimeoutError("unknown host result"))
+        with self.assertRaises(TimeoutError):
+            cursor.deliver(Mock(side_effect=TimeoutError("lookup timed out")), notify)
+        self.assertIsNone(cursor.read())
+        notify.assert_not_called()
+        log = StringIO()
+        with redirect_stderr(log):
+            self.assertTrue(cursor.deliver(lambda after: "req-1", notify))
+        self.assertIn("uncertain", log.getvalue())
+        self.assertEqual(cursor.read(), "req-1")
+        self.assertFalse(cursor.deliver(lambda after: "req-2", lambda mid: False))
+        self.assertEqual(cursor.read(), "req-1")
+        self.assertTrue(cursor.deliver(lambda after: "req-2", lambda mid: True))
+        self.assertEqual(cursor.read(), "req-2")
+
     def test_wake_needs_claude_opt_in_and_a_socket_and_token(self):
         from agent_huddle import adapter as module
         with mock.patch.object(module, "serve_stdio"), mock.patch.object(threading.Thread, "start") as start:
