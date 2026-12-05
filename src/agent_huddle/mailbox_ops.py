@@ -69,7 +69,7 @@ class _ExistingMailbox(Mailbox):
 
 
 @contextmanager
-def _mail(bound, *, read_only, leaving=False):
+def _mail(bound, *, read_only, leaving=False, settled=False):
     if bound.identity is None:
         raise ProtocolError("this server has not joined its assigned seat; call huddle_join")
     routes = load_configuration(bound.root)
@@ -77,12 +77,14 @@ def _mail(bound, *, read_only, leaving=False):
     # Leave deletes only the exact held row (as the CLI leave), so a roster edit cannot trap it.
     if not leaving and channel_seats(agents, bound.channel).get(bound.role) != bound.identity:
         raise ProtocolError("the bound seat is no longer in the configured roster")
-    uri = (bound.root / "mailbox.sqlite3").as_uri() + ("?mode=ro" if read_only else "?mode=rw")
+    uri = (bound.root / "mailbox.sqlite3").as_uri() + ("?mode=ro" if read_only and not settled else "?mode=rw")
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
         box = _ExistingMailbox(db, routes)
         if read_only:
+            # Filesystem notifications can precede publication of a WAL commit. Wait for any writer
+            # to finish before taking the observation snapshot, then prohibit mutations as usual.
+            db.execute("BEGIN IMMEDIATE" if settled else "BEGIN")
             db.execute("PRAGMA query_only=ON")
-            db.execute("BEGIN")
             # Same read snapshot for checking layout, current holder and retrieving its messages.
             _schema(db)
             box.require_session(bound.project, bound.identity, bound.session)

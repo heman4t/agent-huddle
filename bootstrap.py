@@ -24,7 +24,7 @@ import tempfile
 import venv
 from zipfile import BadZipFile, ZipFile
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 OWNER = {"package": "agent-huddle", "schema": 1}  # Preserve ownership across bundle versions.
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 CHANNEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?\Z")
@@ -427,7 +427,8 @@ SKILL_0_4 = "0f7e32901acaeec01c4ad11322a719d42573364d84b15aaa5129c7a87bf7ce58"
 # The SHA-256 of the BOUND_SKILL 0.5.0 wrote, as the project skill and as its Claude Code copy; a rebind replaces both.
 SKILL_0_5 = "fcc6ca63275605ac54bf7bf64969955f5f4611acab1604d31f38e0dbfdec3d8d"
 SKILL_0_6 = "af8a02059e24da13069c9b111648c8f0de93bc6c523d890c27f08e037071cb7a"
-EARLIER_SKILLS = (SKILL_0_4, SKILL_0_5, SKILL_0_6)
+SKILL_0_7 = "18e2f6f935778af73a6e1108980c4b5f7e7fd88bc8b2f1aae0d2b1699f323554"
+EARLIER_SKILLS = (SKILL_0_4, SKILL_0_5, SKILL_0_6, SKILL_0_7)
 
 
 def launcher_bytes(python, template=LAUNCHER):
@@ -504,14 +505,24 @@ answered with `send --reply-to ID --complete` (MCP: `huddle_send` with
 message with `withdraw --id ID` (MCP: `huddle_withdraw`).
 
 When the owner asks you to stay active, check your joined seat's `huddle_inbox` for unfinished mail.
-If the host exposes `huddle_wait`, call it for up to 45 seconds at a time. On a notice, check the inbox
-and use `huddle_read` to read the body. Use `huddle_ack` for `received` after reading and `running` when
-authorized work starts. Report completion or failure only after you know the outcome. An empty wait
-found no queued mail. Wait again only while the owner's task is active. End the wait loop when the task
-finishes or the owner asks you to stop.
+If the owner wants automatic calls in Codex or Claude Code, preview `setup --host HOST --wake-on-request`
+for that host. Apply with `--yes` when authorized. After the host reloads the registration, join in the
+intended chat and check `request_wake` in the join receipt or `huddle_info`. With the listener running,
+leave the chat open. The adapter waits for a new top-level request to its seat without a chat scheduler.
+Send a new task with `kind=request` and no `reply_to`. Answer with `reply_to` set to the request ID.
+Replies, notes and handoffs stay quiet.
 
-An operator-configured MCP server without `huddle_wait` can check `huddle_inbox` every 30 seconds.
-With the CLI, use the joined seat's `watch --once --seconds 45`, then `inbox` and `show`.
+In a host that resumes this chat when a background command exits, use the trusted local CLI for a seat
+you joined with your own CLI session label. Run the `watch_request_command` argument array from
+your team-join receipt, or `commands.watch_request` from your installed channel context after joining.
+It runs `watch --requests-only --once` and sleeps until a request arrives. Arm it again after handling the request while the task is active.
+A host without completion notifications can show the result when the chat next runs.
+
+On a notice, use `huddle_inbox` and `huddle_read` to read the request. Use `huddle_ack` for `received`
+after reading and `running` when authorized work starts. Report completion or failure after you know
+the outcome. For an explicit foreground check, `huddle_wait` waits up to 45 seconds. With the local CLI,
+use the joined seat's `watch --once --seconds 45`, then `inbox` and `show`. An empty wait found no
+queued mail. End foreground waiting when the task finishes or the owner asks you to stop.
 """.encode("utf-8")
 BEGIN_GUIDANCE = b"<!-- agent-huddle:workspace-join:start -->"
 END_GUIDANCE = b"<!-- agent-huddle:workspace-join:end -->"
@@ -882,6 +893,7 @@ def setup(args):
             "channels": prefix + ["channels", "--project", args.project, "--agent", args.agent],
         }
         if args.channel is not None:
+            commands["watch_request"] = prefix + ["watch", *route, *sid, "--requests-only", "--once"]
             for action in ("join", "leave"):
                 commands[action] = prefix + [action, "--project", args.project, "--agent", args.agent,
                                               "--channel", args.channel, *sid]

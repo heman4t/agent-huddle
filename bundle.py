@@ -8,7 +8,7 @@ import tarfile
 import tempfile
 import zipfile
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 ROOT = Path(__file__).resolve().parent
 SOURCE = """LICENSE AGENTS.md CLAUDE.md GEMINI.md START_HERE.md README.md INSTALL.md DEVELOPING.md NOTICE.md PROVIDERS.md CHANGELOG.md
 docs/tutorial.md docs/hosts.md docs/commands.md docs/concepts.md docs/security.md docs/offline-team.md docs/troubleshooting.md docs/upgrading.md docs/ALTERNATIVES.md
@@ -17,6 +17,8 @@ examples/provider-mcp.json pyproject.toml bootstrap.py huddle.py bundle.py examp
 .claude-plugin/marketplace.json .cursor-plugin/marketplace.json plugins/agent-huddle/.claude-plugin/plugin.json plugins/agent-huddle/plugin.json plugins/agent-huddle/.antigravity-plugin/plugin.json plugins/agent-huddle/gemini-extension.json plugins/agent-huddle/skills/agent-huddle/SKILL.md
 src/agent_huddle/__init__.py src/agent_huddle/__main__.py src/agent_huddle/cli.py src/agent_huddle/mcp_server.py src/agent_huddle/channels.py src/agent_huddle/discovery.py src/agent_huddle/team.py src/agent_huddle/diagnostics.py src/agent_huddle/snapshot.py src/agent_huddle/foundation.py src/agent_huddle/hosts.py src/agent_huddle/notice_state.py
 src/agent_huddle/mcp_stdio.py src/agent_huddle/hostconfig.py src/agent_huddle/leases.py src/agent_huddle/chatseat.py src/agent_huddle/workspace.py src/agent_huddle/mailbox_ops.py src/agent_huddle/adapter.py src/agent_huddle/wake.py src/agent_huddle/netapi.py src/agent_huddle/pairing.py
+src/agent_huddle/mail_events.py tests/test_mail_events.py
+src/agent_huddle/codex_wake.py tests/test_codex_wake.py tests/test_watch_requests.py
 src/agent_huddle/grants.py src/agent_huddle/tlspin.py tests/test_grants.py tests/test_tlspin.py
 src/agent_huddle/netcli.py src/agent_huddle/server.py src/agent_huddle/service.py src/agent_huddle/remote.py src/agent_huddle/clientconf.py
 src/agent_huddle/netseats.py tests/test_netseats.py tests/test_remote_join_http.py

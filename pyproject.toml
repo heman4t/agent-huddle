@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "agent-huddle"
-version = "0.7.0"
+version = "0.8.0"
 description = "A mailbox for AI coding chats on one computer or across paired machines, with named channels and seats"
 readme = "README.md"
 requires-python = ">=3.10"

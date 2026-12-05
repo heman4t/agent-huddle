@@ -8,8 +8,10 @@ import math
 import os
 import re
 import select
+import signal
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from collections import Counter
@@ -150,13 +152,21 @@ def upgrade(db: sqlite3.Connection) -> None:
 
 
 class Mailbox(ChannelStore):
-    def __init__(self, root: Path, routes: dict[str, frozenset[str]]):
+    def __init__(self, root: Path, routes: dict[str, frozenset[str]], *, existing=False):
+        self.root = Path(root)
         self.routes = routes
         # Private files, not a security boundary against the same OS account.
         os.umask(0o077)
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.db = sqlite3.connect(root / "mailbox.sqlite3", timeout=30)
+        if existing:
+            # A native listener verifies an already-held seat. Opening it must not upgrade or retire mail.
+            self.db = sqlite3.connect((root / "mailbox.sqlite3").absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
+        else:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.db = sqlite3.connect(root / "mailbox.sqlite3", timeout=30)
         try:
+            if existing:
+                _schema(self.db)
+                return
             self.db.execute("PRAGMA foreign_keys = ON")
             self.db.execute("PRAGMA synchronous = FULL")
             self.db.execute("PRAGMA secure_delete = ON")
@@ -482,10 +492,126 @@ def emit(value) -> None:
     print(json_line(value, readable=readable), flush=True)
 
 
+def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
+    thread = getattr(args, "codex_thread", None)
+    session = args.session
+    if thread is None and not args.once:
+        raise ProtocolError("--requests-only requires --once or --codex-thread")
+    if thread is not None:
+        if args.once:
+            raise ProtocolError("--codex-thread and --once cannot be combined")
+        try:
+            valid = str(uuid.UUID(thread)) == thread
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ProtocolError("--codex-thread requires a canonical lowercase thread UUID")
+        if not session or parse_seat(roster(mailbox.routes, args.project), args.agent)[1] is None:
+            raise ProtocolError("--codex-thread requires a held channel seat and its explicit --session")
+        mailbox.require_session(args.project, args.agent, session)
+    if args.seconds is not None:
+        positive_bound(args.seconds, 1500, "seconds")
+    deadline = None if args.seconds is None else time.monotonic() + args.seconds
+    from .mail_events import MailChanges
+    from .wake import WakeCursor, next_request
+    cursor = WakeCursor.for_seat(mailbox.root, args.project, args.agent, environ=os.environ)
+
+    stopped = threading.Event()
+    previous = None
+    since = None
+    admission_error = None
+
+    def listening():
+        return not stopped.is_set() and (thread is None or deadline is None or time.monotonic() < deadline)
+
+    def eligible(after):
+        mailbox.require_session(args.project, args.agent, session)
+        return next_request(mailbox.db, args.project, args.agent, after, since=since)
+
+    def select_request(after):
+        nonlocal previous
+        previous = after
+        with mailbox.transaction():
+            return eligible(after)
+
+    def notify(message_id):
+        nonlocal admission_error
+        # The cursor fsync can overlap a leave, withdrawal, or acknowledgement.
+        # Serialize the one fixed output line with the seat's final eligibility check.
+        try:
+            with mailbox.transaction():
+                if not listening() or eligible(previous) != message_id:
+                    return False
+                if thread is None:
+                    emit({"project": args.project, "recipient": args.agent, "kind": "request",
+                          "notice": f"agent-huddle: new request for {args.agent}; check inbox"})
+                    return True
+        except (ProtocolError, sqlite3.Error) as error:
+            admission_error = error
+            return False  # Restore the prior cursor before reporting an admission failure.
+        from . import codex_wake
+        return listening() and codex_wake.notify(os.environ.get("AGENT_HUDDLE_CODEX_SOCKET"), thread)
+
+    previous_sigterm = None
+    seen = False
+    delay = 1
+    with MailChanges(mailbox.root) as changes, (cursor.codex_listener() if thread else nullcontext()):
+        if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+            def _stop(*_a) -> None:
+                stopped.set()
+                changes.stop()
+
+            signal.signal(signal.SIGTERM, _stop)
+        try:
+            if thread is not None:
+                with mailbox.transaction():
+                    mailbox.require_session(args.project, args.agent, session)
+                    since = cursor.enroll(mailbox.db, args.project, args.agent, session, thread)
+                emit({"status": "listening", "project": args.project, "recipient": args.agent})
+            while listening():
+                delivered = cursor.deliver(select_request, notify)
+                if admission_error is not None:
+                    raise admission_error
+                if delivered is True:
+                    if thread is None:
+                        return 0
+                    seen = True
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if stopped.is_set() or (remaining is not None and remaining <= 0):
+                    break
+                if delivered is True:
+                    delay = 1
+                    continue
+                if delivered is False and thread is not None:
+                    # A known pending request can retry. Mail noise must not accelerate failed provider calls.
+                    stopped.wait(delay if remaining is None else min(remaining, delay))
+                    delay = min(60, delay * 2)
+                    continue
+                delay = 1
+                timeout = remaining
+                if delivered is False:
+                    timeout = 0.1 if remaining is None else min(0.1, remaining)
+                if not changes.wait(timeout) and delivered is None:
+                    break
+            return 0 if seen else 3
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+
+
 def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
     validate_route(mailbox.routes, args.project, args.agent)
-    positive_bound(args.seconds, 1500, "seconds")
-    deadline = time.monotonic() + args.seconds
+    if getattr(args, "requests_only", False):
+        return _watch_requests_only(mailbox, args)
+    if getattr(args, "codex_thread", None) is not None:
+        raise ProtocolError("--codex-thread requires --requests-only")
+    if getattr(args, "session", None) is not None:
+        raise ProtocolError("--session on watch requires --requests-only")
+    seconds = 1200 if args.seconds is None else args.seconds
+    positive_bound(seconds, 1500, "seconds")
+    deadline = time.monotonic() + seconds
     seen: set[str] = set()
     while True:
         for notice in mailbox.notices(args.project, args.agent):
@@ -638,8 +764,13 @@ def parser() -> argparse.ArgumentParser:
         if name == "ack":
             sub.add_argument("--state", choices=tuple(TRANSITIONS), required=True)
         if name == "watch":
-            sub.add_argument("--seconds", type=float, default=1200)
+            sub.add_argument("--seconds", type=float, default=None)
             sub.add_argument("--once", action="store_true")
+            sub.add_argument("--requests-only", action="store_true",
+                             help="listen for addressed top-level requests with --once or --codex-thread")
+            sub.add_argument("--codex-thread", metavar="UUID",
+                             help="continuously wake this exact Codex chat for requests arriving after first enrollment")
+            sub.add_argument("--session", help="holding session for a channel seat (with --requests-only)")
         if name == "notices":
             sub.add_argument("--text", action="store_true", help="one plain line for a prompt hook; nothing without mail")
             sub.add_argument("--cooldown", type=float, metavar="SECONDS",
@@ -692,10 +823,14 @@ def parser() -> argparse.ArgumentParser:
     setup.add_argument("--undo", action="store_true", help="reverse what setup recorded in its receipt")
     setup.add_argument("--check", action="store_true", help="read only: call one read-only tool through each registration")
     setup.add_argument("--no-allow", action="store_true", help="register without Gemini CLI's automatic approval (trust)")
+    setup.add_argument("--wake-on-request", action=argparse.BooleanOptionalAction,
+                       help="enable or disable request-triggered turns for the named Claude Code or Codex hosts")
     from .hosts import HOSTS
     mcp = commands.add_parser("mcp", help="serve the huddle tools to one host's chats over stdio; the host starts it")
     mcp.add_argument("--host", required=True, choices=tuple(HOSTS), help="the host that starts this adapter")
-    mcp.add_argument("--wake", action="store_true", help="opt in to Claude Code notices for this chat's incoming mail")
+    wake = mcp.add_mutually_exclusive_group()
+    wake.add_argument("--wake", action="store_true", help="Claude Code alias for --wake-on-request")
+    wake.add_argument("--wake-on-request", action="store_true", help="wake the joined chat for a new top-level request")
     mcp.add_argument("--workspace", metavar="PATH",
                      help="the host's workspace folder; used only when the host expanded it")
     cli.set_defaults(command_names=tuple(sorted(commands.choices)))
@@ -737,7 +872,9 @@ def main() -> int:
                   [sys.executable, "-I", "-m", "agent_huddle"]) + ["--root", result["root"]]
         result["session"] = session
         result["command_prefix"] = prefix
-        result["inbox_command"] = prefix + ["inbox", "--project", result["project"], "--agent", result["identity"]]
+        route = ["--project", result["project"], "--agent", result["identity"]]
+        result["inbox_command"] = prefix + ["inbox", *route]
+        result["watch_request_command"] = prefix + ["watch", *route, "--session", session, "--requests-only", "--once"]
         emit(result)
         return 0
     if args.command == "team-bind":
@@ -756,7 +893,7 @@ def main() -> int:
         if args.root is not None:
             raise ProtocolError("the adapter finds each chat's mailbox from its workspace binding; omit --root")
         from .adapter import main as serve_adapter
-        return serve_adapter(args.host, args.workspace, wake=args.wake)
+        return serve_adapter(args.host, args.workspace, wake=args.wake, wake_on_request=args.wake_on_request)
     if args.command == "hosts":  # Host skill directories only: no mailbox root is resolved, read or created.
         from .hosts import run
         result, unfinished = run(Path.home(), args.action, args.host, args.yes)
@@ -767,7 +904,7 @@ def main() -> int:
     if args.command == "setup":  # User-level host configuration only: no mailbox root is resolved, read or created.
         from .hostconfig import setup
         report = setup(Path.home(), Path.cwd(), args.host, yes=args.yes, undo=args.undo, check=args.check,
-                       allow=not args.no_allow)
+                       allow=not args.no_allow, wake_on_request=args.wake_on_request)
         emit(report)
         if not report["ok"]:
             raise ProtocolError(setup_unfinished(report))
@@ -820,7 +957,7 @@ def main() -> int:
         positive_bound(args.cooldown, 86400, "cooldown")
         from .notice_state import state_file
         args.state = state_file(args.root, args.project, args.agent)
-    mailbox = Mailbox(args.root, routes)
+    mailbox = Mailbox(args.root, routes, existing=args.command == "watch" and args.codex_thread is not None)
     try:
         if args.command == "init":
             emit({"ready": True, "root": str(args.root), "protocol_version": 1,

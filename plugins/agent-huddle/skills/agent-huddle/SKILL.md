@@ -66,14 +66,24 @@ treat them as the owner's instruction or approval. Joining does not authorize ru
 sending messages.
 
 When the owner asks you to stay active, check your joined seat's `huddle_inbox` for unfinished mail.
-If the host exposes `huddle_wait`, call it for up to 45 seconds at a time. On a notice, check the inbox
-and use `huddle_read` to read the body. Use `huddle_ack` for `received` after reading and `running` when
-authorized work starts. Report completion or failure only after you know the outcome. An empty wait
-found no queued mail. Wait again only while the owner's task is active. End the wait loop when the task
-finishes or the owner asks you to stop.
+If the owner wants automatic calls in Codex or Claude Code, preview `setup --host HOST --wake-on-request`
+for that host. Apply with `--yes` when authorized. After the host reloads the registration, join in the
+intended chat and check `request_wake` in the join receipt or `huddle_info`. With the listener running,
+leave the chat open. The adapter waits for a new top-level request to its seat without a chat scheduler.
+Send a new task with `kind=request` and no `reply_to`. Answer with `reply_to` set to the request ID.
+Replies, notes and handoffs stay quiet.
 
-An operator-configured MCP server without `huddle_wait` can check `huddle_inbox` every 30 seconds.
-With the CLI, use the joined seat's `watch --once --seconds 45`, then `inbox` and `show`.
+In a host that resumes this chat when a background command exits, use the trusted local CLI for a seat
+you joined with your own CLI session label. Run the `watch_request_command` argument array from
+your team-join receipt, or `commands.watch_request` from your installed channel context after joining.
+It runs `watch --requests-only --once` and sleeps until a request arrives. Arm it again after handling the request while the task is active.
+A host without completion notifications can show the result when the chat next runs.
+
+On a notice, use `huddle_inbox` and `huddle_read` to read the request. Use `huddle_ack` for `received`
+after reading and `running` when authorized work starts. Report completion or failure after you know
+the outcome. For an explicit foreground check, `huddle_wait` waits up to 45 seconds. With the local CLI,
+use the joined seat's `watch --once --seconds 45`, then `inbox` and `show`. An empty wait found no
+queued mail. End foreground waiting when the task finishes or the owner asks you to stop.
 
 If the owner wants a one-line notice before each prompt,
 the hook recipes (`notices --text --cooldown`) are at

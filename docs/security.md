@@ -160,7 +160,7 @@ requested app with `--host NAME` and keep its own approval prompts with `--no-al
 | Command | Writes |
 | --- | --- |
 | `bootstrap.py` | The install directory, the mailbox root, and in the bound workspace `.agent-huddle/` and the project skill in `.agents/skills/agent-huddle/` and `.claude/skills/agent-huddle/`. With `--add-agent-guidance` it also appends a marked block to `AGENTS.md`, `GEMINI.md` and an existing `CLAUDE.md` (one that does not already import `@AGENTS.md`); a project without `CLAUDE.md` gets one holding only `@AGENTS.md`. It never rewrites what is already there. |
-| Mailbox commands | The mailbox root only (and `$XDG_STATE_HOME/agent-huddle/notices/` for `notices --cooldown`). `doctor`, `team-info`, `capabilities` and `prompt` without `--out` write nothing; on a WAL-mode mailbox `doctor` and `team-info` may cause SQLite to create its `-wal`/`-shm` files. |
+| Mailbox commands | The mailbox root, plus `$XDG_STATE_HOME/agent-huddle/notices/` for `notices --cooldown` and the private wake cursor for `watch --requests-only`. `doctor`, `team-info`, `capabilities` and `prompt` without `--out` write nothing; on a WAL-mode mailbox `doctor` and `team-info` may cause SQLite to create its `-wal`/`-shm` files. |
 | `team-bind` | `.agent-huddle/team.json` in the workspace it binds, once; it never overwrites a binding. |
 | `prompt --out`, `backup --out` | The file or new snapshot folder you name. |
 | `hosts install` / `uninstall` | Only the `agent-huddle` skill folder in the user-level skill folders it lists, and only when you run it. `hosts plan` writes nothing. |
@@ -170,6 +170,12 @@ requested app with `--host NAME` and keep its own approval prompts with `--no-al
 | `remote invite --line-file PATH` | Also creates the named private file in an existing owner-only directory on macOS or Linux. It holds the one-use secret and full certificate pin. Remove your copies after pairing. |
 | `serve --install --yes`, `serve --uninstall --yes` | The user login service on macOS or Linux and its receipt under `hub/`. The preview shows the unit path and service-manager commands. |
 | `remote join`, `remote bind`, `remote forget` | Join saves a private pairing and optionally a checkout marker. Bind writes that marker using a saved pairing. Forget removes the private pairing. `remote join --setup` previews host registration without consuming an invite. |
+
+Request-only listeners, including `watch --requests-only --once`, store a private per-seat delivery
+cursor and lock under `wake/` beside the machine key. The cursor contains a message ID. The host
+gets a fixed notice and chooses when to run its model. A sender who can address a top-level request
+to an enabled seat can cause a model turn and its associated cost. The recipient's existing approval
+rules still govern its tools. [Request controls](hosts.md#waking-an-idle-chat).
 
 The owner decides whether to register the adapter, add a hook or grant a sandbox permission. The setup
 preview shows the proposed registration before the owner applies it.

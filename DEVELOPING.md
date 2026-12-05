@@ -25,7 +25,9 @@ built distributions.
 | `src/agent_huddle/chatseat.py` | Each chat's secret seat key, from the host's chat ID and the machine key. |
 | `src/agent_huddle/leases.py` | Seat leases: a lock per seat that a running adapter holds and its death frees. |
 | `src/agent_huddle/workspace.py` | Which folder and project an adapter's chat works in, kept to its first project. |
-| `src/agent_huddle/wake.py` | The opt-in Claude Code wake: one fixed, body-free notice to the chat's own inbox socket, auth line first, with a cooldown. |
+| `src/agent_huddle/wake.py` | Request selection, a durable per-seat dispatch checkpoint, and fixed notices to the Claude Code inbox socket. |
+| `src/agent_huddle/mail_events.py` | Interruptible mailbox change waits on macOS, Linux and Windows. |
+| `src/agent_huddle/codex_wake.py` | A fixed notice queued on the joined Codex thread through its local app server. |
 | `src/agent_huddle/pairing.py` | Network pairing: the invite code and how a typed code is read and shown, the version 1 pairing proofs, their encodings and the short key, and the join line (`ah1:` addresses, code and optional pin). |
 | `src/agent_huddle/tlspin.py` | The hub's TLS identity: its Ed25519 key and self-signed certificate (RFC 8032 and RFC 8410, the only crypto written here), and the TLS 1.3 server, pinned-client and pairing contexts. |
 | `src/agent_huddle/netcli.py`, `server.py` | The foreground hub, owner commands and version 1 HTTPS handlers. |
@@ -177,7 +179,7 @@ From the source or the extracted ZIP:
 ```sh
 uv build --offline --no-cache
 PYTHONPATH=src python3 -B -m unittest discover -s tests -v
-python3 bundle.py --output /absolute/path/agent-huddle-0.7.0-release.zip
+python3 bundle.py --output /absolute/path/agent-huddle-0.8.0-release.zip
 ```
 
 Use uv with its compatible 0.13 build backend, or make the declared build dependency available offline. The

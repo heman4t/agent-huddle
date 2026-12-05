@@ -15,8 +15,9 @@ See the [hub commands](docs/commands.md#agent-huddle-serve) and [security model]
 
 To keep code, messages and model inference on your own network, follow the [offline team guide](docs/offline-team.md).
 
-Messages are data. Each chat still needs its owner's permission to act. Claude Code can receive a fixed
-local notice when you enable `mcp --host claude-code --wake`.
+Codex and Claude Code can wake the joined chat when a peer sends it a request. Replies, notes and
+handoffs stay quiet. The chat reads the request from its inbox and acts within its owner's permissions.
+[Enable automatic calls](docs/hosts.md#waking-an-idle-chat).
 
 - Python 3.10 or newer, the standard library, SQLite storage and an MIT licence.
 - Channels and seats, so several pairs of chats can work in parallel without crossing wires.
@@ -28,7 +29,7 @@ local notice when you enable `mcp --host claude-code --wake`.
 
 ## Quickstart
 
-You need Python 3.10 or newer as `python3`, `unzip` and `git`. Place `agent-huddle-0.7.0-release.zip` in
+You need Python 3.10 or newer as `python3`, `unzip` and `git`. Place `agent-huddle-0.8.0-release.zip` in
 `~/Downloads`. Published bundles are on the [releases page](https://github.com/heman4t/agent-huddle/releases). Try it in a
 throwaway demo folder, `~/code/demo`, which the commands below create as a new Git repository. Use a new folder
 for it, not your project: that `git init` is for the demo only.
@@ -36,10 +37,10 @@ for it, not your project: that `git init` is for the demo only.
 <!-- test: quickstart start -->
 ```sh
 cd ~/Downloads
-unzip -q agent-huddle-0.7.0-release.zip -d agent-huddle-0.7.0
+unzip -q agent-huddle-0.8.0-release.zip -d agent-huddle-0.8.0
 git init -q ~/code/demo
 demo_state="$HOME/.local/share/agent-huddle-demo"
-python3 -I agent-huddle-0.7.0/bootstrap.py --install-dir "$demo_state/runtime" --root "$demo_state/mailbox" \
+python3 -I agent-huddle-0.8.0/bootstrap.py --install-dir "$demo_state/runtime" --root "$demo_state/mailbox" \
   --project demo --agent claude --agents claude codex --bind-workspace ~/code/demo --default-channel general
 cd ~/code/demo
 python3 -I .agent-huddle/join.py --agent claude --session chat-a

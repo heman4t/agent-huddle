@@ -4,6 +4,7 @@ from copy import copy
 import json
 import os
 import sqlite3
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -54,6 +55,60 @@ class RemoteAdapterLeaseTests(unittest.TestCase):
             finally:
                 app.close()
             self.assertEqual(self.renewed_at(), 0)
+
+    def test_paired_adapter_delivers_and_checkpoints_one_addressed_request(self):
+        sender = self.hub.pair("claude-code")
+        self.hub.start(sender)
+        self.hub.join(sender)
+        with patch.dict(os.environ, self.peer.env, clear=True):
+            app = adapter.Adapter("codex", cwd=str(self.peer.work), environ=self.peer.env)
+            try:
+                app.join({"channel": "work"}, self.peer.meta)
+                chat = next(iter(app._chats.values()))
+                self.hub.call(sender, "send", recipient_role="codex", message_id="note", body="hello")
+                self.hub.call(sender, "send", recipient_role="codex", message_id="ask", body="check", kind="request")
+                calls = []
+
+                def notify(identity, channel, mid):
+                    calls.append((identity, channel, mid))
+                    return True
+
+                self.assertIs(app._notify_request(chat, chat.seat, None, notify, seconds=0.1), True)
+                self.assertIsNone(app._notify_request(chat, chat.seat, None, notify, seconds=0.1))
+                self.assertEqual(calls, [("codex-work", "work", "ask")])
+            finally:
+                app.close()
+
+    def test_joined_paired_listener_wakes_once_and_stops_waiting_on_close(self):
+        sender = self.hub.pair("claude-code")
+        self.hub.start(sender)
+        self.hub.join(sender)
+        accepted = threading.Event()
+
+        def enqueue(endpoint, thread_id):
+            self.assertEqual(thread_id, self.peer.meta["threadId"])
+            accepted.set()
+            return True
+
+        with patch.dict(os.environ, self.peer.env, clear=True), patch.object(
+                adapter.codex_wake, "notify", side_effect=enqueue) as queue:
+            app = adapter.Adapter("codex", cwd=str(self.peer.work), environ=self.peer.env, wake_on_request=True)
+            self.addCleanup(app.close)
+            receipt = app.join({"channel": "work"}, self.peer.meta)
+            self.assertEqual(receipt["request_wake"], "listening")
+            chat = next(iter(app._chats.values()))
+            listener = chat.listener
+            app.join({"channel": "work"}, self.peer.meta)
+            self.assertIs(chat.listener, listener)
+            self.hub.call(sender, "send", recipient_role="codex", message_id="quiet", body="hello", kind="note")
+            self.assertFalse(accepted.wait(0.15))
+            request = dict(recipient_role="codex", message_id="ask", body="check", kind="request")
+            self.hub.call(sender, "send", **request)
+            self.assertTrue(accepted.wait(4))
+            self.hub.call(sender, "send", **request)
+            app.close()
+            self.assertTrue(listener.stopped.is_set())
+            self.assertEqual(queue.call_count, 1)
 
     def test_stdio_reports_hub_capabilities_and_pages_live_seats(self):
         brief = self.peer.work / ".agents" / "huddle" / "brief.json"

@@ -686,6 +686,13 @@ def _prior_runtime_entry(existing, desired, *, may_change_trust=False):
         return False
     old = existing.copy()
     old["command"] = desired["command"]
+    # Only an owned entry reaches this check. Permit changing precisely the managed wake switch.
+    old_args, new_args = old.get("args"), desired["args"]
+    if isinstance(old_args, list) and new_args[5:6] in (["codex"], ["claude-code"]):
+        previous = old_args[:-1] if old_args[-1:] in (["--wake-on-request"], ["--wake"]) else old_args
+        base = new_args[:-1] if new_args[-1:] == ["--wake-on-request"] else new_args
+        if previous == base:
+            old["args"] = new_args
     if may_change_trust:
         old.pop("trust", None)
         if "trust" in desired:
@@ -795,7 +802,7 @@ def make_plan(home, python, names, codex_home, owned, *, allow=False):
     return edits, notes
 
 
-def _plan_registrations(home, python, names, codex_home, owned, *, allow):
+def _plan_registrations(home, python, names, codex_home, owned, *, allow, wake_on_request=None):
     if not home.is_absolute() or not codex_home.is_absolute() or not python.is_absolute():
         raise ValueError("home, Codex home and the adapter interpreter must be absolute paths")
     edits, notes, managed = [], [], set()
@@ -831,6 +838,13 @@ def _plan_registrations(home, python, names, codex_home, owned, *, allow):
         if not exact and not _entry_matches(recorded, host, before):
             raise ValueError(f"receipt-owned configuration changed: {path}. Inspect it before setup.")
         args = ["-I", "-m", "agent_huddle", "mcp", "--host", host]
+        if host in ("codex", "claude-code"):
+            enable = wake_on_request
+            if enable is None and recorded and before:
+                previous = _parsed_entry(path, before) or {}
+                enable = previous.get("args") in (args + ["--wake-on-request"], args + ["--wake"])
+            if enable:
+                args.append("--wake-on-request")
         if host == "cursor":
             args.extend(["--workspace", "${workspaceFolder}"])
         entry = {"command": str(python), "args": args}
@@ -896,6 +910,10 @@ def _check_entry(path, *, project=False):
         data = stream.read(_CHECK_LIMIT + 1) if project else stream.read()
     if project and len(data) > _CHECK_LIMIT:
         raise ValueError("configuration exceeds 1 MiB")
+    return _parsed_entry(path, data)
+
+
+def _parsed_entry(path, data):
     parsed = _parse_toml(data.decode("utf-8")) if path.suffix == ".toml" else _formats_json(data)
     key = "mcp_servers" if path.suffix == ".toml" else "mcpServers"
     if not isinstance(parsed, dict) or not isinstance(parsed.get(key, {}), dict):
@@ -1088,6 +1106,9 @@ def check_setup(home: Path, workspace: Path, python: Path, names: tuple, codex_h
             if entry is None:
                 raise _CheckFailure("unconfigured", "no user-scope agent-huddle registration")
             args = ["-I", "-m", "agent_huddle", "mcp", "--host", name]
+            if name in ("codex", "claude-code") and entry.get("args") == args + ["--wake-on-request"]:
+                args.append("--wake-on-request")
+                row["wake_on_request"] = True
             if name == "cursor":
                 args += ["--workspace", "${workspaceFolder}"]
             if entry.get("command") == str(python) and isinstance(entry.get("args"), list) and \
@@ -1178,12 +1199,14 @@ def preflight_setup(home: Path, workspace: Path, names=None, *, python=None, cod
 
 
 def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, allow=True,
-          python=None, codex_home=None, state=None):
+          python=None, codex_home=None, state=None, wake_on_request=None):
     """One setup invocation. The caller prints this report and maps a false `ok` or a refused plan to exit 2."""
     if check and (yes or undo):
         raise ValueError("setup --check is a separate read-only operation")
     if undo and names:
         raise ValueError("setup --undo restores the recorded setup; omit host selection")
+    if wake_on_request is not None and (undo or check or not names or set(names) - {"claude-code", "codex"}):
+        raise ValueError("changing request wake requires --host claude-code or --host codex in a setup plan or apply")
     home, workspace = Path(home), Path(workspace)
     python, codex_home, state, key, names = preflight_setup(
         home, workspace, () if undo else names, python=python, codex_home=codex_home, state=state)
@@ -1208,7 +1231,7 @@ def setup(home, workspace, names=None, *, yes=False, undo=False, check=False, al
         # One host's refusal (a commented settings file, a foreign entry) leaves the other hosts to set up.
         try:
             host_edits, host_notes, host_managed = _plan_registrations(
-                home, python, (name,), codex_home, owned, allow=allow)
+                home, python, (name,), codex_home, owned, allow=allow, wake_on_request=wake_on_request)
         except (ValueError, OSError) as error:
             refused.add(name)
             notes.append(f"{name}: not set up. {error}")

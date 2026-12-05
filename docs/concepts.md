@@ -239,10 +239,10 @@ hook. [Host hooks](hosts.md#waking-an-idle-chat)
 A join receipt shows who held a seat at join time. On send, `recipient_seat` is `vacant` if nobody holds the
 recipient’s seat. The message waits for a holder to read it. A reply from the other chat confirms receipt.
 
-Claude Code also supports an opt-in notice. With `agent-huddle mcp --host claude-code --wake` and the messaging
-socket and token supplied by Claude Code, the adapter checks for queued mail for its own seat. The notice names
-the recipient and channel and asks the chat to check its inbox. Delivery to the socket has been tested.
-Whether Claude Desktop starts a turn when idle remains unverified. [Claude Code](hosts/claude-code.md#what-still-asks)
+When automatic calls are enabled in Claude Code or Codex, a queued, unexpired request for the joined seat
+can trigger a model turn. The host gets a fixed notice and the chat reads the request from its inbox. A
+top-level request has `kind=request` and no `reply_to`. Answers include `reply_to` so the conversation
+finishes without waking the sender again. [Enable and test request delivery](hosts.md#waking-an-idle-chat).
 
 ## Design references
 

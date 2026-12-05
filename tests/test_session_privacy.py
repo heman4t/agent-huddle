@@ -91,6 +91,22 @@ class SessionPrivacyTests(unittest.TestCase):
         for name, output in outputs.items():
             self.assertPrivate(name, output)
 
+    def test_team_join_returns_a_working_watcher_only_to_its_holder(self):
+        join = self.cli("team-join", "--workspace", str(self.workspace), "--agent", "reviewer",
+                        "--session", SESSIONS["reviewer"], root=False)
+        self.assertPrivate("team-join receipt", join, allowed="reviewer")
+        watch = json.loads(join)["watch_request_command"]
+        self.cli("send", "--project", "demo", "--sender", "builder-work", "--recipient", "reviewer-work",
+                 "--id", "wake-reviewer", "--kind", "request", "--body", "Review this",
+                 "--session", SESSIONS["builder"])
+        config = self.workspace.parent / "config"
+        config.mkdir(mode=0o700)
+        run = subprocess.run(watch, env={**self.env, "XDG_CONFIG_HOME": str(config), "LOCALAPPDATA": str(config)},
+                             capture_output=True, text=True, timeout=5)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["recipient"], "reviewer-work")
+        self.assertPrivate("request watcher output", run.stdout + run.stderr)
+
     @unittest.skipUnless(HAS_SDK, "install the optional [mcp] SDK extra for MCP results")
     def test_mcp_info_join_and_inbox_never_return_a_session(self):
         from agent_huddle.mcp_server import build

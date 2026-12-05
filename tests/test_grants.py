@@ -139,6 +139,40 @@ class PairingStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.initialize()
 
+    @unittest.skipIf(os.name == "nt", "POSIX unlink and hard-link semantics")
+    def test_disappearing_sqlite_journal_is_rechecked_before_validating_its_replacement(self):
+        journal = self.path.with_name(self.path.name + "-journal")
+        with journal.open("xb") as transient:
+            journal.unlink()
+            unlinked = os.fstat(transient.fileno())
+        original = Path.lstat
+        for replacement in ("missing", "private", "hardlink", "symlink"):
+            with self.subTest(replacement=replacement):
+                journal.unlink(missing_ok=True)
+                if replacement == "private":
+                    journal.touch(mode=0o600)
+                elif replacement == "hardlink":
+                    other = self.path.with_name("other")
+                    other.touch(mode=0o600)
+                    os.link(other, journal)
+                elif replacement == "symlink":
+                    journal.symlink_to(self.path)
+                first = True
+
+                def observed(path):
+                    nonlocal first
+                    if first and path == journal:
+                        first = False
+                        return unlinked
+                    return original(path)
+
+                with patch.object(Path, "lstat", observed):
+                    if replacement in ("missing", "private"):
+                        self.store._files(self.path)
+                    else:
+                        with self.assertRaises(ValueError):
+                            self.store._files(self.path)
+
     def test_list_is_project_scoped_read_only_and_does_not_create_an_absent_database(self):
         absent = self.path.parent / "missing" / "network.sqlite3"
         self.assertEqual(PairingStore(absent).list_machines(project="demo"), [])

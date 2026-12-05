@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.0 (2026-12-05)
+
+- Enable request-triggered turns in an open Codex or Claude Code chat with
+  `setup --host HOST --wake-on-request`. A new top-level request targets its joined seat. Replies,
+  notes and handoffs stay quiet. Claude Code's existing `mcp --wake` option now follows this rule.
+- Local adapters sleep on operating-system file notifications. Paired adapters can wait for requests at a
+  compatible hub. A local CLI chat can run `watch --requests-only --once` indefinitely and let a host that
+  supports command-completion notifications wake it. [Host setup and verification](docs/hosts.md#waking-an-idle-chat).
+- A joined local CLI seat can route new requests to an existing Codex Desktop thread with
+  `watch --requests-only --codex-thread UUID`. Codex can use its local queue when the default socket is absent.
+- Idle Claude Code Desktop, Codex Desktop and Gemini in Antigravity each woke on an addressed request
+  and returned one linked reply in live macOS trials. Antigravity can issue its own 30-minute idle
+  notice while a background task is running. [Host details](docs/hosts/antigravity.md).
+- Rebinding a workspace updates the 0.7.0 managed skills with the new wake and reply instructions.
+
 ## 0.7.0 (2026-12-04)
 
 - Chats on paired machines can join the same channel over pinned HTTPS. On the hub, start `serve` and issue

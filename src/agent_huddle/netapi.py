@@ -17,7 +17,7 @@ from .mailbox_ops import tool_text
 
 MAX_FRAME = 512 * 1024
 V1_OPERATIONS = ("pair", "hello", "join", "send", "inbox", "show", "ack", "withdraw", "leave", "channels", "wait",
-                 "lease", "roster", "capabilities")
+                 "lease", "roster", "capabilities", "wake-request")
 TRANSPORT_OWNERSHIP = {"local-sqlite": "cooperative", "mcp-stdio": "adapter-held key, leased",
                        "huddle-https": "machine-bound"}
 _SEND_REQUIRED = {"sender", "recipient", "id", "body"}

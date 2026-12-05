@@ -36,6 +36,15 @@ config.write_text(json.dumps({{"mcpServers": {{"agent-huddle": entry}}}}), encod
 
 
 class SetupCommandTests(unittest.TestCase):
+    def test_owner_can_enable_preserve_and_disable_request_wake_for_one_host(self):
+        self.report("--host", "codex", "--yes")
+        plan, _ = self.report("--host", "codex", "--wake-on-request")
+        self.assertEqual(plan["edits"][0]["entry"]["args"][-1], "--wake-on-request")
+        self.report("--host", "codex", "--wake-on-request", "--yes")
+        self.assertEqual(self.report("--host", "codex")[0]["edits"], [])
+        off, _ = self.report("--host", "codex", "--no-wake-on-request", "--yes")
+        self.assertNotIn("--wake-on-request", off["edits"][0]["entry"]["args"])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="huddle setup ")
         self.addCleanup(temp.cleanup)

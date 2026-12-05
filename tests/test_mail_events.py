@@ -1,0 +1,102 @@
+"""Mailbox file hints use the OS and work across unrelated sender and receiver processes."""
+from contextlib import closing
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+
+from agent_huddle.mail_events import MailChanges
+
+
+class MailChangesTests(unittest.TestCase):
+    def test_subscribe_before_scan_preserves_a_commit_before_wait(self):
+        for journal in ("delete", "wal"):
+            with self.subTest(journal=journal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "mailbox.sqlite3"
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute(f"PRAGMA journal_mode={journal}").fetchone(), (journal,))
+                    db.execute("CREATE TABLE requests (message TEXT)")
+                    with MailChanges(root) as changes:
+                        self.assertEqual(db.execute("SELECT * FROM requests").fetchall(), [])
+                        subprocess.run([sys.executable, "-c", 'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); '
+                                        'db.execute("INSERT INTO requests VALUES (?)", ("value",)); db.commit()', str(path)],
+                                       check=True, timeout=10)
+                        self.assertTrue(changes.wait(2))
+                        self.assertEqual(db.execute("SELECT * FROM requests").fetchall(), [("value",)])
+
+    def test_idle_wait_is_interruptible_and_stays_stopped(self):
+        with tempfile.TemporaryDirectory() as tmp, MailChanges(Path(tmp)) as changes:
+            self.assertFalse(changes.wait(0.05))
+            result = []
+            thread = threading.Thread(target=lambda: result.append(changes.wait()), daemon=True)
+            thread.start()
+            try:
+                thread.join(0.05)
+                self.assertTrue(thread.is_alive())
+            finally:
+                changes.stop()
+                thread.join(2)
+            self.assertEqual(result, [False])
+            self.assertFalse(changes.wait(1))
+
+    def test_directory_noise_and_empty_wal_sidecars_do_not_wake_receiver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "mailbox.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE requests (id INTEGER)")
+            with MailChanges(root) as changes:
+                note = root / "unrelated.log"
+                note.touch()
+                note.unlink()
+                with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as reader:
+                    reader.execute("SELECT * FROM requests").fetchall()
+                self.assertFalse(changes.wait(.1))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX record locks can be released by an unrelated close")
+    def test_closing_file_watches_cannot_drop_an_existing_sqlite_writer_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "mailbox.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE requests (id INTEGER)")
+                db.execute("BEGIN IMMEDIATE")
+                with MailChanges(root):
+                    pass
+                script = ("import sqlite3, sys\ndb = sqlite3.connect(sys.argv[1], timeout=0)\n"
+                          "try: db.execute('BEGIN IMMEDIATE')\n"
+                          "except sqlite3.OperationalError as e: assert 'locked' in str(e)\n"
+                          "else: raise RuntimeError('writer lock lost')")
+                subprocess.run([sys.executable, "-c", script, str(path)], check=True, timeout=10)
+
+    def test_separate_process_writes_while_receiver_sleeps_in_existing_wal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "mailbox.sqlite3"
+            with closing(sqlite3.connect(path)) as keeper:
+                keeper.execute("PRAGMA journal_mode=WAL")
+                keeper.execute("CREATE TABLE requests (id INTEGER)")
+                with MailChanges(root) as changes:
+                    script = ('import sqlite3, sys, time; db=sqlite3.connect(sys.argv[1]); '
+                              'time.sleep(.25); db.execute("INSERT INTO requests VALUES (17)"); db.commit(); '
+                              'time.sleep(.25)')
+                    with subprocess.Popen([sys.executable, "-c", script, str(path)]) as proc:
+                        deadline = time.monotonic() + 5
+                        while True:
+                            self.assertTrue(changes.wait(max(0, deadline - time.monotonic())))
+                            # Filesystem hints can precede publication of a WAL transaction. A claim
+                            # takes the write lock, serializing it with the sender's commit.
+                            keeper.execute("BEGIN IMMEDIATE")
+                            found = keeper.execute("SELECT * FROM requests").fetchall()
+                            keeper.rollback()
+                            if found:
+                                break
+                        self.assertEqual(found, [(17,)])
+                        self.assertEqual(proc.wait(timeout=5), 0)

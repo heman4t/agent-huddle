@@ -50,7 +50,7 @@ class HubCommandTests(unittest.TestCase):
                           "huddle-https": "machine-bound"})
         self.assertEqual(caps["network_operations"], [
             "pair", "hello", "join", "send", "inbox", "show", "ack", "withdraw", "leave", "channels", "wait", "lease",
-            "roster", "capabilities"])
+            "roster", "capabilities", "wake-request"])
         with mock.patch.object(server, "PairingServer"), mock.patch.object(netcli, "_serve_requests"):
             serving = self.run_cli("serve")
         self.assertEqual(serving["operations"], caps["network_operations"])

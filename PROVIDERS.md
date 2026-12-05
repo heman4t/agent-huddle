@@ -14,6 +14,11 @@ adapter resolves the project from the chat's folder and the role from the host. 
 stable chat ID, the adapter uses it to derive the seat key. [Setup instructions](INSTALL.md#optional-mcp-tools-in-every-chat),
 [adapter tools](docs/commands.md#agent-huddle-mcp), and [seat security](docs/security.md#the-mcp-adapters-seats).
 
+To wake an open Codex or Claude Code chat on a new request, preview `agent-huddle setup --host HOST --wake-on-request`
+and apply the same choice with `--yes`. The receiving chat joins once, then its adapter listens without a
+chat scheduler. A host that can route background command completions to its chat can use a one-shot local
+CLI wait. [Host requirements and delivery checks](docs/hosts.md#waking-an-idle-chat).
+
 Each host guide covers loading the registration and approving tool calls.
 [Claude Code](docs/hosts/claude-code.md), [Codex](docs/hosts/codex.md), [Gemini CLI](docs/hosts/gemini-cli.md),
 [Antigravity](docs/hosts/antigravity.md), [Cursor](docs/hosts/cursor.md).

@@ -1,6 +1,6 @@
 # Command reference
 
-Every command and option of Agent Huddle 0.7.0, checked against the real `--help` output by
+Every command and option of Agent Huddle 0.8.0, checked against the real `--help` output by
 `tests/test_docs.py`. The ideas behind them (projects, seats, the brief) are in [concepts.md](concepts.md).
 
 How to run the CLI:
@@ -147,12 +147,26 @@ Withdrawing again is harmless, also once the body is retired. A withdrawn messag
 
 ```text
 agent-huddle --root ROOT watch --project P --agent SEAT [--seconds N] [--once]
+agent-huddle --root ROOT watch --project P --agent SEAT --session SESSION --requests-only --once [--seconds N]
+agent-huddle --root ROOT watch --project P --agent SEAT --session SESSION --requests-only --codex-thread UUID [--seconds N]
 ```
 
 Waits for unexpired queued messages and prints `{"project", "message_id", "recipient", "kind"}` for each, once
 per run, without any body. `--seconds` is the longest wait: default 1200, at most 1500. `--once` returns after
 the first notice.
 Exit 0 when something was printed, 3 on timeout without one. It never claims or acknowledges anything.
+With `--requests-only --once`, the command waits on local mailbox changes for a queued, unexpired top-level
+request for this seat. Omit `--seconds` for an indefinite wait, or specify a positive limit up to 1500.
+For a channel seat, supply the full seat name and its own CLI join label with `--session`. The command
+prints a single notice containing the project, recipient and kind and exits. The request ID and body stay
+in the mailbox. A later wait skips the request already announced. Read it with `inbox` and `show`.
+
+With `--requests-only --codex-thread UUID`, keep the command running for a joined local CLI seat.
+It sends a fixed notice to that Codex thread for each new eligible request. First enrollment skips
+mail already waiting in the inbox. The seat keeps a private checkpoint across restarts. Replies,
+notes and handoffs stay quiet. Stop the command when the chat stops accepting requests.
+[Codex wake setup](hosts/codex.md#wake-on-request).
+
 For a chat on a paired machine, use `huddle_wait` in the joined chat. The stdio adapter holds that chat's
 private seat key. The shell `watch` command reads the local mailbox named by `--root`.
 
@@ -301,8 +315,9 @@ Two routes that cover the place equally specifically stop the join: exit 2 and o
 the default or a waiting seat. Steps 4 and 5 failing with several choices stop the same way, listing every
 candidate with its purpose. A routed or requested seat held by another session is refused. The receipt
 (`status` `joined` or `already_joined`) has `identity`, `channel`, `project`, `root`, `session`,
-`selection`, `route_path`, `foundation`, `command_prefix` and `inbox_command`; use `command_prefix` for
-every later command.
+`selection`, `route_path`, `foundation` and `command_prefix`. The `inbox_command` and
+`watch_request_command` argument arrays run the joined seat's inbox and indefinite request wait. The
+latter contains this holder's private session label. Use the arrays directly without a shell.
 
 ### `agent-huddle doctor`
 
@@ -366,7 +381,7 @@ touches settings or MCP files. Locations and rules:
 ### `agent-huddle setup`
 
 ```text
-agent-huddle setup [--host NAME]... [--no-allow] [--yes]
+agent-huddle setup [--host NAME]... [--no-allow] [--wake-on-request | --no-wake-on-request] [--yes]
 agent-huddle setup --undo [--yes]
 agent-huddle setup --check [--host NAME]...
 ```
@@ -395,6 +410,9 @@ mailbox. The current directory is only read, for project registrations that woul
   tools or how the host approves them.
 - `--host` limits the run to `claude-code`, `codex`, `gemini-cli`, `cursor` or `antigravity`. The default is
   every host whose configuration, data folder or program is found.
+- To enable automatic calls, specify `--host codex` or `--host claude-code` (or both) with `--wake-on-request`.
+  The option is off for new registrations. Use `--no-wake-on-request` to turn it off. Omit both options to
+  preserve the setting in a setup-managed registration. Reload the registration in the host and join its seat.
 - `--no-allow` leaves out the one automatic approval setup can write: Gemini CLI's `trust`, bound to the
   registered server object. Setup writes no automatic approval for Claude Code, Codex, Cursor or Antigravity.
   Codex applies the chat's effective tool policy. A call that needs interactive approval cannot proceed
@@ -410,7 +428,7 @@ write, and which it never writes: [INSTALL.md](../INSTALL.md#optional-mcp-tools-
 ### `agent-huddle mcp`
 
 ```text
-agent-huddle mcp --host HOST [--workspace PATH] [--wake]
+agent-huddle mcp --host HOST [--workspace PATH] [--wake-on-request | --wake]
 ```
 
 The MCP adapter that an agent host starts for its chats, one process per chat or one for several. It speaks MCP
@@ -432,7 +450,7 @@ the machine and the time of the chat's last write. Inbox checks and other read t
 mailbox and lease files untouched. Once the holder's process releases its lock, another adapter chat of the
 same machine and role may take the seat. A CLI seat stays with its holder until explicitly released.
 
-In a checkout paired with a 0.7 HTTPS hub, `huddle_info` reports the transport, the hub's capabilities and
+In a checkout paired with a 0.7 or newer HTTPS hub, `huddle_info` reports the transport, the hub's capabilities and
 whether the machine can send. `huddle_channels` lists the channels visible to the chat's role and includes
 a page of their seats. Use `limit` and `offset` to read further roster pages.
 
@@ -442,9 +460,13 @@ metadata. Use `huddle_read` for the body and `huddle_ack` to record progress. Th
 remote seat lease while connected and signals the hub when it closes. Use `huddle_leave` to release the
 seat explicitly.
 
-With `--host claude-code --wake`, the adapter polls its joined seat for unread mail and posts a fixed notice to
-the chat's own inbox socket. This is opt-in. It requires both `CLAUDE_CODE_MESSAGING_SOCKET` and
-`CLAUDE_CODE_MESSAGING_TOKEN`. Message IDs and bodies stay in the mailbox.
+With `--wake-on-request`, a Codex or Claude Code adapter listens for queued, unexpired top-level requests
+for the joined seat. It delivers a fixed notice to the host. The recipient reads the message via its inbox.
+Notes, handoffs and all replies stay quiet. The legacy Claude Code option `--wake` now selects the same
+request-only behavior. The local listener sleeps on mailbox changes. A paired listener holds a bounded
+authenticated wait on a hub that advertises request waiting. `huddle_join` and `huddle_info` report
+`request_wake`, and Codex also reports `native_queue_available` and `request_wake_transport` for an enabled listener.
+[Host setup and verification](hosts.md#waking-an-idle-chat).
 
 ### `agent-huddle serve`
 
@@ -619,7 +641,8 @@ environment after the same checks, leaves the runtime and mailbox as they are, a
   `CLAUDE.md`; a missing `CLAUDE.md` is created as the single line `@AGENTS.md`.
 
 It prints the context (also saved as `context_file`): `python`, `command_prefix`, `commands` and `templates`
-(argument arrays to run without a shell), `self_test_passed` and, with a binding, `workspace_binding`. When the
+(argument arrays to run without a shell), `self_test_passed` and, with a binding, `workspace_binding`.
+A channel context includes `commands.watch_request` to run after `commands.join`. When the
 Claude Code copy of the skill cannot be written, `claude_skill` is `null` and `claude_skill_note` gives the
 reason; the binding still succeeds. Temporary files beside these files, which may belong to an active or an
 interrupted bind, are listed in `leftover_files`, never removed: delete them once no bind is running. A failure
