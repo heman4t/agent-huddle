@@ -33,8 +33,10 @@ class WatchRequestsOnlyTests(unittest.TestCase):
         self.home = self.top / "home"
         self.home.mkdir(mode=0o700)
         self.env = {
+            **{key: os.environ[key] for key in ("SYSTEMROOT",) if key in os.environ},
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
             "XDG_CONFIG_HOME": str(self.cfg),
             "XDG_STATE_HOME": str(self.state),
             "LOCALAPPDATA": str(self.cfg),
