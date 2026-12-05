@@ -33,8 +33,11 @@ CREDENTIAL = re.compile(r"ah1_([0-9a-f]{32})_([0-9a-f]{64})")
 _AUTH_REFUSED = "machine authentication refused"
 
 
-def _private(path: Path, *, directory=False):
+def _private(path: Path, *, directory=False, sidecar=False):
     info = path.lstat()
+    if sidecar and info.st_nlink == 0:
+        # APFS can report an already-unlinked journal. Validate the current entry, if any.
+        info = path.lstat()
     right_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
     if (not right_type or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             or os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
@@ -136,7 +139,7 @@ class PairingStore:
         _private(path)
         for suffix in ("-journal", "-wal", "-shm"):
             try:
-                _private(Path(str(path) + suffix))
+                _private(Path(str(path) + suffix), sidecar=True)
             except FileNotFoundError:
                 pass
 
