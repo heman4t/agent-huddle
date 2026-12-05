@@ -611,6 +611,36 @@ class AdapterTests(unittest.TestCase):
         self.call(adapter, "huddle_leave", meta=meta)
         self.assertTrue(first.stopped.is_set())
 
+    def test_close_drains_a_listener_that_left_while_holding_its_cursor_lock(self):
+        from agent_huddle.wake import WakeCursor
+        adapter = self.adapter(wake_on_request=True)
+        meta = {"threadId": THREAD_A}
+        locked, release = threading.Event(), threading.Event()
+
+        def read_cursor(cursor):
+            locked.set()  # deliver() already holds this seat's cursor file open.
+            release.wait(3)
+            return None
+
+        with mock.patch.object(WakeCursor, "read", read_cursor):
+            receipt = self.call(adapter, "huddle_join", meta=meta)
+            try:
+                self.assertTrue(locked.wait(2))
+                self.call(adapter, "huddle_leave", meta=meta)
+                closer = threading.Thread(target=adapter.close)
+                closer.start()
+                self.assertTrue(adapter._closing.wait(2))
+                closer.join(0.05)
+                self.assertTrue(closer.is_alive())
+            finally:
+                release.set()
+            closer.join(2)
+            self.assertFalse(closer.is_alive())
+        cursor = WakeCursor.for_seat(self.root, "demo", receipt["identity"], self.env)
+        lease = Lease.try_acquire(cursor.path.with_suffix(".lock"))
+        self.assertIsNotNone(lease)
+        lease.close()
+
     def test_wake_needs_claude_opt_in_and_a_socket_and_token(self):
         from agent_huddle import adapter as module
         with mock.patch.object(module, "serve_stdio"), mock.patch.object(threading.Thread, "start") as start:

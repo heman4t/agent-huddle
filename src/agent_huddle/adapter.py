@@ -225,6 +225,7 @@ class Adapter:
         self._keys: ChatSeat | None = None
         self._lookup: ChatSeat | None = None  # names a chat for this process alone, with a key of its own
         self._chats: dict[str, _Chat] = {}
+        self._wake_threads: list[threading.Thread] = []
         self._pins: dict[str, WorkspacePin] = {}  # by the chat's lookup key, so a look before the join counts too
         # lease file -> (the holding chat's key, its lease, or None while it waits for a former holder to free it)
         self._leases: dict[Path, tuple[str, Lease | None]] = {}
@@ -372,19 +373,21 @@ class Adapter:
                 chat.stop_listening()
             held, self._leases = list(self._leases.values()), {}
             remotes = [chat.seat for chat in self._chats.values() if isinstance(chat.seat, RemoteSeat)]
+            # A listener retiring after leave may still hold its cursor file.
+            closing = [worker for worker in self._wake_threads if worker.is_alive()]
         for _, lease in held:
             if lease is not None:
                 lease.close()
         # Give reachable hubs the EOF notification in parallel. An unavailable hub cannot hold stdio open.
         deadline = time.monotonic() + 0.65
-        closing = []
         for seat in remotes:
             seat.stopped.set()
             thread = threading.Thread(target=seat.idle, daemon=True)
             thread.start()
             closing.append(thread)
         for thread in closing:
-            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread is not threading.current_thread():
+                thread.join(max(0.0, deadline - time.monotonic()))
         for chat in chats:
             if chat.admitting.acquire(timeout=max(0.0, deadline - time.monotonic())):
                 chat.admitting.release()
@@ -496,7 +499,10 @@ class Adapter:
         try:
             listener = _RequestWatch(seat, check)
             chat.listener = listener
-            threading.Thread(target=listener.run, name="huddle-request-wake", daemon=True).start()
+            worker = threading.Thread(target=listener.run, name="huddle-request-wake", daemon=True)
+            self._wake_threads = [thread for thread in self._wake_threads if thread.is_alive()]
+            worker.start()
+            self._wake_threads.append(worker)
         except (OSError, ValueError) as error:
             chat.wake_problem = f"request listener unavailable ({type(error).__name__})"
 
