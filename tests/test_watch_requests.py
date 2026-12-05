@@ -1,7 +1,7 @@
 """Tests for event-driven `watch --requests-only --once` wake behavior."""
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -97,7 +97,7 @@ class WatchRequestsOnlyTests(unittest.TestCase):
 
     def add_mail(self, mid, kind="request", reply=None):
         now = time.time()
-        with sqlite3.connect(self.root / "mailbox.sqlite3", timeout=0.3) as db:
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3", timeout=0.3)) as db, db:
             db.execute("INSERT INTO messages VALUES('demo',?,'alice-dev','bob-dev',?,'private',?,?,'queued',?,?)",
                        (mid, reply, now, now + 3600, now, kind))
 
@@ -127,7 +127,7 @@ class WatchRequestsOnlyTests(unittest.TestCase):
         with mock.patch.object(cli, "emit", side_effect=ready), mock.patch.object(codex_wake, "notify", side_effect=host):
             self.assertEqual(self.listen(*self.codex_args(), "--seconds", "0.15"), 0)
         self.assertEqual(queued, [self.thread, self.thread])
-        with sqlite3.connect(self.root / "mailbox.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT DISTINCT state FROM messages").fetchall(), [("queued",)])
 
     def test_empty_first_enrollment_is_durable_and_a_restart_recovers_offline_requests(self):
@@ -155,7 +155,7 @@ class WatchRequestsOnlyTests(unittest.TestCase):
 
     def test_native_enrollment_includes_a_concurrent_writer_and_does_not_retire_existing_mail(self):
         self.add_mail("historical")
-        with sqlite3.connect(self.root / "mailbox.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
             db.execute("UPDATE messages SET expires_at=1 WHERE message_id='historical'")
         save = wake.WakeCursor._save
         writing = threading.Event()
@@ -176,7 +176,7 @@ class WatchRequestsOnlyTests(unittest.TestCase):
                     mock.patch.object(codex_wake, "notify", return_value=True) as host:
                 self.assertEqual(self.listen(*self.codex_args(), "--seconds", "0.3"), 0)
                 host.assert_called_once()
-        with sqlite3.connect(self.root / "mailbox.sqlite3") as db:
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT body,state FROM messages WHERE message_id='historical'").fetchone(),
                              ("private", "queued"))
 
@@ -202,7 +202,7 @@ class WatchRequestsOnlyTests(unittest.TestCase):
         def release(cursor, value):
             save(cursor, value)
             if value == "pending":
-                with sqlite3.connect(self.root / "mailbox.sqlite3") as db:
+                with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
                     db.execute("DELETE FROM seats WHERE project='demo' AND identity='bob-dev'")
 
         with mock.patch.object(wake.WakeCursor, "_save", release), mock.patch.object(codex_wake, "notify") as host:
