@@ -99,7 +99,7 @@ INSTALL_DIR="$HOME/.local/share/huddle-project-client"
   mkdir "$INSTALL_DIR"
   python3 -I -m venv "$INSTALL_DIR/runtime"
   "$INSTALL_DIR/runtime/bin/python" -I -m pip --isolated --disable-pip-version-check install \
-    --no-index --no-deps "$BUNDLE/dist/agent_huddle-0.7.0-py3-none-any.whl"
+    --no-index --no-deps "$BUNDLE/dist/agent_huddle-0.8.0-py3-none-any.whl"
 )
 ```
 

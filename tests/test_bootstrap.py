@@ -21,7 +21,7 @@ from unittest.mock import patch
 import venv
 
 SOURCE = Path(__file__).resolve().parents[1]
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 WHEEL = f"agent_huddle-{VERSION}-py3-none-any.whl"
 # What releases 0.3.0 and 0.4.0 wrote into a bound workspace, byte for byte: the launcher around the interpreter
 # path it embeds, and .agents/skills/agent-huddle/SKILL.md (pinned by its SHA-256).

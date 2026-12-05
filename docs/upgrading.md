@@ -18,6 +18,21 @@ Use the executable from the current installation, or its Python with `-I -B -m a
 destination must not exist yet and must be outside the mailbox. Wait for `"verified": true`. See
 [`backup`](commands.md#agent-huddle-backup).
 
+## 0.7 to 0.8
+
+1. Back up the mailbox using the commands above. Extract the 0.8.0 ZIP into a fresh directory.
+   Run its `bootstrap.py` with the existing install directory, mailbox root, project and roster.
+   For a channel context, reuse its channel and session. Repeat the original workspace binding
+   options to update the launcher and managed skills.
+2. Run `doctor` from the new runtime. Join from the upgraded launcher with the same CLI session, or
+   update the host registration to the new executable and reload it. Preserve the host's approval
+   settings. Existing seats, messages and acknowledgement history carry over.
+3. To enable wake-on-request, choose the instructions for the chat that holds the seat.
+   Claude Code Desktop and Antigravity can run the join receipt's `watch_request_command` as a native
+   background task. Stop any old watcher before arming the new one. Codex and Claude Code per-chat
+   adapters can opt in with `setup --host HOST --wake-on-request`. For paired chats, upgrade the hub
+   as well so it advertises request waiting. [Host setup and verification](hosts.md#waking-an-idle-chat).
+
 ## 0.6 to 0.7
 
 1. Take the verified 0.6 mailbox backup above. Extract the 0.7.0 ZIP into a fresh directory and run its

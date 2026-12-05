@@ -1,6 +1,6 @@
 # Command reference
 
-Every command and option of Agent Huddle 0.7.0, checked against the real `--help` output by
+Every command and option of Agent Huddle 0.8.0, checked against the real `--help` output by
 `tests/test_docs.py`. The ideas behind them (projects, seats, the brief) are in [concepts.md](concepts.md).
 
 How to run the CLI:
@@ -450,7 +450,7 @@ the machine and the time of the chat's last write. Inbox checks and other read t
 mailbox and lease files untouched. Once the holder's process releases its lock, another adapter chat of the
 same machine and role may take the seat. A CLI seat stays with its holder until explicitly released.
 
-In a checkout paired with a 0.7 HTTPS hub, `huddle_info` reports the transport, the hub's capabilities and
+In a checkout paired with a 0.7 or newer HTTPS hub, `huddle_info` reports the transport, the hub's capabilities and
 whether the machine can send. `huddle_channels` lists the channels visible to the chat's role and includes
 a page of their seats. Use `limit` and `offset` to read further roster pages.
 

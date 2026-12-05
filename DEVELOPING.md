@@ -179,7 +179,7 @@ From the source or the extracted ZIP:
 ```sh
 uv build --offline --no-cache
 PYTHONPATH=src python3 -B -m unittest discover -s tests -v
-python3 bundle.py --output /absolute/path/agent-huddle-0.7.0-release.zip
+python3 bundle.py --output /absolute/path/agent-huddle-0.8.0-release.zip
 ```
 
 Use uv with its compatible 0.13 build backend, or make the declared build dependency available offline. The
