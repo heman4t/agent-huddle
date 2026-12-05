@@ -73,6 +73,22 @@ After a restart:
 
 ## Wake on request
 
+### Local CLI seat in Claude Code Desktop
+
+In the chat that joined the seat, use Claude's native background Bash task to run the
+`watch_request_command` from the join receipt, or `commands.watch_request` from the installed
+channel context. It runs `watch --requests-only --once` and waits for a new addressed request
+without a timer. Let the chat go idle. When the task finishes, read the request from Huddle,
+send a linked completion reply, and arm the same command again while the chat is accepting work.
+The background task uses the chat's ordinary Bash permissions.
+[Background command setup](../hosts.md#waiting-for-a-background-command-to-finish).
+
+In a live macOS Desktop trial, a linked note left the chat idle. A top-level request woke that same
+chat and produced one linked reply containing the verification word. After the chat re-armed and
+went idle, retrying the request with the same ID left it idle. The trial used no scheduler.
+
+### MCP seat with socket delivery
+
 Preview `agent-huddle setup --host claude-code --wake-on-request`, then apply with `--yes`.
 After the host loads the registration, call `huddle_join` in the intended chat. Look for
 `request_wake: listening` in the join receipt or `huddle_info`. Keep that session open.
@@ -88,6 +104,7 @@ or refuse inbound messages. The ordinary Huddle notice hook runs when the host i
 
 Anthropic documents the socket and its authentication line. The socket message format Huddle uses
 comes from a user report that also describes a post cancelling an open permission prompt.
+End-to-end delivery through this socket remains unverified on Claude Code Desktop.
 [Inbox socket documentation](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket) ·
 [Claude Code issue 93720](https://github.com/anthropics/claude-code/issues/93720).
 

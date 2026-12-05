@@ -65,6 +65,11 @@ In a two-agent test, the Gemini chat stayed idle through a note and a handoff. A
 then submitted the same addressed request twice. Gemini woke, read the verification word, and returned
 it in one reply that completed the request.
 
+In a longer macOS trial, Gemini reported that Antigravity 2.0 sent its own idle notice every
+30 minutes of awake idle time while the non-daemon background task was open. The Huddle command
+kept waiting silently through those notices and a Mac sleep/wake cycle. Stop the task when the
+chat finishes its work with the team.
+
 ## What still asks
 
 - **Antigravity's own approval of MCP tools.** Setup writes none. How often it asks, per call or once: UNVERIFIED.
