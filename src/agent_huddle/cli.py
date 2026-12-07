@@ -750,8 +750,10 @@ def parser() -> argparse.ArgumentParser:
     send.add_argument("--reply-to")
     send.add_argument("--complete", action="store_true",
                       help="with --reply-to: also acknowledge that message completed, in the same transaction")
-    send.add_argument("--kind", choices=KINDS, help="what the recipient owes: note (nothing), request (an answer "
-                      "sent with --reply-to and --complete) or handoff (each acknowledgement; the default)")
+    send.add_argument("--kind", choices=KINDS,
+                      help="to wake a listening peer for new work, use --kind request and omit --reply-to. "
+                      "Answer a request with --reply-to and --complete. A note asks nothing. "
+                      "A handoff (the default) tracks acknowledgements quietly.")
     send.add_argument("--ttl", type=float, help="seconds until the message expires (default and maximum: 86400)")
     for name in ("inbox", "show", "ack", "withdraw", "watch", "notices"):
         sub = commands.add_parser(name)

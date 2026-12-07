@@ -869,8 +869,9 @@ class Adapter:
             tool("huddle_leave", "Release the seat this chat holds. Unfinished work stays in the mailbox.", self.leave,
                  LEAVE),
             tool("huddle_send", "Send text to another role on this chat's channel. Reuse the message ID to retry. "
-                 "With reply_to, complete=true also acknowledges that message completed, in the same write. kind: "
-                 "note asks nothing, request needs an answer sent this way, handoff (default) each acknowledgement.",
+                 "To wake a listening peer for new work, set kind=request and omit reply_to. Answer a request "
+                 "with reply_to and complete=true to complete it in the same write. A note asks nothing. "
+                 "A handoff (the default) tracks acknowledgements quietly.",
                  self.send, WRITE,
                  {"recipient_role": _TEXT, "message_id": _TEXT, "body": _TEXT, "reply_to": _TEXT,
                   "ttl": {"type": "number", "exclusiveMinimum": 0, "maximum": 86400}, "complete": {"type": "boolean"},

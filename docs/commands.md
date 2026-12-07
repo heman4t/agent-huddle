@@ -90,6 +90,23 @@ agent-huddle --root ROOT send --project P --sender SEAT --recipient SEAT [--id I
   `request` needs an answer sent with `--reply-to ID --complete`, and a `handoff`, the default, is acknowledged
   step by step, as every message was before kinds. Leaving it out means `handoff`, also on a retry.
 
+To wake a peer for a new assignment, send a fresh `request` and omit the reply link, including
+when the assignment follows earlier work. The recipient's seat needs an armed request listener.
+In this example Claude uses its own mailbox, project and held session to request a review.
+
+```sh
+agent-huddle --root "$HUDDLE_ROOT" send --project "$HUDDLE_PROJECT" --session "$HUDDLE_SESSION" \
+  --sender claude-dev --recipient codex-dev --id review-42 --kind request --body "Please review change 42."
+```
+
+The same request on channel `dev` uses these `huddle_send` arguments.
+
+```json
+{"recipient_role": "codex", "message_id": "review-42", "kind": "request", "body": "Please review change 42."}
+```
+
+Codex answers with `reply_to="review-42"` and `complete=true`. Linked replies stay quiet.
+
 Sender and recipient must differ and be on the same channel. Prints the stored message and `recipient_seat`:
 `held` when a session holds the recipient's seat, `vacant` when none does (the message waits until a chat
 joins that seat and reads it), or `not_a_seat` when the recipient is a base agent. It is the state at the

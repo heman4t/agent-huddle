@@ -183,8 +183,9 @@ def build(env):
                         reply_to: str | None = None, ttl: float | None = None, complete: bool = False,
                         kind: Literal["note","request","handoff"] | None = None) -> dict:
             """Send authorized text to another configured role on this channel. Reuse the ID to retry.
-            With reply_to, complete=true also acknowledges that message completed, in the same write.
-            kind: note asks nothing, request needs an answer sent this way, handoff (default) each acknowledgement."""
+            To wake a listening peer for new work, set kind=request and omit reply_to. Answer a request
+            with reply_to and complete=true to complete it in the same write. A note asks nothing.
+            A handoff (the default) tracks acknowledgements quietly."""
             with _mail(bound, read_only=False) as box:
                 seats = channel_seats(roster(box.routes, bound.project), bound.channel)
                 if recipient_role not in seats:
