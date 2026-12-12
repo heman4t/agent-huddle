@@ -787,10 +787,10 @@ def load_configuration(root: Path) -> dict[str, frozenset[str]]:
         raise ConfigurationUnreadable("invalid config JSON: nested too deeply")
     try:
         value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
-    except (json.JSONDecodeError, UnicodeDecodeError) as error:
-        raise ConfigurationUnreadable(f"invalid config JSON: {error}") from error
-    except ProtocolError as error:  # a duplicate key, from unique_object
+    except ProtocolError as error:  # a duplicate key, from unique_object; before ValueError, its base
         raise ConfigurationUnreadable(str(error)) from error
+    except ValueError as error:  # the decoder: malformed JSON, not UTF-8, an integer past the digit limit
+        raise ConfigurationUnreadable(f"invalid config JSON: {error}") from error
     try:
         return configuration_routes(value)
     except ProtocolError as error:

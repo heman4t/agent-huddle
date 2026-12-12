@@ -1230,6 +1230,46 @@ class AdapterTests(unittest.TestCase):
                              ("listening", 1, "armed"),
                              "one read of a half-saved config ended the listener for good")
 
+    def test_a_seat_released_while_its_config_is_unreadable_frees_its_listener(self):
+        from agent_huddle import mail_events
+        from agent_huddle.leases import release_seat
+        from agent_huddle.wake import listener_status
+        real_wait = mail_events.MailChanges.wait
+        settled, armed, woke, resume = (threading.Event() for _ in range(4))
+
+        def gated_wait(changes, timeout=None):
+            listening = threading.current_thread().name == "huddle-request-wake"
+            if listening:
+                settled.set()
+            changed = real_wait(changes, timeout)
+            if listening and changed and armed.is_set() and not woke.is_set():
+                woke.set()  # the listener has seen the mailbox change and has not read it yet
+                resume.wait(5)
+            return changed
+
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None), \
+                mock.patch.object(mail_events.MailChanges, "wait", gated_wait):
+            adapter = self.adapter(wake_on_request=True)
+            self.call(adapter, "huddle_join", {"channel": "build"}, meta={"threadId": THREAD_A})
+            (chat,) = adapter._chats.values()
+            listener = chat.listener
+            self.assertTrue(settled.wait(5), "the listener never settled into its wait")
+            armed.set()
+            self.message("poke", "cursor-build", "codex-build")
+            self.assertTrue(woke.wait(5), "the poke did not reach the listener")
+            config = self.root / "config.json"
+            content = config.read_bytes()
+            release_seat(self.root, "demo", "codex-build", yes=True)
+            config.write_bytes(b"")  # the operator released the seat; config.json is mid-save as the listener reads
+            self.addCleanup(config.write_bytes, content)
+            resume.set()
+            deadline = time.monotonic() + 5
+            while listener.status != "unavailable" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            # The unreadable file must not keep a released seat's listener retrying with its lock held.
+            self.assertEqual((listener.status, chat.seat, listener_status(self.root, "demo", "codex-build", self.env)),
+                             ("unavailable", None, "unarmed"))
+
     def test_a_local_join_that_finishes_after_shutdown_starts_no_listener(self):
         from agent_huddle import adapter as adapter_module
         from agent_huddle.wake import listener_status

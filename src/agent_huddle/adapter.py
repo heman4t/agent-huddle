@@ -527,7 +527,11 @@ class Adapter:
                     result = self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection,
                                                   on_lost=lambda: lost.append(True))
                 except ConfigurationUnreadable:
-                    return False  # config.json met mid-save: retry with backoff. A roster edit still ends the listener.
+                    # config.json met mid-save: retry with backoff while this chat still holds its seat. A seat
+                    # released or taken meanwhile ends the listener as any refusal does (_active has retired it).
+                    if self._active(chat) is seat:
+                        return False
+                    raise
                 except ValueError:
                     # The read refused this chat's session: the seat was released, or another session holds it.
                     # Confirm as a tool call would. If the seat is still this chat's under a new lease entry (it
