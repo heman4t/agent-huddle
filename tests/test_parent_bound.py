@@ -550,6 +550,45 @@ class ParentBoundTests(base.SeatCase):
         self.assertEqual(heir.returncode, 0, stderr)
         self.assertEqual(json.loads(stdout)["kind"], "request")
 
+    def test_a_closed_stdout_pipe_leaves_the_request_for_the_next_listener(self):
+        # With default buffering the first OS write can happen at flush, or even at interpreter shutdown.
+        self.send("reader-gone")
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            failed = subprocess.run(self.watch_argv("--once", "--seconds", "2"), env=self.env,
+                                    stdout=pipe, stderr=subprocess.PIPE, text=True, timeout=5)
+        self.assertEqual(failed.returncode, 2, failed.stderr)
+        heir = self.spawn("--once", "--seconds", "2")
+        out, err = heir.communicate(timeout=5)
+        self.assertEqual(heir.returncode, 0, err)
+        self.assertEqual(json.loads(out)["kind"], "request")
+
+    def test_a_timeout_before_output_leaves_the_request_for_the_next_listener(self):
+        from agent_huddle import wake
+        self.send("before-output")
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["agent-huddle", *self.watch_argv("--once", "--seconds", "2")[4:]]
+        with mock.patch.object(wake, "next_request", side_effect=["before-output", TimeoutError("read timed out")]), \
+                mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(cli.entrypoint(), 2, err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        heir = self.spawn("--once", "--seconds", "2")
+        stdout, stderr = heir.communicate(timeout=5)
+        self.assertEqual(heir.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout)["kind"], "request")
+
+    def test_a_stream_that_forwards_a_line_then_raises_in_write_does_not_wake_twice(self):
+        reader = []
+
+        class ForwardingStream(io.StringIO):
+            def write(self, text):
+                reader.append(text)
+                raise TimeoutError("acknowledgement lost")
+
+        self.send("write-uncertain")
+        self.assert_written_once_and_kept(ForwardingStream(), reader)
+
     def test_a_notice_that_may_have_been_written_keeps_its_reservation(self):
         # The whole line reaches the reader, then flush fails: a second notice would wake the chat twice.
         for error in (OSError(5, "Input/output error"), TimeoutError("flush timed out")):

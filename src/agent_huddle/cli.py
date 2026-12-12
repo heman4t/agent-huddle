@@ -10,6 +10,7 @@ import re
 import select
 import signal
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -497,6 +498,16 @@ def emit(value) -> None:
     print(_output_line(value), flush=True)
 
 
+def _write_notice_pipe(fd: int, data: bytes) -> None:
+    # A buffered pipe can first report a missing reader at flush, then retry at shutdown (exit 120).
+    # Write directly so a refusal before the final newline leaves the request for a new listener.
+    while data:
+        count = os.write(fd, data)
+        if not count:
+            raise BrokenPipeError("the notice pipe stopped accepting output")
+        data = data[count:]
+
+
 def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     thread = getattr(args, "codex_thread", None)
     session = args.session
@@ -551,7 +562,7 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
 
     def notify(message_id):
         nonlocal admission_error
-        written = False  # once stdout has taken the line, it may reach the reader
+        may_have_written = False
         # The cursor fsync can overlap a leave, withdrawal, or acknowledgement.
         # Serialize the one fixed output line with the seat's final eligibility check.
         try:
@@ -563,15 +574,22 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                 if thread is None:
                     line = _output_line({"project": args.project, "recipient": args.agent, "kind": "request",
                                          "notice": f"agent-huddle: new request for {args.agent}; check inbox"})
-                    sys.stdout.write(line + "\n")  # a stream that refuses the line raises here, before any output
-                    written = True
-                    sys.stdout.flush()
+                    out = sys.stdout
+                    if out is sys.__stdout__ and stat.S_ISFIFO(os.fstat(out.fileno()).st_mode):
+                        _write_notice_pipe(out.fileno(), (line + os.linesep).encode(out.encoding or "utf-8"))
+                        may_have_written = True
+                    else:
+                        # A forwarding stream can send the line and then fail inside write() itself.
+                        may_have_written = True
+                        try:
+                            out.write(line + "\n")
+                        except BrokenPipeError:
+                            may_have_written = False
+                            raise
+                        out.flush()
                     return True
         except (ProtocolError, sqlite3.Error, OSError) as error:
-            if written:
-                # The notice may have reached the reader (the flush, or the end of the read transaction, failed
-                # after the write). Keep the reservation and report the doubt, as for any uncertain delivery:
-                # waking the next listener too could start the chat twice.
+            if may_have_written:  # Includes a failure ending the read transaction after dispatch.
                 raise TimeoutError("the notice may have been written") from error
             admission_error = error
             return False  # A known refusal: restore the prior cursor before reporting an admission failure.
