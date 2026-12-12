@@ -1253,6 +1253,7 @@ class AdapterTests(unittest.TestCase):
             self.call(adapter, "huddle_join", {"channel": "build"}, meta={"threadId": THREAD_A})
             (chat,) = adapter._chats.values()
             listener = chat.listener
+            (worker,) = adapter._wake_threads
             self.assertTrue(settled.wait(5), "the listener never settled into its wait")
             armed.set()
             self.message("poke", "cursor-build", "codex-build")
@@ -1263,12 +1264,14 @@ class AdapterTests(unittest.TestCase):
             config.write_bytes(b"")  # the operator released the seat; config.json is mid-save as the listener reads
             self.addCleanup(config.write_bytes, content)
             resume.set()
-            deadline = time.monotonic() + 5
-            while listener.status != "unavailable" and time.monotonic() < deadline:
-                time.sleep(0.02)
+            worker.join(5)  # status turns unavailable before the worker leaves its listener lease
+            self.assertFalse(worker.is_alive())
             # The unreadable file must not keep a released seat's listener retrying with its lock held.
             self.assertEqual((listener.status, chat.seat, listener_status(self.root, "demo", "codex-build", self.env)),
                              ("unavailable", None, "unarmed"))
+            lease = Lease.try_acquire(lease_path(self.root, "demo", "codex-build"))  # the seat's OS lock is free
+            self.assertIsNotNone(lease)
+            lease.close()
 
     def test_a_local_join_that_finishes_after_shutdown_starts_no_listener(self):
         from agent_huddle import adapter as adapter_module
