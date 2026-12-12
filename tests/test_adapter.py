@@ -892,6 +892,344 @@ class AdapterTests(unittest.TestCase):
         self.assertIsNotNone(chat.seat)
         self.assertEqual(adapter._lease_state(chat.seat), "held")
 
+    # --- A same-chat rejoin whose transaction rolls back after claim: select() sees the transient entry, check() returns None, and the queued request is never woken
+    def test_a_rejoin_whose_commit_fails_mid_check_leaves_the_pending_request_waking(self):
+        # A same-chat huddle_join publishes a new lease entry inside its write transaction (claim), then its
+        # COMMIT fails and undo restores the old entry. A listener check that snapshotted the old entry and
+        # reached select() while the new one was published must still wake the chat for the queued request:
+        # the seat stays validly held, and a rolled-back transaction writes nothing that would wake the listener.
+        import types
+        from agent_huddle import mail_events, team
+        from agent_huddle.mcp_stdio import ToolError
+        notified = mock.Mock(return_value=True)
+        real_wait = mail_events.MailChanges.wait
+        checked, armed, inserted, drained = [], threading.Event(), threading.Event(), threading.Event()
+        reading, claimed, selected = threading.Event(), threading.Event(), threading.Event()
+
+        def draining(changes, timeout=None):
+            changed = real_wait(changes, timeout)
+            if (changed and armed.is_set() and not drained.is_set()
+                    and threading.current_thread().name == "huddle-request-wake"):
+                inserted.wait(5)  # the request's commit has finished: take in all of its file changes
+                while real_wait(changes, 0):
+                    pass
+                drained.set()
+            return changed
+
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None), \
+                mock.patch("agent_huddle.codex_wake.notify", notified), \
+                mock.patch.object(mail_events.MailChanges, "wait", draining):
+            adapter = self.adapter(wake_on_request=True)
+            real_notify_request = adapter._notify_request
+
+            def gated(chat_, seat_, entry_, notify_, **kwargs):
+                gate = (threading.current_thread().name == "huddle-request-wake" and drained.is_set()
+                        and not reading.is_set())
+                if gate:
+                    reading.set()  # check() took its entry snapshot just before this call
+                    claimed.wait(5)  # the rejoin's claim has now published its new entry
+                try:
+                    return real_notify_request(chat_, seat_, entry_, notify_, **kwargs)
+                finally:
+                    checked.append(entry_)
+                    if gate:
+                        selected.set()
+
+            class FailingCommit:
+                """The join's connection, whose COMMIT fails once the listener has read the published entry."""
+                def __init__(self, real):
+                    self._real = real
+
+                def __getattr__(self, name):
+                    return getattr(self._real, name)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, kind, value, traceback):
+                    if kind is None:
+                        claimed.set()
+                        selected.wait(2)  # a listener that waits for the join instead lets it go on
+                        self._real.rollback()
+                        raise sqlite3.OperationalError("database is locked")
+                    return self._real.__exit__(kind, value, traceback)
+
+            with mock.patch.object(adapter, "_notify_request", gated):
+                self.call(adapter, "huddle_join", {"channel": "build"}, meta={"threadId": THREAD_A})
+                (chat,) = adapter._chats.values()
+                seat, listener = chat.seat, chat.listener
+                original = adapter._leases[seat.lease_file]
+                deadline = time.monotonic() + 5
+                while not checked and time.monotonic() < deadline:  # the listener's first look has finished
+                    time.sleep(0.01)
+                self.assertTrue(checked, "the listener never looked")
+                armed.set()
+                self.message("incoming", "cursor-build", "codex-build", kind="request")
+                inserted.set()
+                self.assertTrue(reading.wait(5), "the request did not start a listener check")
+                outcome = []
+
+                def rejoin():
+                    try:
+                        outcome.append(self.call(adapter, "huddle_join", {"channel": "build"},
+                                                 meta={"threadId": THREAD_A}))
+                    except Exception as error:
+                        outcome.append(error)
+
+                failing = types.SimpleNamespace(connect=lambda *a, **k: FailingCommit(sqlite3.connect(*a, **k)))
+                with mock.patch.object(team, "sqlite3", failing):
+                    joining = threading.Thread(target=rejoin)
+                    joining.start()
+                    joining.join(10)
+                self.assertFalse(joining.is_alive())
+                self.assertTrue(selected.wait(5), "the listener's gated check never finished")
+                self.assertIsInstance(outcome[0], ToolError)
+                # The seat is still validly held under the original generation.
+                self.assertIs(chat.seat, seat)
+                self.assertIs(adapter._leases[seat.lease_file], original)
+                self.assertEqual(self.record()[1], 1)
+                self.assertEqual(self.seats()["codex-build"], seat.session)
+                self.assertIs(chat.listener, listener)
+                deadline = time.monotonic() + 3
+                while not notified.called and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                woken = notified.called
+                # Diagnostic: an unrelated write to another seat's mail.
+                self.message("unrelated", "codex-build", "cursor-build")
+                deadline = time.monotonic() + 3
+                while not notified.called and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            self.assertTrue(woken, f"the queued request did not wake the chat after its rejoin was rolled back "
+                                   f"(listener {listener.status}; woken after an unrelated write: {notified.called})")
+            self.assertEqual(notified.call_count, 1)
+
+    # --- A waiting chat's rejoin takes the freed lock and then rolls back: the listener reads the record through the rolled-back (session, fresh) entry, on_lost fires, _active keeps the seat, and check() returns None to the idle wait
+    def test_a_waiting_check_that_reads_a_rolled_back_upgrade_still_wakes(self):
+        # A waiting chat's rejoin takes the freed lock and publishes (session, fresh lease) inside its write
+        # transaction, then its COMMIT fails: the record stays locked=0 and undo restores the waiting entry. A
+        # check that snapshotted the published entry reads the record as another holder's (on_lost); _active keeps
+        # the seat, and check() returns None to the idle wait. The queued request must still wake the chat.
+        import types
+        from agent_huddle import adapter as adapter_module, mail_events, team
+        from agent_huddle.leases import release_seat
+        from agent_huddle.mcp_stdio import ToolError
+        notified = mock.Mock(return_value=True)
+        real_wait, real_mail = mail_events.MailChanges.wait, adapter_module._mail
+        checked, seen, lost = [], [], []
+        armed, woke, claimed, reading, inserted = (threading.Event() for _ in range(5))
+
+        def held_after_waking(changes, timeout=None):
+            changed = real_wait(changes, timeout)
+            if (changed and armed.is_set() and not woke.is_set()
+                    and threading.current_thread().name == "huddle-request-wake"):
+                inserted.wait(5)  # the request's commit has finished: take in all of its file changes
+                while real_wait(changes, 0):
+                    pass
+                woke.set()
+                claimed.wait(5)  # the next check snapshots the rejoin's published entry
+            return changed
+
+        def mail(seat, **kwargs):
+            if threading.current_thread().name == "huddle-request-wake" and woke.is_set():
+                reading.set()  # select() found the published entry current; candidate opens its read now
+            return real_mail(seat, **kwargs)
+
+        class FailingCommit:
+            def __init__(self, real):
+                self._real = real
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, kind, value, traceback):
+                if kind is None:
+                    claimed.set()
+                    reading.wait(2)  # a listener that waits for the join instead lets it go on
+                    self._real.rollback()
+                    raise sqlite3.OperationalError("database is locked")
+                return self._real.__exit__(kind, value, traceback)
+
+        old = self.adapter()
+        self.call(old, "huddle_join", meta={"threadId": THREAD_A})
+        release_seat(self.root, "demo", "codex-build", yes=True)  # the former process still holds the OS lock
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None), \
+                mock.patch("agent_huddle.codex_wake.notify", notified), \
+                mock.patch.object(mail_events.MailChanges, "wait", held_after_waking), \
+                mock.patch.object(adapter_module, "_mail", mail):
+            waiting = self.adapter(wake_on_request=True)
+            real_notify_request = waiting._notify_request
+
+            def spied(chat_, seat_, entry_, notify_, **kwargs):
+                on_lost = kwargs.pop("on_lost")
+                if threading.current_thread().name == "huddle-request-wake" and woke.is_set():
+                    seen.append(entry_)
+
+                def noted():
+                    lost.append(entry_)
+                    on_lost()
+                try:
+                    return real_notify_request(chat_, seat_, entry_, notify_, on_lost=noted, **kwargs)
+                finally:
+                    checked.append(entry_)
+
+            with mock.patch.object(waiting, "_notify_request", spied):
+                self.call(waiting, "huddle_join", meta={"threadId": THREAD_A})
+                (chat,) = waiting._chats.values()
+                seat, listener = chat.seat, chat.listener
+                original = waiting._leases[seat.lease_file]
+                self.assertEqual(waiting._lease_state(seat), "waiting")
+                deadline = time.monotonic() + 5
+                while not checked and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(checked, "the listener never looked")
+                old.close()  # the lock is free: the rejoin will take it
+                armed.set()
+                self.message("incoming", "cursor-build", "codex-build", kind="request")
+                inserted.set()
+                self.assertTrue(woke.wait(5), "the request did not wake the listener")
+                outcome = []
+
+                def rejoin():
+                    try:
+                        outcome.append(self.call(waiting, "huddle_join", meta={"threadId": THREAD_A}))
+                    except Exception as error:
+                        outcome.append(error)
+
+                failing = types.SimpleNamespace(connect=lambda *a, **k: FailingCommit(sqlite3.connect(*a, **k)))
+                with mock.patch.object(team, "sqlite3", failing):
+                    joining = threading.Thread(target=rejoin)
+                    joining.start()
+                    joining.join(10)
+                self.assertFalse(joining.is_alive())
+                self.assertIsInstance(outcome[0], ToolError)
+                deadline = time.monotonic() + 5
+                while len(checked) < 2 and time.monotonic() < deadline:  # the gated check has returned
+                    time.sleep(0.01)
+                # Still validly held, waiting, under the original generation.
+                self.assertIs(chat.seat, seat)
+                self.assertIs(waiting._leases[seat.lease_file], original)
+                self.assertEqual(self.record()[1], 0)
+                self.assertEqual(self.seats()["codex-build"], seat.session)
+                self.assertIs(chat.listener, listener)
+                deadline = time.monotonic() + 3
+                while not notified.called and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                woken = notified.called
+                self.message("unrelated", "codex-build", "cursor-build")  # diagnostic: another seat's mail
+                deadline = time.monotonic() + 3
+                while not notified.called and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            self.assertTrue(woken, f"the queued request did not wake the waiting chat after its rejoin was rolled "
+                                   f"back (snapshot was the rolled-back entry: {bool(seen) and seen[0] is not original}; "
+                                   f"on_lost fired: {bool(lost)}; listener {listener.status}; "
+                                   f"woken after an unrelated write: {notified.called})")
+            self.assertEqual(notified.call_count, 1)
+
+    # --- A rejoin that lands after check() decides to end the listener but before _run sets status='unavailable' keeps the dying listener: the join reports 'listening', the listener then exits, and requests wake nobody
+    def test_a_rejoin_after_the_listener_decides_to_end_starts_a_new_listener(self):
+        from agent_huddle import mail_events, mailbox_ops
+        from agent_huddle.wake import listener_status
+        notified = mock.Mock(return_value=True)
+        real_wait, waits = mail_events.MailChanges.wait, queue.Queue()
+
+        def counted_wait(changes, timeout=None):
+            if threading.current_thread().name == "huddle-request-wake":
+                waits.put(True)  # the listener is about to block for the next mailbox change
+            return real_wait(changes, timeout)
+
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None), \
+                mock.patch("agent_huddle.codex_wake.notify", notified), \
+                mock.patch.object(mail_events.MailChanges, "wait", counted_wait):
+            adapter = self.adapter(wake_on_request=True)
+            meta = {"threadId": THREAD_A}
+            self.call(adapter, "huddle_join", {"channel": "build"}, meta=meta)
+            (chat,) = adapter._chats.values()
+            listener = chat.listener
+            self.assertTrue(waits.get(timeout=5), "the listener never settled into its wait")
+            worker = next(thread for thread in adapter._wake_threads if thread.is_alive())
+            real_check, refused, resume = listener.check, threading.Event(), threading.Event()
+
+            def preempted_after_refusal(seconds, connection):
+                try:
+                    return real_check(seconds, connection)
+                except ValueError:
+                    refused.set()  # check() decided to end the listener; _run has not set "unavailable" yet
+                    resume.wait(5)
+                    raise
+
+            listener.check = preempted_after_refusal  # _run looks the attribute up on every pass
+            with mock.patch.object(mailbox_ops, "channel_seats", return_value={}):  # a roster edit, as above
+                self.message("poke", "cursor-build", "codex-build")
+                self.assertTrue(refused.wait(5), "the listener's read was never refused")
+            # The roster is back. The chat joins again, which restarts a listener only if it reads unavailable.
+            receipt = self.call(adapter, "huddle_join", {"channel": "build"}, meta=meta)
+            resume.set()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+            # The chat validly holds its seat: its lease, its seat row, and a roster that lists it.
+            self.assertIsNotNone(chat.seat)
+            self.assertEqual(adapter._lease_state(chat.seat), "held")
+            self.assertEqual(self.seats().get("codex-build"), chat.seat.session)
+            self.message("incoming", "cursor-build", "codex-build", kind="request")
+            deadline = time.monotonic() + 3
+            while not notified.called and time.monotonic() < deadline:
+                time.sleep(0.02)
+            current = chat.listener
+            self.assertEqual((receipt["request_wake"], None if current is None else current.status,
+                              notified.call_count, listener_status(self.root, "demo", "codex-build", self.env)),
+                             ("listening", "listening", 1, "armed"),
+                             "the rejoin reported listening, but its listener ended and the request woke nobody")
+
+    # --- One read of a half-saved config.json counts as a same-generation refusal and ends the listener permanently, though the seat is listed before and after the save
+    def test_a_config_read_mid_save_keeps_the_listener_of_a_seat_that_stays_listed(self):
+        from agent_huddle import mail_events
+        from agent_huddle.wake import listener_status
+        notified = mock.Mock(return_value=True)
+        real_wait, waits = mail_events.MailChanges.wait, queue.Queue()
+
+        def counted_wait(changes, timeout=None):
+            if threading.current_thread().name == "huddle-request-wake":
+                waits.put(True)  # the listener is about to block for the next mailbox change
+            return real_wait(changes, timeout)
+
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None), \
+                mock.patch("agent_huddle.codex_wake.notify", notified), \
+                mock.patch.object(mail_events.MailChanges, "wait", counted_wait):
+            adapter = self.adapter(wake_on_request=True)
+            meta = {"threadId": THREAD_A}
+            self.call(adapter, "huddle_join", {"channel": "build"}, meta=meta)
+            (chat,) = adapter._chats.values()
+            listener = chat.listener
+            self.assertTrue(waits.get(timeout=5), "the listener never settled into its wait")
+            config = self.root / "config.json"
+            content = config.read_bytes()
+            # An editor saving in place truncates, then writes. Mail lands in between.
+            with open(config, "r+b") as handle:
+                handle.truncate(0)
+            self.message("poke", "cursor-build", "codex-build")
+            deadline = time.monotonic() + 3
+            while listener.status not in ("unavailable", "retrying") and time.monotonic() < deadline:
+                time.sleep(0.02)  # the listener has read the half-saved file
+            self.assertIn(listener.status, ("unavailable", "retrying"), "the poke did not reach the listener")
+            with open(config, "r+b") as handle:
+                handle.write(content)  # the save completes: the same roster, the seat still listed
+            self.assertEqual(config.read_bytes(), content)
+            # The chat validly holds its seat throughout.
+            self.assertIsNotNone(chat.seat)
+            self.assertEqual(adapter._lease_state(chat.seat), "held")
+            self.assertEqual(self.seats().get("codex-build"), chat.seat.session)
+            self.message("incoming", "cursor-build", "codex-build", kind="request")
+            deadline = time.monotonic() + 3
+            while not notified.called and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual((listener.status, notified.call_count,
+                              listener_status(self.root, "demo", "codex-build", self.env)),
+                             ("listening", 1, "armed"),
+                             "one read of a half-saved config ended the listener for good")
+
     def test_a_local_join_that_finishes_after_shutdown_starts_no_listener(self):
         from agent_huddle import adapter as adapter_module
         from agent_huddle.wake import listener_status

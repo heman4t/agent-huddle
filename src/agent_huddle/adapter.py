@@ -37,7 +37,7 @@ import time
 from . import __version__, codex_wake, remote
 from .channels import ProtocolError, channel_seats, roster
 from .chatseat import ChatKey, ChatSeat, load_machine_key, machine_key_path
-from .cli import KINDS, TRANSITIONS, json_line, load_configuration, upgrade, validate_id
+from .cli import KINDS, TRANSITIONS, ConfigurationUnreadable, json_line, load_configuration, upgrade, validate_id
 from .diagnostics import _schema
 from .foundation import NOTICE, brief_directory, foundation, routed, team_foundation
 from .leases import Lease, ListenerLease, lease_path
@@ -457,7 +457,7 @@ class Adapter:
         def select(after):
             nonlocal previous
             previous = after
-            with self._lock:
+            with chat.joining, self._lock:  # never a rejoin's entry before its claim commits or rolls back
                 if not current():
                     return None
             if pending is not None and after == checkpoint:
@@ -518,7 +518,7 @@ class Adapter:
 
         def check(seconds, connection):
             while True:
-                with self._lock:
+                with chat.joining, self._lock:  # never a rejoin's entry before its claim commits or rolls back
                     if self._closing.is_set() or chat.seat is not seat:
                         return None
                     entry = self._leases.get(seat.lease_file) if isinstance(seat, _Seat) else None
@@ -526,15 +526,20 @@ class Adapter:
                 try:
                     result = self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection,
                                                   on_lost=lambda: lost.append(True))
+                except ConfigurationUnreadable:
+                    return False  # config.json met mid-save: retry with backoff. A roster edit still ends the listener.
                 except ValueError:
                     # The read refused this chat's session: the seat was released, or another session holds it.
                     # Confirm as a tool call would. If the seat is still this chat's under a new lease entry (it
                     # rejoined meanwhile), the refusal belonged to the old one: read again. A refusal in the same
                     # generation (a roster edit keeps the seat) or a confirmed loss ends this listener.
-                    if self._active(chat) is seat and isinstance(seat, _Seat):
-                        with self._lock:
-                            if self._leases.get(seat.lease_file) is not entry:
-                                continue
+                    held = self._active(chat) is seat
+                    with self._lock:
+                        if held and isinstance(seat, _Seat) and self._leases.get(seat.lease_file) is not entry:
+                            continue
+                        # Decided under the lock a rejoin reads: a rejoin from now on starts a new listener
+                        # instead of keeping this one, which is about to end.
+                        listener.status = "unavailable"
                     raise
                 if lost:
                     # Confirm as a tool call would. _active rereads while the lease entry is unchanged, so this

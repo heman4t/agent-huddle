@@ -47,6 +47,11 @@ DEFAULT_KIND = "handoff"
 REQUEST_HINT = "message {id} is a request: answer it with {reply}, or {fail}"
 
 
+class ConfigurationUnreadable(ProtocolError):
+    """config.json could not be parsed or validated. A reader can meet a file that is being saved in place, so a
+    listener retries this instead of treating it as a roster edit."""
+
+
 class UnansweredRequest(ProtocolError):
     """An acknowledgement that would complete a request without its answer. The text gives the CLI's commands;
     an MCP server words the same hint with its tools."""
@@ -779,12 +784,17 @@ def load_configuration(root: Path) -> dict[str, frozenset[str]]:
     path = root / "config.json"
     data = path.read_bytes()
     if nesting(data) > MAX_NESTING:
-        raise ProtocolError("invalid config JSON: nested too deeply")
+        raise ConfigurationUnreadable("invalid config JSON: nested too deeply")
     try:
         value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
-    except json.JSONDecodeError as error:
-        raise ProtocolError(f"invalid config JSON: {error}") from error
-    return configuration_routes(value)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise ConfigurationUnreadable(f"invalid config JSON: {error}") from error
+    except ProtocolError as error:  # a duplicate key, from unique_object
+        raise ConfigurationUnreadable(str(error)) from error
+    try:
+        return configuration_routes(value)
+    except ProtocolError as error:
+        raise ConfigurationUnreadable(str(error)) from error
 
 
 def create_configuration(root: Path, project: str, agents: list[str]) -> None:
