@@ -616,15 +616,6 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
         terminated.append(True)
         changes.stop()
 
-    def _pause(seconds: float) -> None:
-        # A retry delay that a stop or SIGTERM ends at once through MailChanges. Mail changes neither shorten nor
-        # extend it: the time left is checked before each wait, since a wait sees a pending change even when due.
-        end = time.monotonic() + seconds
-        while listening():
-            remaining = end - time.monotonic()
-            if remaining <= 0 or not changes.wait(remaining):
-                return
-
     def _forget_changes() -> None:
         nonlocal changes
         with stopping:
@@ -672,8 +663,8 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                     delay = 1
                     continue
                 if delivered is False and thread is not None:
-                    # A known pending request can retry. Mail noise must not accelerate failed provider calls.
-                    _pause(delay if remaining is None else min(remaining, delay))
+                    # Only a stop can interrupt backoff. Mail activity cannot advance or postpone the retry.
+                    changes.wait_stop(delay if remaining is None else min(remaining, delay))
                     delay = min(60, delay * 2)
                     continue
                 delay = 1

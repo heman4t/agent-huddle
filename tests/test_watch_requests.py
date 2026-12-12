@@ -195,6 +195,29 @@ class WatchRequestsOnlyTests(unittest.TestCase):
             self.assertEqual(self.listen(*args), 3)
             host.assert_called_once()
 
+    def test_native_retry_waits_only_for_stop_even_with_mail_pending(self):
+        attempts = []
+
+        def host(endpoint, target):
+            attempts.append(time.monotonic())
+            if len(attempts) == 1:
+                self.add_mail("pending", kind="note")
+                return False
+            return True
+
+        def wait_for_mail(timeout):
+            # Simulate a busy mailbox. A retry must not keep draining changes while backing off.
+            self.assertEqual(len(attempts), 2, "waited for mail during the retry delay")
+            return False  # End the ordinary idle wait after a successful retry.
+
+        with mock.patch.object(cli, "emit", side_effect=lambda _: self.add_mail("retry")), \
+                mock.patch.object(codex_wake, "notify", side_effect=host), \
+                mock.patch.object(mail_events.MailChanges, "wait", side_effect=wait_for_mail):
+            self.assertEqual(self.listen(*self.codex_args(), "--seconds", "10"), 0)
+        self.assertEqual(len(attempts), 2)
+        self.assertGreaterEqual(attempts[1] - attempts[0], 0.98)
+        self.assertEqual(wake.WakeCursor.for_seat(self.root, "demo", "bob-dev").read(), "retry")
+
     def test_native_release_after_reservation_restores_the_cursor_without_dispatching(self):
         args = self.codex_args() + ["--seconds", "0.08"]
         self.assertEqual(self.listen(*args), 3)

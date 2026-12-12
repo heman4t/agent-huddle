@@ -487,50 +487,6 @@ class ParentBoundTests(base.SeatCase):
             self.fail("the Codex receiver hung, or sat out its backoff, after a SIGTERM")
         self.assertEqual(proc.returncode, 3, proc.stderr.read())
 
-    def test_mail_during_the_codex_receivers_backoff_cannot_postpone_its_retry(self):
-        # Other seats keep writing while the receiver backs off: each wait sees a change at once, yet the 1 s
-        # retry must still come when it is due.
-        script = ("import os, sqlite3, sys, time\n"
-                  "from agent_huddle import cli, codex_wake, mail_events\n"
-                  "refused, writes = [], [0]\n"
-                  "def refuse(socket_path, thread):\n"
-                  "    refused.append(1)\n"
-                  "    print('refused', flush=True)\n"
-                  "    return False\n"
-                  "codex_wake.notify = refuse\n"
-                  "real_wait = mail_events.MailChanges.wait\n"
-                  "def after_a_write(self, timeout=None):\n"
-                  "    if refused:\n"
-                  "        writes[0] += 1\n"
-                  f"        db = sqlite3.connect({str(self.root / 'mailbox.sqlite3')!r}, timeout=5)\n"
-                  "        now = time.time()\n"
-                  "        with db:\n"
-                  "            db.execute(\"INSERT INTO messages (project, message_id, sender, recipient, reply_to, body, \"\n"
-                  "                       \"created_at, expires_at, state, updated_at, kind) VALUES \"\n"
-                  "                       \"('demo', ?, 'alice-dev', 'alice-dev', NULL, 'noise', ?, ?, 'queued', ?, 'note')\",\n"
-                  "                       (f'noise-{writes[0]}', now, now + 3600, now))\n"
-                  "        db.close()\n"
-                  "    return real_wait(self, timeout)\n"
-                  "mail_events.MailChanges.wait = after_a_write\n"
-                  f"sys.argv = {self.watch_argv('--codex-thread', THREAD, '--seconds', '1.6')[3:]!r}\n"
-                  "sys.exit(cli.entrypoint())\n")
-        proc = subprocess.Popen([sys.executable, "-B", "-c", script], env=self.env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
-
-        def cleanup():  # only the process this test started, through its own handle
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait(timeout=5)
-            for stream in (proc.stdout, proc.stderr):
-                stream.close()
-
-        self.addCleanup(cleanup)
-        self.assertEqual(json.loads(proc.stdout.readline())["status"], "listening")
-        self.send("needs-a-retry")
-        rest, err = proc.communicate(timeout=10)
-        self.assertEqual(proc.returncode, 3, err)
-        self.assertGreaterEqual(rest.splitlines().count("refused"), 2, "mail postponed the receiver's retry")
-
     def test_a_notice_that_cannot_be_written_leaves_the_request_for_the_next_listener(self):
         class ClosedPipe(io.StringIO):  # stdout whose reader has gone: Python ignores SIGPIPE, so writes raise
             encoding = "utf-8"
