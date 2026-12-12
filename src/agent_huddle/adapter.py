@@ -517,24 +517,31 @@ class Adapter:
                 return codex_wake.notify(socket_path, target)
 
         def check(seconds, connection):
-            with self._lock:
-                if self._closing.is_set() or chat.seat is not seat:
-                    return None
-                entry = self._leases.get(seat.lease_file) if isinstance(seat, _Seat) else None
-            lost = []
-            try:
-                result = self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection,
-                                              on_lost=lambda: lost.append(True))
-            except ValueError:
-                # The read refused this chat's session: the seat was released, or another session holds it. Confirm
-                # as a tool call would (a roster edit also refuses, and keeps the seat); the listener then reports it.
-                self._active(chat)
-                raise
-            if lost:
-                # Confirm as a tool call would. _active rereads while the lease entry is unchanged, so this chat's
-                # own upgrade from waiting to held is not a loss; a takeover stops this listener and detaches it.
-                self._active(chat)
-            return result
+            while True:
+                with self._lock:
+                    if self._closing.is_set() or chat.seat is not seat:
+                        return None
+                    entry = self._leases.get(seat.lease_file) if isinstance(seat, _Seat) else None
+                lost = []
+                try:
+                    result = self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection,
+                                                  on_lost=lambda: lost.append(True))
+                except ValueError:
+                    # The read refused this chat's session: the seat was released, or another session holds it.
+                    # Confirm as a tool call would. If the seat is still this chat's under a new lease entry (it
+                    # rejoined meanwhile), the refusal belonged to the old one: read again. A refusal in the same
+                    # generation (a roster edit keeps the seat) or a confirmed loss ends this listener.
+                    if self._active(chat) is seat and isinstance(seat, _Seat):
+                        with self._lock:
+                            if self._leases.get(seat.lease_file) is not entry:
+                                continue
+                    raise
+                if lost:
+                    # Confirm as a tool call would. _active rereads while the lease entry is unchanged, so this
+                    # chat's own upgrade from waiting to held is not a loss; a takeover stops this listener and
+                    # detaches it.
+                    self._active(chat)
+                return result
 
         try:
             # A paired seat's listeners are on the hub's side; listener_status reports those as unknown.

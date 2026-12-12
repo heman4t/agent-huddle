@@ -841,6 +841,57 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(listener.stopped.is_set())
         self.assertEqual(listener_status(self.root, "demo", "codex-build", self.env), "armed")
 
+    def test_a_refusal_read_before_the_chat_rejoins_leaves_the_rejoined_listener_waking(self):
+        from agent_huddle.leases import release_seat
+        from agent_huddle.wake import listener_status
+        notified = mock.Mock(return_value=True)
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None), \
+                mock.patch("agent_huddle.codex_wake.notify", notified):
+            adapter = self.adapter(wake_on_request=True)
+            self.call(adapter, "huddle_join", {"channel": "build"}, meta={"threadId": THREAD_A})
+            (chat,) = adapter._chats.values()
+            listener, real_active = chat.listener, adapter._active
+            reached, gate = threading.Event(), threading.Event()
+
+            def held_before_confirming(chat):
+                if threading.current_thread().name == "huddle-request-wake" and not reached.is_set():
+                    reached.set()  # the listener's read of the released seat was refused a moment ago
+                    gate.wait(5)
+                return real_active(chat)
+
+            with mock.patch.object(adapter, "_active", side_effect=held_before_confirming):
+                release_seat(self.root, "demo", "codex-build", yes=True)
+                self.assertTrue(reached.wait(5))
+                # The same chat rejoins before the listener confirms: the seat is valid again under a new lease entry.
+                self.call(adapter, "huddle_join", {"channel": "build"}, meta={"threadId": THREAD_A})
+                self.assertIs(chat.listener, listener)
+                gate.set()
+                self.message("incoming", "cursor-build", "codex-build", kind="request")
+                deadline = time.monotonic() + 5
+                while not notified.called and time.monotonic() < deadline:
+                    time.sleep(0.02)
+            self.assertEqual(notified.call_count, 1, f"the rejoined chat was not woken ({listener.status})")
+            self.assertEqual(listener.status, "listening")
+            self.assertEqual(listener_status(self.root, "demo", "codex-build", self.env), "armed")
+            self.assertEqual(adapter._lease_state(chat.seat), "held")
+
+    def test_a_roster_edit_ends_the_listener_but_keeps_the_seat(self):
+        from agent_huddle import mailbox_ops
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None):
+            adapter = self.adapter(wake_on_request=True)
+            self.call(adapter, "huddle_join", {"channel": "build"}, meta={"threadId": THREAD_A})
+        (chat,) = adapter._chats.values()
+        listener = chat.listener
+        # The same lease generation is refused: not a stale read to retry, and not a loss of the seat.
+        with mock.patch.object(mailbox_ops, "channel_seats", return_value={}):
+            self.message("poke", "cursor-build", "codex-build")
+            deadline = time.monotonic() + 5
+            while listener.status != "unavailable" and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertEqual(listener.status, "unavailable")
+        self.assertIsNotNone(chat.seat)
+        self.assertEqual(adapter._lease_state(chat.seat), "held")
+
     def test_a_local_join_that_finishes_after_shutdown_starts_no_listener(self):
         from agent_huddle import adapter as adapter_module
         from agent_huddle.wake import listener_status
