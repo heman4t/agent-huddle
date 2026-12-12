@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -205,6 +206,30 @@ class ParentBoundTests(base.SeatCase):
             self.assertEqual(cli.entrypoint(), 3)
         self.assertEqual(arming.call_count, 0)
 
+    def follow_on_windows(self, executable, base):
+        """follow() with os.name "nt" inside parent_exit only, run by `executable` over the base interpreter `base`."""
+        waiter = mock.Mock(**{"exited.return_value": False, "wait.return_value": False})
+        factory = mock.Mock(return_value=waiter)
+        with mock.patch.object(parent_exit, "os", types.SimpleNamespace(name="nt", getppid=os.getppid)), \
+                mock.patch.object(parent_exit.sys, "executable", executable), \
+                mock.patch.object(parent_exit.sys, "_base_executable", base, create=True):
+            return (*self.follow(4242, _ParentExit=factory), factory)
+
+    def test_on_windows_a_watch_run_through_a_venv_launcher_says_it_is_unbound(self):
+        # A venv's Scripts\python.exe is a launcher that starts the base interpreter and waits for it: the parent
+        # is the launcher, alive as long as the watch. The grandparent is not inferred without a way to check it.
+        stops, alive, err, factory = self.follow_on_windows(r"C:\work\env\Scripts\python.exe",
+                                                            r"C:\Python312\python.exe")
+        self.assertEqual((stops, alive), ([], True))
+        factory.assert_not_called()
+        self.assertIn("venv launcher", err)
+        self.assertIn("waiting unbound", err)
+
+    def test_on_windows_a_native_interpreter_follows_its_starter(self):
+        stops, alive, err, factory = self.follow_on_windows(r"C:\Python312\python.exe", r"C:\Python312\python.exe")
+        self.assertEqual((stops, alive, err), ([], True, ""))
+        factory.assert_called_once_with(4242)
+
     def test_a_starter_that_cannot_be_followed_is_reported_and_the_watch_runs_unbound(self):
         refused = mock.Mock(side_effect=PermissionError("not allowed"))
         stops, alive, err = self.follow(os.getppid(), _ParentExit=refused)
@@ -305,6 +330,102 @@ class ParentBoundTests(base.SeatCase):
 
         with mock.patch.object(wake, "next_request", side_effect=read_then_lose_the_starter):
             self.assert_unreserved_then_delivered(follows)
+
+    def test_a_starter_that_exits_during_admission_releases_the_request_to_the_next_listener_once(self):
+        # The selection read finds and reserves the request; the starter exits during the re-read that admits it.
+        from agent_huddle import wake
+        gone, real, reads = threading.Event(), wake.next_request, []
+
+        def lose_the_starter_on_the_admission_read(*args, **kwargs):
+            found = real(*args, **kwargs)
+            reads.append(found)
+            if len(reads) == 2:
+                gone.set()
+            return found
+
+        @contextmanager
+        def follows(stop):
+            yield lambda: not gone.is_set()
+
+        self.send("must-survive")
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["agent-huddle", "--root", str(self.root), "watch", "--requests-only", "--once", "--stop-with-parent",
+                "--project", "demo", "--agent", "bob-dev", "--session", "bob-s", "--seconds", "0.3"]
+        with mock.patch.object(parent_exit, "stop_when_parent_exits", follows), \
+                mock.patch.object(wake, "next_request", side_effect=lose_the_starter_on_the_admission_read), \
+                mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(cli.entrypoint(), 3, err.getvalue())
+        self.assertEqual(reads[:2], ["must-survive", "must-survive"])
+        self.assertEqual(out.getvalue(), "", "the watch announced a request for a starter that had exited")
+        heir = self.spawn("--once", "--seconds", "3")
+        stdout, stderr = heir.communicate(timeout=5)
+        self.assertEqual(heir.returncode, 0, stderr)
+        self.assertEqual([json.loads(line)["kind"] for line in stdout.splitlines()], ["request"])
+        again = self.spawn("--once", "--seconds", "0.3")
+        self.assertEqual(again.communicate(timeout=5)[0], "")
+        self.assertEqual(again.returncode, 3)
+
+    def test_a_watch_that_sees_its_starter_gone_ends_without_waiting_for_mail(self):
+        # No exit event (unbound): the loss is seen only by the check after the read, and nothing will call stop().
+        from agent_huddle import wake
+        gone, real = threading.Event(), wake.next_request
+
+        def read_then_lose_the_starter(*args, **kwargs):
+            found = real(*args, **kwargs)
+            gone.set()
+            return found
+
+        @contextmanager
+        def unbound(stop):
+            yield lambda: not gone.is_set()
+
+        argv = ["agent-huddle", "--root", str(self.root), "watch", "--requests-only", "--once", "--stop-with-parent",
+                "--project", "demo", "--agent", "bob-dev", "--session", "bob-s", "--seconds", "5"]
+        started = time.monotonic()
+        with mock.patch.object(parent_exit, "stop_when_parent_exits", unbound), \
+                mock.patch.object(wake, "next_request", side_effect=read_then_lose_the_starter), \
+                mock.patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.entrypoint(), 3)
+        self.assertLess(time.monotonic() - started, 1.0, "the watch kept waiting after it saw its starter gone")
+
+    @unittest.skipIf(os.name == "nt", "SIGTERM is TerminateProcess on Windows: no handler runs")
+    def test_a_second_termination_inside_the_first_handler_still_ends_the_watch(self):
+        script = ("import os, signal, sys\n"
+                  "from agent_huddle import cli, mail_events\n"
+                  "real_stop, fired = mail_events.MailChanges.stop, []\n"
+                  "def stop_with_a_second_term(self):\n"
+                  "    if not fired:\n"
+                  "        fired.append(1)\n"
+                  "        os.kill(os.getpid(), signal.SIGTERM)  # lands while the first handler runs\n"
+                  "    return real_stop(self)\n"
+                  "mail_events.MailChanges.stop = stop_with_a_second_term\n"
+                  "real_signal = signal.signal\n"
+                  "def announce(number, handler):\n"
+                  "    previous = real_signal(number, handler)\n"
+                  "    if number == signal.SIGTERM and callable(handler):\n"
+                  "        print('handler', flush=True)\n"
+                  "    return previous\n"
+                  "signal.signal = announce\n"
+                  f"sys.argv = {self.watch_argv('--once', '--seconds', '10')[3:]!r}\n"
+                  "sys.exit(cli.entrypoint())\n")
+        proc = subprocess.Popen([sys.executable, "-B", "-c", script], env=self.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+
+        def cleanup():  # only the process this test started, through its own handle
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                stream.close()
+
+        self.addCleanup(cleanup)
+        self.assertEqual(proc.stdout.readline().strip(), "handler")
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.fail("the watch hung when a second SIGTERM arrived inside its handler")
+        self.assertEqual(proc.returncode, 3, proc.stderr.read())
 
     def assert_unreserved_then_delivered(self, follower):
         """A bound watch whose starter is gone by the time it would reserve reserves nothing; the next listener

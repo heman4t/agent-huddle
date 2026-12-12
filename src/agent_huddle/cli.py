@@ -551,7 +551,9 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
         # Serialize the one fixed output line with the seat's final eligibility check.
         try:
             with mailbox.transaction():
-                if not listening() or eligible(previous) != message_id:
+                # Checked after the re-read as well: a starter that exits during it gets no notice, and the
+                # refusal restores the cursor for the next listener.
+                if eligible(previous) != message_id or not listening():
                     return False
                 if thread is None:
                     emit({"project": args.project, "recipient": args.agent, "kind": "request",
@@ -567,7 +569,9 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     seen = False
     delay = 1
     changes = None
-    stopping = threading.Lock()  # _stop never touches a MailChanges after it has closed
+    # _stop never touches a MailChanges after it has closed. Reentrant: a second SIGTERM can run _stop again inside
+    # the first, on the same thread; setting the event and waking the wait twice is harmless.
+    stopping = threading.RLock()
 
     def _stop(*_a) -> None:
         with stopping:
@@ -615,7 +619,8 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                         return 0
                     seen = True
                 remaining = None if deadline is None else deadline - time.monotonic()
-                if stopped.is_set() or (remaining is not None and remaining <= 0):
+                # Not only a stop: a starter seen gone with no exit event to call stop() must not leave a wait open.
+                if not listening() or (remaining is not None and remaining <= 0):
                     break
                 if delivered is True:
                     delay = 1
