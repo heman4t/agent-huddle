@@ -1,7 +1,7 @@
 """Tests for event-driven `watch --requests-only --once` wake behavior."""
 from __future__ import annotations
 
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -381,6 +381,12 @@ class WatchRequestsOnlyTests(unittest.TestCase):
                 events.append(f"cursor:{project}:{identity}")
                 return cls()
 
+            @contextmanager
+            def armed(self):
+                events.append("armed")
+                yield
+                events.append("unarmed")
+
             def deliver(self, select_fn, notify_fn):
                 nonlocal select_calls
                 select_calls += 1
@@ -419,6 +425,12 @@ class WatchRequestsOnlyTests(unittest.TestCase):
         arm_idx = next(i for i, e in enumerate(events) if e.startswith("arm:"))
         sel_idx = events.index("select:1")
         self.assertLess(arm_idx, sel_idx)
+        # The listener lease is held from after the subscription until after the last select, and released
+        # before the subscription closes.
+        self.assertLess(arm_idx, events.index("armed"))
+        self.assertLess(events.index("armed"), sel_idx)
+        self.assertLess(events.index(f"select:{select_calls}"), events.index("unarmed"))
+        self.assertLess(events.index("unarmed"), events.index("close"))
         self.assertEqual(wait_timeouts, [None])
         self.assertTrue(fake_changes_holder[0].closed)
 

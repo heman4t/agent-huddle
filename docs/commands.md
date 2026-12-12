@@ -177,6 +177,9 @@ request for this seat. Omit `--seconds` for an indefinite wait, or specify a pos
 For a channel seat, supply the full seat name and its own CLI join label with `--session`. The command
 prints a single notice containing the project, recipient and kind and exits. The request ID and body stay
 in the mailbox. A later wait skips the request already announced. Read it with `inbox` and `show`.
+While a `--requests-only` watch waits, it holds the seat's listener lease on this machine, so the seat's
+listener reads as armed. Between a wake and the next `watch`, the seat reads unarmed for a moment. That is
+normal, not offline.
 
 With `--requests-only --codex-thread UUID`, keep the command running for a joined local CLI seat.
 It sends a fixed notice to that Codex thread for each new eligible request. First enrollment skips

@@ -44,7 +44,7 @@ from .chatseat import machine_key_path
 from .cli import validate_id
 from .discovery import _plain
 from .grants import _private
-from .leases import Lease
+from .leases import Lease, ListenerLease
 from .snapshot import _sync_dir
 
 SOCKET = "CLAUDE_CODE_MESSAGING_SOCKET"
@@ -183,6 +183,23 @@ def next_request(db, project: str, identity: str, after: str | None, *, since: s
     return row[0] if row else None
 
 
+def listener_status(root: Path | str, project: str, identity: str, environ=None) -> str:
+    """"armed" while a request listener for this seat waits on this machine, else "unarmed".
+
+    "unknown" for a paired hub, named by its ID string as in WakeCursor.for_seat (its listeners run elsewhere), while
+    another probe of the seat is checking, and when the probe cannot run (state it may not read, say). A caller such
+    as a send receipt reports it and carries on. Reads no mailbox. Armed means a process holds the lease, not that
+    its host will start a turn, and a listener re-arming after a wake reads unarmed for that moment.
+    """
+    if not isinstance(root, Path):
+        return "unknown"
+    try:
+        held = ListenerLease.held(WakeCursor.for_seat(root, project, identity, environ).armed_path)
+    except (OSError, ValueError):  # ProtocolError is a ValueError: unsafe or unreadable lease state
+        return "unknown"
+    return "unknown" if held is None else "armed" if held else "unarmed"
+
+
 class WakeCursor:
     """The last accepted request for this seat on this machine; never a mailbox acknowledgement."""
 
@@ -211,6 +228,17 @@ class WakeCursor:
             return self._read()
         except FileNotFoundError:
             return None
+
+    @property
+    def armed_path(self) -> Path:
+        return self.path.with_suffix(".armed")
+
+    @contextmanager
+    def armed(self):
+        """Hold the seat's shared listener lease while a request listener waits; see listener_status."""
+        self._prepare_directory()
+        with closing(ListenerLease.hold(self.armed_path)):
+            yield
 
     @contextmanager
     def codex_listener(self):

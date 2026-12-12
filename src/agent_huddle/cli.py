@@ -555,7 +555,9 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     previous_sigterm = None
     seen = False
     delay = 1
-    with MailChanges(mailbox.root) as changes, (cursor.codex_listener() if thread else nullcontext()):
+    # The shared listener lease makes wake.listener_status read armed while this waits.
+    with MailChanges(mailbox.root) as changes, (cursor.codex_listener() if thread else nullcontext()), \
+            cursor.armed():
         if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
             previous_sigterm = signal.getsignal(signal.SIGTERM)
 

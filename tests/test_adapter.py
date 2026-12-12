@@ -611,6 +611,40 @@ class AdapterTests(unittest.TestCase):
         self.call(adapter, "huddle_leave", meta=meta)
         self.assertTrue(first.stopped.is_set())
 
+    def test_a_local_request_listener_reads_armed_until_the_chat_leaves(self):
+        from agent_huddle.wake import listener_status
+        adapter = self.adapter(wake_on_request=True)
+        meta = {"threadId": THREAD_A}
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None):
+            receipt = self.call(adapter, "huddle_join", meta=meta)
+        self.assertEqual(receipt["request_wake"], "listening")
+        deadline = time.monotonic() + 3
+        while listener_status(self.root, "demo", receipt["identity"], self.env) != "armed":
+            self.assertLess(time.monotonic(), deadline, "the adapter's listener never held the lease")
+            time.sleep(0.01)
+        chat = next(iter(adapter._chats.values()))
+        worker = next(thread for thread in adapter._wake_threads if thread.is_alive())
+        self.call(adapter, "huddle_leave", meta=meta)
+        self.assertTrue(chat.listener is None or chat.listener.stopped.is_set())
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(listener_status(self.root, "demo", receipt["identity"], self.env), "unarmed")
+
+    def test_a_listener_lease_that_cannot_be_taken_reports_unavailable(self):
+        from agent_huddle.leases import ListenerLease
+        adapter = self.adapter(wake_on_request=True)
+        meta = {"threadId": THREAD_A}
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None), \
+                mock.patch.object(ListenerLease, "hold", side_effect=OSError("no lease")):
+            self.call(adapter, "huddle_join", meta=meta)
+            worker = next(thread for thread in adapter._wake_threads)
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+            chat = next(iter(adapter._chats.values()))
+            self.assertEqual(chat.listener.status, "unavailable")
+            self.assertIsNone(chat.listener.changes)
+            self.assertEqual(self.call(adapter, "huddle_info", meta=meta)["request_wake"], "unavailable")
+
     def test_close_drains_a_listener_that_left_while_holding_its_cursor_lock(self):
         from agent_huddle.wake import WakeCursor
         adapter = self.adapter(wake_on_request=True)

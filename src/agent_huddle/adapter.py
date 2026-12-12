@@ -23,7 +23,7 @@ machine key or root. Nothing is written before the first huddle_join, which may 
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import argparse
 import math
@@ -137,7 +137,7 @@ class _Seat:
 class _RequestWatch:
     """One joined seat's listener. A quiet local mailbox blocks in the OS without a timer."""
 
-    def __init__(self, seat, check):
+    def __init__(self, seat, check, armed=None):
         from .mail_events import MailChanges
         self.stopped = threading.Event()
         self.lock = threading.Lock()
@@ -145,6 +145,18 @@ class _RequestWatch:
         self.connection = remote.WakeConnection() if isinstance(seat, RemoteSeat) else None
         self.status = "listening"
         self.check = check
+        self.armed = nullcontext() if armed is None else armed  # a local seat's listener lease, held while running
+
+    def run(self):
+        try:
+            with self.armed:
+                self._run()
+        except (OSError, ValueError):  # the lease could not be taken; _run handles its own failures
+            self.status = "unavailable"
+            with self.lock:
+                if self.changes is not None:
+                    self.changes.close()
+                    self.changes = None
 
     def stop(self):
         self.stopped.set()
@@ -154,7 +166,7 @@ class _RequestWatch:
             if self.changes is not None:
                 self.changes.stop()
 
-    def run(self):
+    def _run(self):
         delay = 1
         try:
             while not self.stopped.is_set():
@@ -497,7 +509,10 @@ class Adapter:
             return self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection)
 
         try:
-            listener = _RequestWatch(seat, check)
+            # A paired seat's listeners are on the hub's side; listener_status reports those as unknown.
+            armed = (WakeCursor.for_seat(seat.root, seat.project, seat.identity, self._environ).armed()
+                     if isinstance(seat, _Seat) else None)
+            listener = _RequestWatch(seat, check, armed)
             chat.listener = listener
             worker = threading.Thread(target=listener.run, name="huddle-request-wake", daemon=True)
             self._wake_threads = [thread for thread in self._wake_threads if thread.is_alive()]
