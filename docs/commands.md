@@ -164,7 +164,7 @@ Withdrawing again is harmless, also once the body is retired. A withdrawn messag
 
 ```text
 agent-huddle --root ROOT watch --project P --agent SEAT [--seconds N] [--once]
-agent-huddle --root ROOT watch --project P --agent SEAT --session SESSION --requests-only --once [--seconds N]
+agent-huddle --root ROOT watch --project P --agent SEAT --session SESSION --requests-only --once [--seconds N] [--stop-with-parent]
 agent-huddle --root ROOT watch --project P --agent SEAT --session SESSION --requests-only --codex-thread UUID [--seconds N]
 ```
 
@@ -179,6 +179,11 @@ prints a single notice containing the project, recipient and kind and exits. The
 in the mailbox. A later wait skips the request already announced. Read it with `inbox` and `show`.
 While a `--requests-only` watch waits, it holds the seat's listener lease on this machine. Between a wake and
 the next `watch`, the seat has no listener for a moment. That is normal, not offline.
+With `--stop-with-parent`, the one-shot watch also stops, with exit 3, when the process that started it exits,
+and it checks that process before it takes a request. A host that ends a chat but not the chat's children
+then leaves no orphan listener holding the seat's lease or taking its wakes. The commands that `team-join`
+and the channel context generate for hosts include it. A watch started by init (a detached start, or a
+container's first process) has nothing to follow and runs as before.
 
 With `--requests-only --codex-thread UUID`, keep the command running for a joined local CLI seat.
 It sends a fixed notice to that Codex thread for each new eligible request. First enrollment skips

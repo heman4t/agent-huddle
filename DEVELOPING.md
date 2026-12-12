@@ -26,6 +26,7 @@ built distributions.
 | `src/agent_huddle/leases.py` | Seat leases: a lock per seat that a running adapter holds and its death frees. Listener leases: the shared lock request listeners hold, which `wake.listener_status` probes. |
 | `src/agent_huddle/workspace.py` | Which folder and project an adapter's chat works in, kept to its first project. |
 | `src/agent_huddle/wake.py` | Request selection, a durable per-seat dispatch checkpoint, whether a seat's request listener is armed on this machine, and fixed notices to the Claude Code inbox socket. |
+| `src/agent_huddle/parent_exit.py` | Binding a host-owned one-shot listener to the process that started it, through an OS exit event on macOS, Linux and Windows. |
 | `src/agent_huddle/mail_events.py` | Interruptible mailbox change waits on macOS, Linux and Windows. |
 | `src/agent_huddle/codex_wake.py` | A fixed notice queued on the joined Codex thread through its local app server. |
 | `src/agent_huddle/pairing.py` | Network pairing: the invite code and how a typed code is read and shown, the version 1 pairing proofs, their encodings and the short key, and the join line (`ah1:` addresses, code and optional pin). |

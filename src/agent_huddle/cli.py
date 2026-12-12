@@ -495,6 +495,9 @@ def emit(value) -> None:
 def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     thread = getattr(args, "codex_thread", None)
     session = args.session
+    bound = getattr(args, "stop_with_parent", False)
+    if bound and (thread is not None or not args.once):
+        raise ProtocolError("--stop-with-parent requires --requests-only --once")
     if thread is None and not args.once:
         raise ProtocolError("--requests-only requires --once or --codex-thread")
     if thread is not None:
@@ -521,9 +524,11 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     previous = None
     since = None
     admission_error = None
+    owner_alive = None  # with --stop-with-parent: whether the starter is still running, checked at once
 
     def listening():
-        return not stopped.is_set() and (thread is None or deadline is None or time.monotonic() < deadline)
+        return (not stopped.is_set() and (owner_alive is None or owner_alive())
+                and (thread is None or deadline is None or time.monotonic() < deadline))
 
     def eligible(after):
         mailbox.require_session(args.project, args.agent, session)
@@ -532,6 +537,8 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     def select_request(after):
         nonlocal previous
         previous = after
+        if not listening():  # never reserve a request for a starter that is gone or a wait that has ended
+            return None
         with mailbox.transaction():
             return eligible(after)
 
@@ -556,16 +563,19 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     previous_sigterm = None
     seen = False
     delay = 1
-    # The shared listener lease makes wake.listener_status read armed while this waits.
+    from .parent_exit import stop_when_parent_exits
+
+    def _stop(*_a) -> None:
+        stopped.set()
+        changes.stop()
+
+    # The shared listener lease makes wake.listener_status read armed while this waits. A host-owned one-shot
+    # wait (--stop-with-parent) ends when the process that started it exits.
     with MailChanges(mailbox.root) as changes, (cursor.codex_listener() if thread else nullcontext()), \
-            cursor.armed():
+            cursor.armed(), (stop_when_parent_exits(_stop) if bound else nullcontext()) as starter_alive:
+        owner_alive = starter_alive
         if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
             previous_sigterm = signal.getsignal(signal.SIGTERM)
-
-            def _stop(*_a) -> None:
-                stopped.set()
-                changes.stop()
-
             signal.signal(signal.SIGTERM, _stop)
         try:
             if thread is not None:
@@ -612,6 +622,8 @@ def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
         raise ProtocolError("--codex-thread requires --requests-only")
     if getattr(args, "session", None) is not None:
         raise ProtocolError("--session on watch requires --requests-only")
+    if getattr(args, "stop_with_parent", False):
+        raise ProtocolError("--stop-with-parent requires --requests-only --once")
     seconds = 1200 if args.seconds is None else args.seconds
     positive_bound(seconds, 1500, "seconds")
     deadline = time.monotonic() + seconds
@@ -776,6 +788,8 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--codex-thread", metavar="UUID",
                              help="continuously wake this exact Codex chat for requests arriving after first enrollment")
             sub.add_argument("--session", help="holding session for a channel seat (with --requests-only)")
+            sub.add_argument("--stop-with-parent", action="store_true",
+                             help="with --requests-only --once: stop when the process that started this one exits")
         if name == "notices":
             sub.add_argument("--text", action="store_true", help="one plain line for a prompt hook; nothing without mail")
             sub.add_argument("--cooldown", type=float, metavar="SECONDS",
@@ -879,7 +893,8 @@ def main() -> int:
         result["command_prefix"] = prefix
         route = ["--project", result["project"], "--agent", result["identity"]]
         result["inbox_command"] = prefix + ["inbox", *route]
-        result["watch_request_command"] = prefix + ["watch", *route, "--session", session, "--requests-only", "--once"]
+        result["watch_request_command"] = prefix + ["watch", *route, "--session", session, "--requests-only", "--once",
+                                                  "--stop-with-parent"]
         emit(result)
         return 0
     if args.command == "team-bind":

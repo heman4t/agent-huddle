@@ -25,7 +25,9 @@ from agent_huddle import cli, wake
 THREAD = "11111111-1111-4111-8111-111111111111"
 
 
-class ListenerStatusTests(unittest.TestCase):
+class SeatCase(unittest.TestCase):
+    """Two seats in a throwaway mailbox, a private HOME, and helpers to start and probe listeners."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -95,6 +97,8 @@ class ListenerStatusTests(unittest.TestCase):
                 found[str(path.relative_to(self.root))] = (info.st_size, info.st_mtime_ns)
         return found
 
+
+class ListenerStatusTests(SeatCase):
     def test_a_watch_with_the_wrong_session_never_reads_armed_even_while_the_cursor_is_busy(self):
         from agent_huddle.leases import Lease
         cursor = wake.WakeCursor.for_seat(self.root, "demo", "bob-dev", environ=self.env)

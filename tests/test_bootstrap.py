@@ -259,7 +259,8 @@ class BootstrapTests(unittest.TestCase):
         prior = json.loads(Path(writer["context_file"]).read_text(encoding="utf-8"))
         self.assertEqual(prior["commands"], writer["commands"])
         self.assertEqual(writer["commands"]["watch_request"], writer["command_prefix"] + [
-            "watch", "--project", "demo", "--agent", "writer-review", "--session", "s1", "--requests-only", "--once"])
+            "watch", "--project", "demo", "--agent", "writer-review", "--session", "s1", "--requests-only", "--once",
+            "--stop-with-parent"])
         db = self.mail / "mailbox.sqlite3"
         config = (self.mail / "config.json").read_bytes()
         original = db.read_bytes()

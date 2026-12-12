@@ -96,6 +96,7 @@ class SessionPrivacyTests(unittest.TestCase):
                         "--session", SESSIONS["reviewer"], root=False)
         self.assertPrivate("team-join receipt", join, allowed="reviewer")
         watch = json.loads(join)["watch_request_command"]
+        self.assertEqual(watch[-3:], ["--requests-only", "--once", "--stop-with-parent"])  # host-owned: ends with it
         self.cli("send", "--project", "demo", "--sender", "builder-work", "--recipient", "reviewer-work",
                  "--id", "wake-reviewer", "--kind", "request", "--body", "Review this",
                  "--session", SESSIONS["builder"])
