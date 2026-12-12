@@ -137,7 +137,7 @@ class _Seat:
 class _RequestWatch:
     """One joined seat's listener. A quiet local mailbox blocks in the OS without a timer."""
 
-    def __init__(self, seat, check, armed=None):
+    def __init__(self, seat, check, cursor=None):
         from .mail_events import MailChanges
         self.stopped = threading.Event()
         self.lock = threading.Lock()
@@ -146,11 +146,13 @@ class _RequestWatch:
         self.status = "starting"  # "listening" only once the listener lease is held
         self.ready = threading.Event()  # set when the lease is held or could not be taken
         self.check = check
-        self.armed = nullcontext() if armed is None else armed  # a local seat's listener lease, held while running
+        self.cursor = cursor  # a local seat's wake cursor, whose listener lease is held while running
 
     def run(self):
+        # stop() also ends a wait for the lease, so a stalled probe cannot delay the adapter's shutdown.
+        armed = nullcontext() if self.cursor is None else self.cursor.armed(cancel=self.stopped)
         try:
-            with self.armed:
+            with armed:
                 if not self.stopped.is_set():
                     self.status = "listening"
                 self.ready.set()
@@ -516,19 +518,26 @@ class Adapter:
 
         try:
             # A paired seat's listeners are on the hub's side; listener_status reports those as unknown.
-            armed = (WakeCursor.for_seat(seat.root, seat.project, seat.identity, self._environ).armed()
-                     if isinstance(seat, _Seat) else None)
-            listener = _RequestWatch(seat, check, armed)
+            cursor = (WakeCursor.for_seat(seat.root, seat.project, seat.identity, self._environ)
+                      if isinstance(seat, _Seat) else None)
+            listener = _RequestWatch(seat, check, cursor)
             chat.listener = listener
             worker = threading.Thread(target=listener.run, name="huddle-request-wake", daemon=True)
             self._wake_threads = [thread for thread in self._wake_threads if thread.is_alive()]
             worker.start()
             self._wake_threads.append(worker)
-            # Report the lease's real state. Taking it needs none of the adapter's locks and gives up after
-            # PATIENCE, so this wait is short; past it the receipt says "starting".
-            listener.ready.wait(ListenerLease.PATIENCE + 0.5)
         except (OSError, ValueError) as error:
             chat.wake_problem = f"request listener unavailable ({type(error).__name__})"
+
+    def _settle_request_wake(self, chat):
+        """Before a join reports request_wake, wait for the chat's listener to hold its lease or fail to.
+
+        Called with no lock held, so other chats' calls and shutdown go on meanwhile. Taking the lease gives up
+        after PATIENCE, and stop() ends it at once. The report reads whatever listener the chat has by then."""
+        with self._lock:
+            listener = chat.listener
+        if listener is not None:
+            listener.ready.wait(ListenerLease.PATIENCE + 0.5)
 
     def serve(self, *, stdin=None, stdout=None) -> None:
         try:
@@ -598,6 +607,7 @@ class Adapter:
                         chat.seat = seat
                         self._start_request_wake(chat, seat, meta)
                         threading.Thread(target=seat.heartbeat, args=(_HEARTBEAT,), daemon=True).start()
+            self._settle_request_wake(chat)  # outside chat.joining and _lock
             return {**result, **self._wake_report(chat), "workspace_source": place["workspace_source"], "transport": "https"}
         registration = place["registration"]
         root = Path(os.path.realpath(registration["root"]))
@@ -709,6 +719,7 @@ class Adapter:
                     return {"status": "choose_channel", "problem": error.problem, "candidates": error.candidates,
                             "notice": NOTICE, "next": "Ask the owner which channel to join, then call huddle_join with it."}
                 raise
+        self._settle_request_wake(chat)  # outside chat.joining and _lock
         return {**{name: result[name] for name in ("status", "selection", "route_path", "identity", "channel",
                                                    "project", "identity_claimed")},
                 **self._wake_report(chat), "role": result["agent"], "identity_source": key.source, "workspace_source": place["workspace_source"],

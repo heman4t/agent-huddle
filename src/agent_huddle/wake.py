@@ -234,10 +234,11 @@ class WakeCursor:
         return self.path.with_suffix(".armed")
 
     @contextmanager
-    def armed(self):
-        """Hold the seat's shared listener lease while a request listener waits; see listener_status."""
+    def armed(self, cancel=None):
+        """Hold the seat's shared listener lease while a request listener waits; see listener_status. Setting the
+        cancel event stops a wait for the lease (ListenerLeaseCancelled)."""
         self._prepare_directory()
-        with closing(ListenerLease.hold(self.armed_path)):
+        with closing(ListenerLease.hold(self.armed_path, cancel=cancel)):
             yield
 
     @contextmanager

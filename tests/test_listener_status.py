@@ -246,6 +246,20 @@ class ListenerStatusTests(unittest.TestCase):
         self.spawn()
         self.until("armed")
 
+    def test_a_listener_stopped_while_a_probe_holds_the_lease_gives_up_at_once(self):
+        from agent_huddle import leases
+        path = wake.WakeCursor.for_seat(self.root, "demo", "bob-dev", environ=self.env).armed_path
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        probe = leases._open_lock(path)  # a probe stuck holding the exclusive lock
+        self.addCleanup(os.close, probe)
+        self.assertTrue(leases._try_exclusive(probe))
+        cancel = threading.Event()
+        threading.Timer(0.1, cancel.set).start()
+        started = time.monotonic()
+        with self.assertRaises(leases.ListenerLeaseCancelled):
+            leases.ListenerLease.hold(path, cancel=cancel)
+        self.assertLess(time.monotonic() - started, 0.5, "the stopped listener kept retrying")
+
     @unittest.skipIf(os.name == "nt", "POSIX permission bits")
     def test_lease_state_the_probe_may_not_trust_reads_unknown(self):
         self.spawn()

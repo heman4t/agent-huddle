@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import threading
 import time
 
 from .channels import ProtocolError, parse_seat, roster
@@ -213,6 +214,10 @@ class Lease:
                 os.close(fd)
 
 
+class ListenerLeaseCancelled(ProtocolError):
+    """A listener was stopped while it still waited for its listener lease."""
+
+
 class ListenerLease:
     """A request listener's shared hold on its seat's listener file, kept while it waits.
 
@@ -230,15 +235,23 @@ class ListenerLease:
         self._fd: int | None = fd
 
     @classmethod
-    def hold(cls, path: Path) -> ListenerLease:
-        """Take the shared lock, creating the file 0600 (and its directory 0700) if missing."""
+    def hold(cls, path: Path, cancel: threading.Event | None = None) -> ListenerLease:
+        """Take the shared lock, creating the file 0600 (and its directory 0700) if missing.
+
+        Raises ProtocolError once a probe has held it for PATIENCE seconds, and ListenerLeaseCancelled as soon as
+        cancel is set, so a listener stopped while it waits never delays its owner's shutdown."""
         fd = _open_lock(Path(path))
         try:
             deadline = time.monotonic() + cls.PATIENCE
             while not _try_shared(fd):  # a probe's instant; retried only while one holds the exclusive lock
+                if cancel is not None and cancel.is_set():
+                    raise ListenerLeaseCancelled("the listener stopped before it held its lease")
                 if time.monotonic() >= deadline:
                     raise ProtocolError("the seat's listener lease stayed locked; a status check may be stuck")
-                time.sleep(0.005)
+                if cancel is None:
+                    time.sleep(0.005)
+                else:
+                    cancel.wait(0.005)
         except BaseException:
             os.close(fd)
             raise

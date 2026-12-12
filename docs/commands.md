@@ -486,6 +486,18 @@ Notes, handoffs and all replies stay quiet. The legacy Claude Code option `--wak
 request-only behavior. The local listener sleeps on mailbox changes. A paired listener holds a bounded
 authenticated wait on a hub that advertises request waiting. `huddle_join` and `huddle_info` report
 `request_wake`, and Codex also reports `native_queue_available` and `request_wake_transport` for an enabled listener.
+`request_wake` is one of these:
+
+- `listening`: the listener is waiting. A local listener reports this only once it holds the seat's listener
+  lease.
+- `starting`: the listener is still taking that lease. A join waits a moment for it. If the join returns
+  `starting`, check `huddle_info` again shortly.
+- `retrying`: a delivery or storage check failed for a moment. The listener keeps trying, waiting longer
+  each time.
+- `unavailable`: the listener has stopped. Join again to start a new one.
+- `inactive`: this chat has no listener.
+
+A sentence in its place names why a listener could not start.
 [Host setup and verification](hosts.md#waking-an-idle-chat).
 
 ### `agent-huddle serve`

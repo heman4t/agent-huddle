@@ -650,10 +650,10 @@ class AdapterTests(unittest.TestCase):
         from agent_huddle.leases import ListenerLease
         real, waiting, go = ListenerLease.hold, threading.Event(), threading.Event()
 
-        def slow_hold(path):
+        def slow_hold(path, cancel=None):
             waiting.set()
             go.wait(10)
-            return outcome(real, path)
+            return outcome(real, path, cancel)
 
         patch = mock.patch.object(ListenerLease, "hold", side_effect=slow_hold)
         patch.start()
@@ -669,7 +669,7 @@ class AdapterTests(unittest.TestCase):
         from agent_huddle.wake import listener_status
         adapter = self.adapter(wake_on_request=True)
         meta = {"threadId": THREAD_A}
-        joining, go, receipts = self._join_while_the_lease_is_slow(adapter, meta, lambda real, path: real(path))
+        joining, go, receipts = self._join_while_the_lease_is_slow(adapter, meta, lambda real, path, cancel: real(path, cancel=cancel))
         joining.join(0.3)
         self.assertTrue(joining.is_alive(), "the join reported before the listener held its lease")
         go.set()
@@ -681,7 +681,7 @@ class AdapterTests(unittest.TestCase):
         adapter = self.adapter(wake_on_request=True)
         meta = {"threadId": THREAD_A}
 
-        def refuse(real, path):
+        def refuse(real, path, cancel):
             raise OSError("no lease")
 
         joining, go, receipts = self._join_while_the_lease_is_slow(adapter, meta, refuse)
@@ -698,7 +698,7 @@ class AdapterTests(unittest.TestCase):
         adapter = self.adapter(wake_on_request=True)
         meta = {"threadId": THREAD_A}
         with mock.patch.object(ListenerLease, "PATIENCE", 0.1):  # the join waits only this long, plus a little
-            joining, go, receipts = self._join_while_the_lease_is_slow(adapter, meta, lambda real, path: real(path))
+            joining, go, receipts = self._join_while_the_lease_is_slow(adapter, meta, lambda real, path, cancel: real(path, cancel=cancel))
             joining.join(5)
         self.assertEqual(receipts[0]["request_wake"], "starting")
         worker = next(thread for thread in adapter._wake_threads if thread.is_alive())
@@ -707,6 +707,39 @@ class AdapterTests(unittest.TestCase):
         worker.join(5)
         self.assertFalse(worker.is_alive())
         self.assertEqual(listener_status(self.root, "demo", receipts[0]["identity"], self.env), "unarmed")
+
+    def test_a_stalled_listener_lease_blocks_neither_another_chat_nor_shutdown(self):
+        from agent_huddle import leases
+        adapter = self.adapter(wake_on_request=True)
+        stalled, outcomes = threading.Event(), []
+
+        def never(fd):  # a probe that never lets go: the listener keeps retrying
+            stalled.set()
+            return False
+
+        def join():
+            try:
+                outcomes.append(self.call(adapter, "huddle_join", meta={"threadId": THREAD_A}))
+            except Exception as error:  # a join cut short by shutdown may refuse; it must not hang
+                outcomes.append(error)
+
+        with mock.patch.object(leases, "_try_shared", side_effect=never), \
+                mock.patch("agent_huddle.codex_wake.route", return_value=None):
+            joining = threading.Thread(target=join)
+            joining.start()
+            self.assertTrue(stalled.wait(5), "the listener never tried to take its lease")
+            started = time.monotonic()
+            self.call(adapter, "huddle_info", meta={"threadId": THREAD_B})
+            self.assertLess(time.monotonic() - started, 0.5, "another chat waited on this chat's listener")
+            self.assertEqual(self.call(adapter, "huddle_info", meta={"threadId": THREAD_A})["request_wake"], "starting")
+            started = time.monotonic()
+            adapter.close()
+            self.assertLess(time.monotonic() - started, 1.0, "shutdown waited on a stalled listener lease")
+            joining.join(1.0)
+            self.assertFalse(joining.is_alive(), "the join kept waiting after shutdown")
+        for worker in adapter._wake_threads:
+            worker.join(1.0)
+            self.assertFalse(worker.is_alive(), "the listener kept retrying after shutdown")
 
     def test_close_drains_a_listener_that_left_while_holding_its_cursor_lock(self):
         from agent_huddle.wake import WakeCursor
