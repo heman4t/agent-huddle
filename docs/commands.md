@@ -188,10 +188,12 @@ if that process has already exited. A line on stderr says the watch is waiting u
 starter to follow (a detached start, or a host that is a container's first process), when the system offers
 no exit event, or on Windows when it runs through a venv's `python.exe`, which is a launcher that waits for
 it (so there the flag has no effect yet). Without an exit event, a watch on Linux or macOS still checks its
-starter before it takes a request. The binding is best effort for a starter that exits before the watch has
-loaded. If init adopts the watch, the watch reports no starter and runs unbound. If a Linux child subreaper
-adopts it, the watch follows the subreaper instead. A guarantee would need the launcher to pass its own
-identity or a lifetime handle to the watch.
+starter before it takes a request, so it never admits one for a starter that has gone. Nothing polls,
+though: a quiet watch whose starter exits keeps the listener lease, and the seat reads armed, until the next
+mailbox write wakes the watch and it stops. The binding is also best effort for a starter that exits before
+the watch has loaded. If init adopts the watch, the watch reports no starter and runs unbound. If a Linux
+child subreaper adopts it, the watch follows the subreaper instead. A guarantee would need the launcher to
+pass its own identity or an inherited lifetime handle to the watch.
 
 With `--requests-only --codex-thread UUID`, keep the command running for a joined local CLI seat.
 It sends a fixed notice to that Codex thread for each new eligible request. First enrollment skips

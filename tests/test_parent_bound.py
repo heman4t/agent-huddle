@@ -12,6 +12,7 @@ import io
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -486,6 +487,50 @@ class ParentBoundTests(base.SeatCase):
             self.fail("the Codex receiver hung, or sat out its backoff, after a SIGTERM")
         self.assertEqual(proc.returncode, 3, proc.stderr.read())
 
+    def test_mail_during_the_codex_receivers_backoff_cannot_postpone_its_retry(self):
+        # Other seats keep writing while the receiver backs off: each wait sees a change at once, yet the 1 s
+        # retry must still come when it is due.
+        script = ("import os, sqlite3, sys, time\n"
+                  "from agent_huddle import cli, codex_wake, mail_events\n"
+                  "refused, writes = [], [0]\n"
+                  "def refuse(socket_path, thread):\n"
+                  "    refused.append(1)\n"
+                  "    print('refused', flush=True)\n"
+                  "    return False\n"
+                  "codex_wake.notify = refuse\n"
+                  "real_wait = mail_events.MailChanges.wait\n"
+                  "def after_a_write(self, timeout=None):\n"
+                  "    if refused:\n"
+                  "        writes[0] += 1\n"
+                  f"        db = sqlite3.connect({str(self.root / 'mailbox.sqlite3')!r}, timeout=5)\n"
+                  "        now = time.time()\n"
+                  "        with db:\n"
+                  "            db.execute(\"INSERT INTO messages (project, message_id, sender, recipient, reply_to, body, \"\n"
+                  "                       \"created_at, expires_at, state, updated_at, kind) VALUES \"\n"
+                  "                       \"('demo', ?, 'alice-dev', 'alice-dev', NULL, 'noise', ?, ?, 'queued', ?, 'note')\",\n"
+                  "                       (f'noise-{writes[0]}', now, now + 3600, now))\n"
+                  "        db.close()\n"
+                  "    return real_wait(self, timeout)\n"
+                  "mail_events.MailChanges.wait = after_a_write\n"
+                  f"sys.argv = {self.watch_argv('--codex-thread', THREAD, '--seconds', '1.6')[3:]!r}\n"
+                  "sys.exit(cli.entrypoint())\n")
+        proc = subprocess.Popen([sys.executable, "-B", "-c", script], env=self.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+
+        def cleanup():  # only the process this test started, through its own handle
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                stream.close()
+
+        self.addCleanup(cleanup)
+        self.assertEqual(json.loads(proc.stdout.readline())["status"], "listening")
+        self.send("needs-a-retry")
+        rest, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 3, err)
+        self.assertGreaterEqual(rest.splitlines().count("refused"), 2, "mail postponed the receiver's retry")
+
     def test_a_notice_that_cannot_be_written_leaves_the_request_for_the_next_listener(self):
         class ClosedPipe(io.StringIO):  # stdout whose reader has gone: Python ignores SIGPIPE, so writes raise
             encoding = "utf-8"
@@ -504,6 +549,57 @@ class ParentBoundTests(base.SeatCase):
         stdout, stderr = heir.communicate(timeout=5)
         self.assertEqual(heir.returncode, 0, stderr)
         self.assertEqual(json.loads(stdout)["kind"], "request")
+
+    def test_a_notice_that_may_have_been_written_keeps_its_reservation(self):
+        # The whole line reaches the reader, then flush fails: a second notice would wake the chat twice.
+        for error in (OSError(5, "Input/output error"), TimeoutError("flush timed out")):
+            with self.subTest(error=type(error).__name__):
+                reader = []
+
+                class WrittenThenFails(io.StringIO):
+                    encoding = "utf-8"
+
+                    def write(self, text):
+                        reader.append(text)
+                        return len(text)
+
+                    def flush(self):
+                        if reader:
+                            raise error
+
+                message_id = f"once-{type(error).__name__}"
+                self.send(message_id)
+                self.assert_written_once_and_kept(WrittenThenFails(), reader)
+
+    def test_a_notice_whose_read_transaction_fails_to_end_keeps_its_reservation(self):
+        out, real, failed = io.StringIO(), cli.Mailbox.transaction, []
+
+        @contextmanager
+        def ends_badly_after_the_notice(mailbox):
+            with real(mailbox):
+                yield
+            if '"kind": "request"' in out.getvalue() and not failed:
+                failed.append(1)
+                raise sqlite3.OperationalError("disk I/O error")
+
+        self.send("once-unwound")
+        with mock.patch.object(cli.Mailbox, "transaction", ends_badly_after_the_notice):
+            self.assert_written_once_and_kept(out, None)
+        self.assertEqual(failed, [1])
+
+    def assert_written_once_and_kept(self, stdout, reader):
+        """The watch reports the delivery as uncertain and keeps the cursor; a fresh watch stays quiet."""
+        err = io.StringIO()
+        argv = ["agent-huddle", "--root", str(self.root), "watch", "--requests-only", "--once",
+                "--project", "demo", "--agent", "bob-dev", "--session", "bob-s", "--seconds", "2"]
+        with mock.patch.object(sys, "argv", argv), redirect_stdout(stdout), redirect_stderr(err):
+            self.assertEqual(cli.entrypoint(), 0, err.getvalue())
+        written = "".join(reader) if reader is not None else stdout.getvalue()
+        self.assertEqual([json.loads(line)["kind"] for line in written.splitlines()], ["request"])
+        self.assertIn("delivery uncertain", err.getvalue())
+        quiet = self.spawn("--once", "--seconds", "0.5")
+        self.assertEqual(quiet.communicate(timeout=5)[0], "", "a second listener announced the same request")
+        self.assertEqual(quiet.returncode, 3)
 
     def assert_unreserved_then_delivered(self, follower):
         """A bound watch whose starter is gone by the time it would reserve reserves nothing; the next listener

@@ -483,14 +483,18 @@ def json_line(value, *, readable: bool) -> str:
     return RAW_BREAKS.sub(lambda match: f"\\u{ord(match.group()):04x}", json.dumps(value, ensure_ascii=not readable))
 
 
-def emit(value) -> None:
+def _output_line(value) -> str:
     # Output follows committed writes, so it must not fail on encoding: readable
     # UTF-8 only on a UTF-8 stream, lossless JSON escapes everywhere else.
     try:
         readable = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name == "utf-8"
     except LookupError:
         readable = False
-    print(json_line(value, readable=readable), flush=True)
+    return json_line(value, readable=readable)
+
+
+def emit(value) -> None:
+    print(_output_line(value), flush=True)
 
 
 def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
@@ -547,6 +551,7 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
 
     def notify(message_id):
         nonlocal admission_error
+        written = False  # once stdout has taken the line, it may reach the reader
         # The cursor fsync can overlap a leave, withdrawal, or acknowledgement.
         # Serialize the one fixed output line with the seat's final eligibility check.
         try:
@@ -556,12 +561,20 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                 if eligible(previous) != message_id or not listening():
                     return False
                 if thread is None:
-                    emit({"project": args.project, "recipient": args.agent, "kind": "request",
-                          "notice": f"agent-huddle: new request for {args.agent}; check inbox"})
+                    line = _output_line({"project": args.project, "recipient": args.agent, "kind": "request",
+                                         "notice": f"agent-huddle: new request for {args.agent}; check inbox"})
+                    sys.stdout.write(line + "\n")  # a stream that refuses the line raises here, before any output
+                    written = True
+                    sys.stdout.flush()
                     return True
-        except (ProtocolError, sqlite3.Error, OSError) as error:  # OSError: a notice stdout cannot take (no reader)
+        except (ProtocolError, sqlite3.Error, OSError) as error:
+            if written:
+                # The notice may have reached the reader (the flush, or the end of the read transaction, failed
+                # after the write). Keep the reservation and report the doubt, as for any uncertain delivery:
+                # waking the next listener too could start the chat twice.
+                raise TimeoutError("the notice may have been written") from error
             admission_error = error
-            return False  # Restore the prior cursor before reporting an admission failure.
+            return False  # A known refusal: restore the prior cursor before reporting an admission failure.
         from . import codex_wake
         return listening() and codex_wake.notify(os.environ.get("AGENT_HUDDLE_CODEX_SOCKET"), thread)
 
@@ -586,10 +599,13 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
         changes.stop()
 
     def _pause(seconds: float) -> None:
-        # A retry delay that a stop or SIGTERM ends at once through MailChanges; mail changes do not shorten it.
+        # A retry delay that a stop or SIGTERM ends at once through MailChanges. Mail changes neither shorten nor
+        # extend it: the time left is checked before each wait, since a wait sees a pending change even when due.
         end = time.monotonic() + seconds
-        while listening() and changes.wait(max(0.0, end - time.monotonic())):
-            pass
+        while listening():
+            remaining = end - time.monotonic()
+            if remaining <= 0 or not changes.wait(remaining):
+                return
 
     def _forget_changes() -> None:
         nonlocal changes

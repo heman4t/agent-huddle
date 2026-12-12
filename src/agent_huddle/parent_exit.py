@@ -10,11 +10,13 @@ reserves a request instead of trusting that the exit event has already been seen
 The starter's pid is read when this module loads, which the CLI does first. A starter that exits later, while the
 mailbox opens or the listener lease is taken, is still the one followed, and it is found gone at once.
 
-Best effort, not a guarantee. A starter that exits before this module loads has already handed this process to an
-adopter: init (pid 1), and the watch then reports no starter and runs unbound, or a Linux child subreaper, which it
-follows instead. On Windows a venv's python.exe is a launcher that waits for this process; its parent, the host,
-is not inferred without a way to check it, so such a watch says it is unbound. A hard guarantee needs the launcher
-to pass its own identity or an inherited lifetime handle.
+Best effort, not a guarantee. Without an exit event alive() rereads the parent pid, so a listener never admits a
+request for a starter that has gone, but nothing polls: a quiet listener holds its lease until mail wakes it. A
+starter that exits before this module loads has already handed this process to an adopter: init (pid 1), and the
+watch then reports no starter and runs unbound, or a Linux child subreaper, which it follows instead. On Windows a
+venv's python.exe is a launcher that waits for this process; its parent, the host, is not inferred without a way
+to check it, so such a watch says it is unbound. A hard guarantee needs the launcher to pass its own identity or
+an inherited lifetime handle.
 """
 from __future__ import annotations
 
