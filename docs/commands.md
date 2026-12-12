@@ -177,6 +177,11 @@ request for this seat. Omit `--seconds` for an indefinite wait, or specify a pos
 For a channel seat, supply the full seat name and its own CLI join label with `--session`. The command
 prints a single notice containing the project, recipient and kind and exits. The request ID and body stay
 in the mailbox. A later wait skips the request already announced. Read it with `inbox` and `show`.
+If the receiving end of the output pipe closes before the watch can write the notice, the watch exits 2
+and the next listener can pick up the request. If the notice may already have reached the reader, the watch
+reports `delivery uncertain` on stderr and exits 0. It keeps the request from waking the chat twice.
+Check the recipient's inbox and chat before retrying. Neither outcome acknowledges the request.
+
 While a `--requests-only` watch waits, it holds the seat's listener lease on this machine. Between a wake and
 the next `watch`, the seat has no listener for a moment. That is normal, not offline.
 With `--stop-with-parent`, the one-shot watch also stops, with exit 3, when the process that started it exits,
