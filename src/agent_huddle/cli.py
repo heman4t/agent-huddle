@@ -508,7 +508,8 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
             raise ProtocolError("--codex-thread requires a canonical lowercase thread UUID")
         if not session or parse_seat(roster(mailbox.routes, args.project), args.agent)[1] is None:
             raise ProtocolError("--codex-thread requires a held channel seat and its explicit --session")
-        mailbox.require_session(args.project, args.agent, session)
+    # Before the listener lease: a watch for a seat it does not hold must never read as armed.
+    mailbox.require_session(args.project, args.agent, session)
     if args.seconds is not None:
         positive_bound(args.seconds, 1500, "seconds")
     deadline = None if args.seconds is None else time.monotonic() + args.seconds

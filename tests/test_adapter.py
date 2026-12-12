@@ -645,6 +645,69 @@ class AdapterTests(unittest.TestCase):
             self.assertIsNone(chat.listener.changes)
             self.assertEqual(self.call(adapter, "huddle_info", meta=meta)["request_wake"], "unavailable")
 
+    def _join_while_the_lease_is_slow(self, adapter, meta, outcome):
+        """Start huddle_join while taking the listener lease is held up; outcome() runs once it is let go."""
+        from agent_huddle.leases import ListenerLease
+        real, waiting, go = ListenerLease.hold, threading.Event(), threading.Event()
+
+        def slow_hold(path):
+            waiting.set()
+            go.wait(10)
+            return outcome(real, path)
+
+        patch = mock.patch.object(ListenerLease, "hold", side_effect=slow_hold)
+        patch.start()
+        self.addCleanup(patch.stop)
+        receipts = []
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None):
+            joining = threading.Thread(target=lambda: receipts.append(self.call(adapter, "huddle_join", meta=meta)))
+            joining.start()
+            self.assertTrue(waiting.wait(5), "the listener never tried to take its lease")
+            return joining, go, receipts
+
+    def test_a_join_reports_listening_only_once_the_listener_holds_its_lease(self):
+        from agent_huddle.wake import listener_status
+        adapter = self.adapter(wake_on_request=True)
+        meta = {"threadId": THREAD_A}
+        joining, go, receipts = self._join_while_the_lease_is_slow(adapter, meta, lambda real, path: real(path))
+        joining.join(0.3)
+        self.assertTrue(joining.is_alive(), "the join reported before the listener held its lease")
+        go.set()
+        joining.join(5)
+        self.assertEqual(receipts[0]["request_wake"], "listening")
+        self.assertEqual(listener_status(self.root, "demo", receipts[0]["identity"], self.env), "armed")
+
+    def test_a_join_whose_listener_lease_fails_while_it_waits_reports_unavailable(self):
+        adapter = self.adapter(wake_on_request=True)
+        meta = {"threadId": THREAD_A}
+
+        def refuse(real, path):
+            raise OSError("no lease")
+
+        joining, go, receipts = self._join_while_the_lease_is_slow(adapter, meta, refuse)
+        joining.join(0.3)
+        self.assertTrue(joining.is_alive(), "the join reported before the listener knew its lease")
+        go.set()
+        joining.join(5)
+        self.assertEqual(receipts[0]["request_wake"], "unavailable")
+        self.assertEqual(self.call(adapter, "huddle_info", meta=meta)["request_wake"], "unavailable")
+
+    def test_a_listener_still_taking_its_lease_reads_starting_and_a_shutdown_frees_it(self):
+        from agent_huddle.leases import ListenerLease
+        from agent_huddle.wake import listener_status
+        adapter = self.adapter(wake_on_request=True)
+        meta = {"threadId": THREAD_A}
+        with mock.patch.object(ListenerLease, "PATIENCE", 0.1):  # the join waits only this long, plus a little
+            joining, go, receipts = self._join_while_the_lease_is_slow(adapter, meta, lambda real, path: real(path))
+            joining.join(5)
+        self.assertEqual(receipts[0]["request_wake"], "starting")
+        worker = next(thread for thread in adapter._wake_threads if thread.is_alive())
+        self.call(adapter, "huddle_leave", meta=meta)
+        go.set()  # the lease is taken only now, after the chat left
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(listener_status(self.root, "demo", receipts[0]["identity"], self.env), "unarmed")
+
     def test_close_drains_a_listener_that_left_while_holding_its_cursor_lock(self):
         from agent_huddle.wake import WakeCursor
         adapter = self.adapter(wake_on_request=True)

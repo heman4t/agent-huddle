@@ -40,7 +40,7 @@ from .chatseat import ChatKey, ChatSeat, load_machine_key, machine_key_path
 from .cli import KINDS, TRANSITIONS, json_line, load_configuration, upgrade, validate_id
 from .diagnostics import _schema
 from .foundation import NOTICE, brief_directory, foundation, routed, team_foundation
-from .leases import Lease, lease_path
+from .leases import Lease, ListenerLease, lease_path
 from .mailbox_ops import LISTED, _ExistingMailbox, _mail, inbox_page, read_line, tool_text
 from .mcp_stdio import Roots, Text, Tool, ToolError, serve as serve_stdio
 from .remote_adapter import RemoteProject, RemoteSeat
@@ -143,13 +143,17 @@ class _RequestWatch:
         self.lock = threading.Lock()
         self.changes = MailChanges(seat.root) if isinstance(seat, _Seat) else None
         self.connection = remote.WakeConnection() if isinstance(seat, RemoteSeat) else None
-        self.status = "listening"
+        self.status = "starting"  # "listening" only once the listener lease is held
+        self.ready = threading.Event()  # set when the lease is held or could not be taken
         self.check = check
         self.armed = nullcontext() if armed is None else armed  # a local seat's listener lease, held while running
 
     def run(self):
         try:
             with self.armed:
+                if not self.stopped.is_set():
+                    self.status = "listening"
+                self.ready.set()
                 self._run()
         except (OSError, ValueError):  # the lease could not be taken; _run handles its own failures
             self.status = "unavailable"
@@ -157,6 +161,8 @@ class _RequestWatch:
                 if self.changes is not None:
                     self.changes.close()
                     self.changes = None
+        finally:
+            self.ready.set()
 
     def stop(self):
         self.stopped.set()
@@ -518,6 +524,9 @@ class Adapter:
             self._wake_threads = [thread for thread in self._wake_threads if thread.is_alive()]
             worker.start()
             self._wake_threads.append(worker)
+            # Report the lease's real state. Taking it needs none of the adapter's locks and gives up after
+            # PATIENCE, so this wait is short; past it the receipt says "starting".
+            listener.ready.wait(ListenerLease.PATIENCE + 0.5)
         except (OSError, ValueError) as error:
             chat.wake_problem = f"request listener unavailable ({type(error).__name__})"
 

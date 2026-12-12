@@ -95,6 +95,26 @@ class ListenerStatusTests(unittest.TestCase):
                 found[str(path.relative_to(self.root))] = (info.st_size, info.st_mtime_ns)
         return found
 
+    def test_a_watch_with_the_wrong_session_never_reads_armed_even_while_the_cursor_is_busy(self):
+        from agent_huddle.leases import Lease
+        cursor = wake.WakeCursor.for_seat(self.root, "demo", "bob-dev", environ=self.env)
+        cursor.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        busy = Lease.try_acquire(cursor.path.with_suffix(".lock"))  # another watcher is mid-delivery
+        self.addCleanup(busy.close)
+        argv = self.watch_argv("--once")
+        argv[argv.index("bob-s")] = "not-bob"
+        proc = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(timeout=5),
+                                 proc.stdout.close(), proc.stderr.close()))
+        seen = set()
+        deadline = time.monotonic() + 5
+        while proc.poll() is None and time.monotonic() < deadline:
+            seen.add(self.status())
+            time.sleep(0.005)
+        self.assertEqual(proc.wait(timeout=5), 2)
+        self.assertIn("session", json.loads(proc.stderr.read())["error"])
+        self.assertNotIn("armed", seen)
+
     def test_unarmed_without_a_listener_and_the_probe_creates_nothing(self):
         before = self.mailbox_files()
         self.assertEqual(self.status(), "unarmed")
