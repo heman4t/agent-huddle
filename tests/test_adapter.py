@@ -741,6 +741,80 @@ class AdapterTests(unittest.TestCase):
             worker.join(1.0)
             self.assertFalse(worker.is_alive(), "the listener kept retrying after shutdown")
 
+    def test_a_waiting_listener_retires_once_a_resumed_process_takes_the_seat(self):
+        from agent_huddle.leases import release_seat
+        from agent_huddle.wake import listener_status
+        old = self.adapter()
+        self.call(old, "huddle_join", meta={"threadId": THREAD_A})
+        release_seat(self.root, "demo", "codex-build", yes=True)  # the former process still holds the OS lease
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None):
+            waiting = self.adapter(wake_on_request=True)
+            self.call(waiting, "huddle_join", meta={"threadId": THREAD_A})
+        (chat,) = waiting._chats.values()
+        self.assertEqual(waiting._lease_state(chat.seat), "waiting")
+        self.assertEqual(listener_status(self.root, "demo", "codex-build", self.env), "armed")
+        old.close()
+        resumed = self.adapter()  # the same chat, resumed in a new process without request wakes
+        self.call(resumed, "huddle_join", meta={"threadId": THREAD_A})
+        self.message("incoming", "cursor-build", "codex-build", kind="request")
+        # No call to the waiting adapter: its own listener must see that it no longer holds the seat.
+        deadline = time.monotonic() + 5
+        while listener_status(self.root, "demo", "codex-build", self.env) != "unarmed" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(listener_status(self.root, "demo", "codex-build", self.env), "unarmed")
+        for worker in waiting._wake_threads:
+            worker.join(2)
+        self.assertFalse([worker for worker in waiting._wake_threads if worker.is_alive()])
+        self.assertEqual(self.call(resumed, "huddle_info", meta={"threadId": THREAD_A})["joined"]["lease"], "held")
+
+    def test_a_listener_that_reads_its_own_upgrade_mid_check_keeps_listening(self):
+        from agent_huddle import adapter as adapter_module
+        from agent_huddle.leases import release_seat
+        from agent_huddle.wake import listener_status
+        old, cursor = self.adapter(), self.adapter(host="cursor")
+        self.call(cursor, "huddle_join")
+        self.call(old, "huddle_join", meta={"threadId": THREAD_A})
+        release_seat(self.root, "demo", "codex-build", yes=True)
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None):
+            waiting = self.adapter(wake_on_request=True)
+            self.call(waiting, "huddle_join", meta={"threadId": THREAD_A})
+        (chat,) = waiting._chats.values()
+        listener = chat.listener
+        old.close()
+        real_mail, real_active, confirmed = adapter_module._mail, waiting._active, []
+        upgraded, sending = threading.Event(), threading.Event()
+
+        def upgrade_then_read(seat, **kwargs):
+            # The listener has checked that its entry is current and is about to open its read. Right then, this
+            # chat's own write takes the freed lock and commits held: the record will say held while the
+            # listener's entry still says waiting.
+            if threading.current_thread().name == "huddle-request-wake" and not upgraded.is_set():
+                upgraded.set()
+                sending.set()
+                try:
+                    self.call(waiting, "huddle_send", {"recipient_role": "cursor", "message_id": "m-1", "body": "hi"},
+                              {"threadId": THREAD_A})
+                finally:
+                    sending.clear()
+            return real_mail(seat, **kwargs)
+
+        def spy(chat):
+            if threading.current_thread().name == "huddle-request-wake" and not sending.is_set():
+                confirmed.append(True)
+            return real_active(chat)
+
+        with mock.patch.object(adapter_module, "_mail", upgrade_then_read), \
+                mock.patch.object(waiting, "_active", side_effect=spy):
+            self.message("poke", "cursor-build", "codex-build")
+            deadline = time.monotonic() + 5
+            while not confirmed and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertEqual(confirmed, [True], "the listener never read its own upgrade as a possible loss")
+        self.assertEqual(waiting._lease_state(chat.seat), "held")
+        self.assertIs(chat.listener, listener)
+        self.assertFalse(listener.stopped.is_set())
+        self.assertEqual(listener_status(self.root, "demo", "codex-build", self.env), "armed")
+
     def test_a_local_join_that_finishes_after_shutdown_starts_no_listener(self):
         from agent_huddle import adapter as adapter_module
         from agent_huddle.wake import listener_status

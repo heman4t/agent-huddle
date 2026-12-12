@@ -417,8 +417,9 @@ class Adapter:
             entry = self._leases.get(seat.lease_file)
         return "held" if entry is not None and entry[1] is not None else "waiting"
 
-    def _notify_request(self, chat, seat, entry, notify, *, seconds=0, cancel=None):
-        """Deliver a body-free notice only to the current owner. An unanswered post can retry."""
+    def _notify_request(self, chat, seat, entry, notify, *, seconds=0, cancel=None, on_lost=None):
+        """Deliver a body-free notice only to the current owner. An unanswered post can retry. on_lost() runs when a
+        local seat's record names another holder."""
         paired = isinstance(seat, RemoteSeat)
         cursor = WakeCursor.for_seat(seat.hub_id if paired else seat.root, seat.project, seat.identity, self._environ)
 
@@ -437,7 +438,9 @@ class Adapter:
             with _mail(seat, read_only=True, settled=True) as box:
                 if self._owns(seat, entry, _owner(box.db, seat.project, seat.identity)):
                     return next_request(box.db, seat.project, seat.identity, after)
-                return None
+            if on_lost is not None:
+                on_lost()
+            return None
 
         checkpoint = pending = None
         if paired and seconds:
@@ -514,7 +517,14 @@ class Adapter:
                 if self._closing.is_set() or chat.seat is not seat:
                     return None
                 entry = self._leases.get(seat.lease_file) if isinstance(seat, _Seat) else None
-            return self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection)
+            lost = []
+            result = self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection,
+                                          on_lost=lambda: lost.append(True))
+            if lost:
+                # Confirm as a tool call would. _active rereads while the lease entry is unchanged, so this chat's
+                # own upgrade from waiting to held is not a loss; a takeover stops this listener and detaches it.
+                self._active(chat)
+            return result
 
         try:
             # A paired seat's listeners are on the hub's side; listener_status reports those as unknown.
