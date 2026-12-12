@@ -575,7 +575,9 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                     line = _output_line({"project": args.project, "recipient": args.agent, "kind": "request",
                                          "notice": f"agent-huddle: new request for {args.agent}; check inbox"})
                     out = sys.stdout
-                    if out is sys.__stdout__ and stat.S_ISFIFO(os.fstat(out.fileno()).st_mode):
+                    # Some desktop hosts use a socket pair for the child's stdout pipe.
+                    mode = os.fstat(out.fileno()).st_mode if out is sys.__stdout__ else 0
+                    if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
                         _write_notice_pipe(out.fileno(), (line + os.linesep).encode(out.encoding or "utf-8"))
                         may_have_written = True
                     else:

@@ -12,6 +12,7 @@ import io
 import json
 import os
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -508,12 +509,23 @@ class ParentBoundTests(base.SeatCase):
 
     def test_a_closed_stdout_pipe_leaves_the_request_for_the_next_listener(self):
         # With default buffering the first OS write can happen at flush, or even at interpreter shutdown.
-        self.send("reader-gone")
         reader, writer = os.pipe()
         os.close(reader)
         with os.fdopen(writer, "wb") as pipe:
-            failed = subprocess.run(self.watch_argv("--once", "--seconds", "2"), env=self.env,
-                                    stdout=pipe, stderr=subprocess.PIPE, text=True, timeout=5)
+            self.assert_closed_output_retried(pipe)
+
+    @unittest.skipIf(os.name == "nt", "Unix socket stdout")
+    def test_a_closed_stdout_socket_leaves_the_request_for_the_next_listener(self):
+        # A desktop host can connect the child's stdout through a local socket pair.
+        reader, writer = socket.socketpair()
+        reader.close()
+        with writer:
+            self.assert_closed_output_retried(writer.fileno())
+
+    def assert_closed_output_retried(self, output):
+        self.send("reader-gone")
+        failed = subprocess.run(self.watch_argv("--once", "--seconds", "2"), env=self.env,
+                                stdout=output, stderr=subprocess.PIPE, text=True, timeout=5)
         self.assertEqual(failed.returncode, 2, failed.stderr)
         heir = self.spawn("--once", "--seconds", "2")
         out, err = heir.communicate(timeout=5)
