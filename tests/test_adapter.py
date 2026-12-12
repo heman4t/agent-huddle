@@ -766,6 +766,31 @@ class AdapterTests(unittest.TestCase):
             worker.join(2)
         self.assertFalse([worker for worker in waiting._wake_threads if worker.is_alive()])
         self.assertEqual(self.call(resumed, "huddle_info", meta={"threadId": THREAD_A})["joined"]["lease"], "held")
+        self.assertIn("no longer holds its seat", self.failure(waiting, "huddle_inbox", meta={"threadId": THREAD_A}))
+
+    def test_a_listener_that_finds_its_seat_released_frees_the_lock_for_the_resumed_chat(self):
+        from agent_huddle.leases import release_seat
+        from agent_huddle.wake import listener_status
+        with mock.patch("agent_huddle.codex_wake.route", return_value=None):
+            holder = self.adapter(wake_on_request=True)
+            self.call(holder, "huddle_join", meta={"threadId": THREAD_A})
+        (chat,) = holder._chats.values()
+        self.assertEqual(holder._lease_state(chat.seat), "held")
+        self.assertEqual(listener_status(self.root, "demo", "codex-build", self.env), "armed")
+        release_seat(self.root, "demo", "codex-build", yes=True)  # its listener reads the vacated seat first
+        # No call to the holder: its listener's refused read must confirm the loss and give up the OS lock.
+        path, deadline = lease_path(self.root, "demo", "codex-build"), time.monotonic() + 5
+        while chat.seat is not None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIsNone(chat.seat, "the holder kept a released seat")
+        free = Lease.try_acquire(path)
+        self.assertIsNotNone(free, "the holder kept the OS lock of a released seat")
+        free.close()
+        self.assertEqual(listener_status(self.root, "demo", "codex-build", self.env), "unarmed")
+        self.assertIn("no longer holds its seat", self.failure(holder, "huddle_inbox", meta={"threadId": THREAD_A}))
+        resumed = self.adapter()
+        self.call(resumed, "huddle_join", meta={"threadId": THREAD_A})
+        self.assertEqual(self.call(resumed, "huddle_info", meta={"threadId": THREAD_A})["joined"]["lease"], "held")
 
     def test_a_listener_that_reads_its_own_upgrade_mid_check_keeps_listening(self):
         from agent_huddle import adapter as adapter_module
@@ -799,9 +824,10 @@ class AdapterTests(unittest.TestCase):
             return real_mail(seat, **kwargs)
 
         def spy(chat):
+            result = real_active(chat)
             if threading.current_thread().name == "huddle-request-wake" and not sending.is_set():
-                confirmed.append(True)
-            return real_active(chat)
+                confirmed.append(result is not None)  # recorded once the confirmation has finished
+            return result
 
         with mock.patch.object(adapter_module, "_mail", upgrade_then_read), \
                 mock.patch.object(waiting, "_active", side_effect=spy):
@@ -809,7 +835,7 @@ class AdapterTests(unittest.TestCase):
             deadline = time.monotonic() + 5
             while not confirmed and time.monotonic() < deadline:
                 time.sleep(0.02)
-        self.assertEqual(confirmed, [True], "the listener never read its own upgrade as a possible loss")
+        self.assertEqual(confirmed, [True], "the listener never confirmed its own upgrade, or took it as a loss")
         self.assertEqual(waiting._lease_state(chat.seat), "held")
         self.assertIs(chat.listener, listener)
         self.assertFalse(listener.stopped.is_set())

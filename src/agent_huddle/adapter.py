@@ -209,6 +209,7 @@ class _Chat:
     attachment: str | None = field(default=None, repr=False)
     listener: _RequestWatch | None = field(default=None, repr=False)
     wake_problem: str | None = None
+    lost: bool = False  # the seat was found taken or released: say so rather than "not joined", until a join
     admitting: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def stop_listening(self):
@@ -294,6 +295,8 @@ class Adapter:
 
     def _joined(self, meta: dict) -> _Seat | RemoteSeat:
         chat = self._known(meta)[1]
+        if chat is not None and chat.seat is None and chat.lost:  # its listener found the seat gone first
+            raise ProtocolError("this chat no longer holds its seat; call huddle_join")
         if chat is None or chat.seat is None:
             raise ProtocolError("this chat has not joined a seat; call huddle_join")
         seat = self._active(chat)
@@ -329,6 +332,7 @@ class Adapter:
                     return seat
                 chat.stop_listening()
                 chat.seat = None
+                chat.lost = True
                 if entry is not None and entry[0] == seat.session:
                     del self._leases[path]
                     if entry[1] is not None:
@@ -518,8 +522,14 @@ class Adapter:
                     return None
                 entry = self._leases.get(seat.lease_file) if isinstance(seat, _Seat) else None
             lost = []
-            result = self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection,
-                                          on_lost=lambda: lost.append(True))
+            try:
+                result = self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection,
+                                              on_lost=lambda: lost.append(True))
+            except ValueError:
+                # The read refused this chat's session: the seat was released, or another session holds it. Confirm
+                # as a tool call would (a roster edit also refuses, and keeps the seat); the listener then reports it.
+                self._active(chat)
+                raise
             if lost:
                 # Confirm as a tool call would. _active rereads while the lease entry is unchanged, so this chat's
                 # own upgrade from waiting to held is not a loss; a takeover stops this listener and detaches it.
@@ -609,6 +619,7 @@ class Adapter:
                     if self._closing.is_set():
                         threading.Thread(target=seat.idle, daemon=True).start()
                         raise ProtocolError("this adapter is shutting down")
+                    chat.lost = False
                     if chat.seat == seat and not chat.seat.stopped.is_set():
                         self._reuse_request_wake(chat, meta)
                     else:
@@ -710,6 +721,7 @@ class Adapter:
                         if self._closing.is_set():  # close() has run: it would never stop a listener started now
                             raise ProtocolError("this adapter is shutting down")
                         seat = _Seat(registration, result["agent"], result["channel"], result["identity"], key.key)
+                        chat.lost = False
                         if chat.seat == seat:
                             self._reuse_request_wake(chat, meta)
                         else:
