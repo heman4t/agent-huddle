@@ -146,17 +146,19 @@ def stop_when_parent_exits(stop: Callable[[], None]):
     """While inside, call stop() once when the process that started this one exits; yield alive(), checked at once.
 
     The starter is STARTER, read when this module loaded. If it is already gone, stop() runs on entry. When it
-    cannot be followed by an exit event (parent pid 1 or 0 when loaded, as for a detached start or a container's
-    first process; a Windows venv launcher; no exit event on this system), a line on stderr says the watch is
-    unbound. On POSIX alive() then still reports a starter that has since exited (this process was reparented), so
-    a listener never takes a request for it. Each outcome other than a followed starter writes one line on stderr.
+    cannot be followed by an exit event (parent pid 1 or 0 when loaded, as for a detached start, a container's first
+    process, or a starter that exited before this module loaded; a Windows venv launcher; no exit event on this
+    system), a line on stderr says the watch is unbound. On POSIX alive() then still reports a starter that has
+    since exited (this process was reparented), so a listener never takes a request for it. Each outcome other than
+    a followed starter writes one line on stderr.
     """
     parent = STARTER
     waiter = None
     gone = None
     unbound = None
     if parent <= 1:
-        unbound = "there is no starting process to follow (it was started detached, or by a container's init)"
+        unbound = ("there is no starting process to follow (it was started detached or by a container's init, "
+                   "or its starter exited before the watch loaded)")
     elif os.name == "nt" and getattr(sys, "_base_executable", sys.executable) != sys.executable:
         unbound = "the process that started this watch is the venv launcher, which waits for it"
     else:

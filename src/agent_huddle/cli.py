@@ -529,7 +529,7 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     owner_alive = None  # with --stop-with-parent: whether the starter is still running, checked at once
 
     def listening():
-        return (not stopped.is_set() and (owner_alive is None or owner_alive())
+        return (not stopped.is_set() and not terminated and (owner_alive is None or owner_alive())
                 and (thread is None or deadline is None or time.monotonic() < deadline))
 
     def eligible(after):
@@ -559,7 +559,7 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                     emit({"project": args.project, "recipient": args.agent, "kind": "request",
                           "notice": f"agent-huddle: new request for {args.agent}; check inbox"})
                     return True
-        except (ProtocolError, sqlite3.Error) as error:
+        except (ProtocolError, sqlite3.Error, OSError) as error:  # OSError: a notice stdout cannot take (no reader)
             admission_error = error
             return False  # Restore the prior cursor before reporting an admission failure.
         from . import codex_wake
@@ -569,15 +569,27 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     seen = False
     delay = 1
     changes = None
-    # _stop never touches a MailChanges after it has closed. Reentrant: a second SIGTERM can run _stop again inside
-    # the first, on the same thread; setting the event and waking the wait twice is harmless.
-    stopping = threading.RLock()
+    terminated = []  # set only by the SIGTERM handler
+    stopping = threading.Lock()  # _stop never touches a MailChanges after it has closed
 
-    def _stop(*_a) -> None:
+    def _stop() -> None:  # the starter's exit, from the follower thread, or a starter found gone on entry
         with stopping:
             stopped.set()
             if changes is not None:
                 changes.stop()
+
+    def _on_sigterm(*_a) -> None:
+        # Runs on the main thread between any two bytecodes, even inside a lock this thread holds (an Event's own,
+        # say) or inside itself, so it takes no lock: a plain flag, then MailChanges.stop(), a non-blocking pipe
+        # write or SetEvent that stays set. It is installed only while the mail watch is open.
+        terminated.append(True)
+        changes.stop()
+
+    def _pause(seconds: float) -> None:
+        # A retry delay that a stop or SIGTERM ends at once through MailChanges; mail changes do not shorten it.
+        end = time.monotonic() + seconds
+        while listening() and changes.wait(max(0.0, end - time.monotonic())):
+            pass
 
     def _forget_changes() -> None:
         nonlocal changes
@@ -603,7 +615,7 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
             return 3
         if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
             previous_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGTERM, _stop)
+            signal.signal(signal.SIGTERM, _on_sigterm)
         try:
             if thread is not None:
                 with mailbox.transaction():
@@ -627,7 +639,7 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                     continue
                 if delivered is False and thread is not None:
                     # A known pending request can retry. Mail noise must not accelerate failed provider calls.
-                    stopped.wait(delay if remaining is None else min(remaining, delay))
+                    _pause(delay if remaining is None else min(remaining, delay))
                     delay = min(60, delay * 2)
                     continue
                 delay = 1

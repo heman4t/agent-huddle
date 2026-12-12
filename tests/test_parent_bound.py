@@ -160,6 +160,7 @@ class ParentBoundTests(base.SeatCase):
         stops, alive, err = self.follow(1)
         self.assertEqual((stops, alive), ([], True))
         self.assertIn("no starting process to follow", err)
+        self.assertIn("exited before the watch loaded", err)  # the orphan case, adopted by init
         self.assertIn("unbound", err)
 
     @unittest.skipIf(os.name == "nt", "the fallback reads the reparenting that POSIX does at a parent's exit")
@@ -390,15 +391,25 @@ class ParentBoundTests(base.SeatCase):
 
     @unittest.skipIf(os.name == "nt", "SIGTERM is TerminateProcess on Windows: no handler runs")
     def test_a_second_termination_inside_the_first_handler_still_ends_the_watch(self):
-        script = ("import os, signal, sys\n"
+        # The second signal is sent from inside MailChanges.stop and inside threading.Event.set on the main thread,
+        # where an Event holds its own plain Lock: a handler that took any lock its thread may hold would hang.
+        script = ("import os, signal, sys, threading\n"
                   "from agent_huddle import cli, mail_events\n"
-                  "real_stop, fired = mail_events.MailChanges.stop, []\n"
+                  "real_stop, real_set, fired, fired_in_set = mail_events.MailChanges.stop, threading.Event.set, [], []\n"
                   "def stop_with_a_second_term(self):\n"
                   "    if not fired:\n"
                   "        fired.append(1)\n"
                   "        os.kill(os.getpid(), signal.SIGTERM)  # lands while the first handler runs\n"
                   "    return real_stop(self)\n"
+                  "def set_with_a_second_term(self):\n"
+                  "    with self._cond:\n"
+                  "        self._flag = True\n"
+                  "        if not fired_in_set and threading.current_thread() is threading.main_thread():\n"
+                  "            fired_in_set.append(1)\n"
+                  "            os.kill(os.getpid(), signal.SIGTERM)  # lands while this thread holds the event's lock\n"
+                  "        self._cond.notify_all()\n"
                   "mail_events.MailChanges.stop = stop_with_a_second_term\n"
+                  "threading.Event.set = set_with_a_second_term\n"
                   "real_signal = signal.signal\n"
                   "def announce(number, handler):\n"
                   "    previous = real_signal(number, handler)\n"
@@ -426,6 +437,73 @@ class ParentBoundTests(base.SeatCase):
         except subprocess.TimeoutExpired:
             self.fail("the watch hung when a second SIGTERM arrived inside its handler")
         self.assertEqual(proc.returncode, 3, proc.stderr.read())
+
+    @unittest.skipIf(os.name == "nt", "SIGTERM is TerminateProcess on Windows: no handler runs")
+    def test_a_termination_during_the_codex_receivers_retry_backoff_ends_it(self):
+        # The receiver's provider call fails, so it backs off. One SIGTERM lands at the edge of that wait, where a
+        # threading.Event would hold its own Lock on this thread; the handler must not need it.
+        script = ("import os, signal, sys, threading\n"
+                  "from agent_huddle import cli, codex_wake\n"
+                  "refused, fired = [], []\n"
+                  "def refuse(socket_path, thread):\n"
+                  "    refused.append(1)\n"
+                  "    print('refused', flush=True)\n"
+                  "    return False\n"
+                  "codex_wake.notify = refuse\n"
+                  "real_wait = threading.Event.wait\n"
+                  "def wait_with_a_term(self, timeout=None):\n"
+                  "    with self._cond:\n"
+                  "        if refused and not fired and timeout is not None and "
+                  "threading.current_thread() is threading.main_thread():\n"
+                  "            fired.append(1)\n"
+                  "            os.kill(os.getpid(), signal.SIGTERM)\n"
+                  "        if self._flag:\n"
+                  "            return True\n"
+                  "        return self._cond.wait(timeout)\n"
+                  "threading.Event.wait = wait_with_a_term\n"
+                  f"sys.argv = {self.watch_argv('--codex-thread', THREAD)[3:]!r}\n"
+                  "sys.exit(cli.entrypoint())\n")
+        proc = subprocess.Popen([sys.executable, "-B", "-c", script], env=self.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+
+        def cleanup():  # only the process this test started, through its own handle
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            for stream in (proc.stdout, proc.stderr):
+                stream.close()
+
+        self.addCleanup(cleanup)
+        self.assertEqual(json.loads(proc.stdout.readline())["status"], "listening")
+        self.send("needs-a-retry")
+        self.assertEqual(proc.stdout.readline().strip(), "refused")
+        self.assertEqual(proc.stdout.readline().strip(), "refused")  # after the 1 s backoff; now it waits 2 s
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGTERM)  # the host's own stop, inside the 2 s backoff
+        try:
+            proc.wait(timeout=1)  # at once, not when the backoff runs out
+        except subprocess.TimeoutExpired:
+            self.fail("the Codex receiver hung, or sat out its backoff, after a SIGTERM")
+        self.assertEqual(proc.returncode, 3, proc.stderr.read())
+
+    def test_a_notice_that_cannot_be_written_leaves_the_request_for_the_next_listener(self):
+        class ClosedPipe(io.StringIO):  # stdout whose reader has gone: Python ignores SIGPIPE, so writes raise
+            encoding = "utf-8"
+
+            def write(self, text):
+                raise BrokenPipeError(32, "Broken pipe")
+
+        self.send("must-survive")
+        err = io.StringIO()
+        argv = ["agent-huddle", "--root", str(self.root), "watch", "--requests-only", "--once",
+                "--project", "demo", "--agent", "bob-dev", "--session", "bob-s", "--seconds", "2"]
+        with mock.patch.object(sys, "argv", argv), redirect_stdout(ClosedPipe()), redirect_stderr(err):
+            self.assertEqual(cli.entrypoint(), 2)
+        self.assertIn("Broken pipe", err.getvalue())
+        heir = self.spawn("--once", "--seconds", "3")
+        stdout, stderr = heir.communicate(timeout=5)
+        self.assertEqual(heir.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout)["kind"], "request")
 
     def assert_unreserved_then_delivered(self, follower):
         """A bound watch whose starter is gone by the time it would reserve reserves nothing; the next listener
