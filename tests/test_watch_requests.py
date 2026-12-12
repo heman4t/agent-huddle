@@ -382,7 +382,7 @@ class WatchRequestsOnlyTests(unittest.TestCase):
                 return cls()
 
             @contextmanager
-            def armed(self):
+            def armed(self, cancel=None):
                 events.append("armed")
                 yield
                 events.append("unarmed")

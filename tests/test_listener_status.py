@@ -29,7 +29,7 @@ class SeatCase(unittest.TestCase):
     """Two seats in a throwaway mailbox, a private HOME, and helpers to start and probe listeners."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # Windows: a killed grandchild exits late
         self.addCleanup(tmp.cleanup)
         self.top = Path(tmp.name).resolve()
         self.root = self.top / "mailbox"

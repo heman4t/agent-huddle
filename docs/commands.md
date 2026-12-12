@@ -182,8 +182,13 @@ the next `watch`, the seat has no listener for a moment. That is normal, not off
 With `--stop-with-parent`, the one-shot watch also stops, with exit 3, when the process that started it exits,
 and it checks that process before it takes a request. A host that ends a chat but not the chat's children
 then leaves no orphan listener holding the seat's lease or taking its wakes. The commands that `team-join`
-and the channel context generate for hosts include it. A watch started by init (a detached start, or a
-container's first process) has nothing to follow and runs as before.
+and the channel context generate for hosts include it. The watch reads its starter's process ID as soon as
+it loads, and it follows that process before it takes the lease. It stops at once, with a line on stderr,
+if that process has already exited. A line on stderr says the watch is waiting unbound when there is no
+starter to follow (a detached start, or a host that is a container's first process), when the system offers
+no exit event, or on Windows when it runs through a venv's `python.exe`, which is a launcher that waits for
+it. Without an exit event, a watch on Linux or macOS still checks its starter before it takes a request. A
+starter that exits before the watch loads goes unnoticed if a Linux child subreaper adopts the watch.
 
 With `--requests-only --codex-thread UUID`, keep the command running for a joined local CLI seat.
 It sends a fixed notice to that Codex thread for each new eligible request. First enrollment skips

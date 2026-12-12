@@ -7,7 +7,7 @@ exits. Without the flag nothing changes, and the continuous Codex receiver keeps
 """
 from __future__ import annotations
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -27,6 +27,10 @@ THREAD = base.THREAD
 
 
 class ParentBoundTests(base.SeatCase):
+    def setUp(self):
+        super().setUp()
+        self.finished = set()  # stdout pipes that reached EOF: their writers have exited, so never kill those pids
+
     def starter(self, argv, *, extra=""):
         """A parent process that starts argv, prints its pid, and waits; the watch inherits the parent's stdout."""
         script = ("import subprocess, sys, time\n"
@@ -38,11 +42,8 @@ class ParentBoundTests(base.SeatCase):
         child = int(parent.stdout.readline())
 
         def cleanup():
-            for pid in (child,):  # only the processes this test started, by their recorded pid
-                try:
-                    os.kill(pid, signal.SIGKILL if os.name != "nt" else signal.SIGTERM)
-                except OSError:
-                    pass
+            if parent.stdout not in self.finished:  # a child seen to exit may have had its pid reused
+                self.kill_quietly(child)  # only the process this test started, by its recorded pid
             if parent.poll() is None:
                 parent.kill()
             parent.wait(timeout=5)
@@ -55,7 +56,10 @@ class ParentBoundTests(base.SeatCase):
         """True once every holder of stream's write end has exited (EOF)."""
         done = threading.Event()
         threading.Thread(target=lambda: (stream.read(), done.set()), daemon=True).start()
-        return done.wait(seconds)
+        if done.wait(seconds):
+            self.finished.add(stream)
+            return True
+        return False
 
     def send(self, message_id):
         self.run_cli("send", "--project", "demo", "--sender", "alice-dev", "--session", "alice-s",
@@ -90,10 +94,13 @@ class ParentBoundTests(base.SeatCase):
 
     @unittest.skipIf(os.name == "nt", "a POSIX launcher shell")
     def test_a_launcher_shell_that_is_killed_takes_its_bound_watch_with_it(self):
-        command = " ".join(f"'{part}'" for part in self.watch_argv("--once", "--stop-with-parent"))
-        shell = subprocess.Popen(["/bin/sh", "-c", command + "; true"], env=self.env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, text=True)
+        command = " ".join(f"'{part}'" for part in self.watch_argv("--once", "--stop-with-parent", "--seconds", "10"))
+        shell = subprocess.Popen(["/bin/sh", "-c", command + " & echo $!; wait; true"], env=self.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.addCleanup(lambda: (shell.poll() is None and shell.kill(), shell.wait(timeout=5), shell.stdout.close()))
+        watch = int(shell.stdout.readline())
+        # Runs before the pipe closes (cleanups unwind in reverse): a watch that failed to stop is killed first.
+        self.addCleanup(lambda: shell.stdout in self.finished or self.kill_quietly(watch))
         self.until("armed")
         shell.kill()  # SIGKILL to the shell alone, as a host that ends the chat but not its children would
         shell.wait(timeout=5)
@@ -117,23 +124,153 @@ class ParentBoundTests(base.SeatCase):
         time.sleep(0.5)
         self.assertEqual(self.status(), "armed")
 
+    @staticmethod
+    def kill_quietly(pid):
+        try:
+            os.kill(pid, signal.SIGKILL if os.name != "nt" else signal.SIGTERM)
+        except OSError:
+            pass
+
+    def follow(self, starter, **patches):
+        """Enter stop_when_parent_exits as if this process had been started by `starter`; return (stops, alive, err)."""
+        stops, err = [], io.StringIO()
+        with mock.patch.object(parent_exit, "STARTER", starter), redirect_stderr(err), \
+                mock.patch.multiple(parent_exit, **patches) if patches else nullcontext():
+            with parent_exit.stop_when_parent_exits(lambda: stops.append(1)) as alive:
+                return stops, alive(), err.getvalue()
+
     def test_a_starter_that_is_gone_before_the_wait_begins_stops_the_watch_at_once(self):
         gone = subprocess.Popen([sys.executable, "-c", "pass"])
         gone.wait(timeout=5)  # exited and reaped: no process has this pid now
-        stops = []
-        with mock.patch.object(parent_exit.os, "getppid", return_value=gone.pid):
-            with parent_exit.stop_when_parent_exits(lambda: stops.append(1)) as alive:
-                self.assertEqual(stops, [1])
-                self.assertFalse(alive())
+        stops, alive, err = self.follow(gone.pid)
+        self.assertEqual((stops, alive), ([1], False))
+        self.assertIn("has exited", err)
 
     @unittest.skipIf(os.name == "nt", "Windows keeps the creation-time parent id; there is no reparenting")
     def test_a_starter_that_exits_while_the_wait_is_being_set_up_stops_the_watch(self):
-        # The parent is alive when its pid is read and gone (reparented to init) by the recheck.
-        stops = []
-        with mock.patch.object(parent_exit.os, "getppid", side_effect=[os.getpid(), 1]):
+        # The starter was alive when this process loaded and is gone (this process reparented) by the recheck.
+        with mock.patch.object(parent_exit.os, "getppid", return_value=1):
+            stops, alive, err = self.follow(os.getpid())
+        self.assertEqual((stops, alive), ([1], False))
+        self.assertIn("has exited", err)
+
+    def test_a_watch_loaded_without_a_starting_process_says_so_and_runs_unbound(self):
+        # A container's first process or a detached start: a live host may be pid 1, so this is not proof it is gone.
+        stops, alive, err = self.follow(1)
+        self.assertEqual((stops, alive), ([], True))
+        self.assertIn("no starting process to follow", err)
+        self.assertIn("unbound", err)
+
+    @unittest.skipIf(os.name == "nt", "the fallback reads the reparenting that POSIX does at a parent's exit")
+    def test_an_unbound_watch_still_sees_a_starter_that_has_since_exited(self):
+        refused = mock.Mock(side_effect=OSError("no exit event here"))
+        stops, err = [], io.StringIO()
+        with mock.patch.object(parent_exit, "STARTER", os.getppid()), mock.patch.object(parent_exit, "_ParentExit",
+                                                                                     refused), redirect_stderr(err):
             with parent_exit.stop_when_parent_exits(lambda: stops.append(1)) as alive:
-                self.assertEqual(stops, [1])
-                self.assertFalse(alive())
+                self.assertTrue(alive())
+                with mock.patch.object(parent_exit.os, "getppid", return_value=1):  # the starter exits
+                    self.assertFalse(alive())
+        self.assertEqual(stops, [])
+        self.assertIn("checking it only before taking a request", err.getvalue())
+
+    def test_a_starter_exit_during_teardown_leaves_the_closed_mail_watch_alone(self):
+        @contextmanager
+        def exits_during_teardown(stop):
+            try:
+                yield lambda: True
+            finally:
+                stop()  # the exit event lands after the mail watch has closed
+
+        argv = ["agent-huddle", "--root", str(self.root), "watch", "--requests-only", "--once", "--stop-with-parent",
+                "--project", "demo", "--agent", "bob-dev", "--session", "bob-s", "--seconds", "0.2"]
+        err = io.StringIO()
+        with mock.patch.object(parent_exit, "stop_when_parent_exits", exits_during_teardown), \
+                mock.patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), redirect_stderr(err):
+            self.assertEqual(cli.entrypoint(), 3, err.getvalue())
+
+    def test_a_starter_that_exits_before_the_lease_is_taken_never_arms_the_seat(self):
+        from agent_huddle.wake import WakeCursor
+
+        @contextmanager
+        def gone_after_entry(stop):
+            answers = iter([True])  # alive at entry, gone by the time the lease would be taken
+            yield lambda: next(answers, False)
+
+        argv = ["agent-huddle", "--root", str(self.root), "watch", "--requests-only", "--once", "--stop-with-parent",
+                "--project", "demo", "--agent", "bob-dev", "--session", "bob-s", "--seconds", "0.2"]
+        with mock.patch.object(parent_exit, "stop_when_parent_exits", gone_after_entry), \
+                mock.patch.object(WakeCursor, "armed", autospec=True, side_effect=WakeCursor.armed) as arming, \
+                mock.patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.entrypoint(), 3)
+        self.assertEqual(arming.call_count, 0)
+
+    def test_a_starter_that_cannot_be_followed_is_reported_and_the_watch_runs_unbound(self):
+        refused = mock.Mock(side_effect=PermissionError("not allowed"))
+        stops, alive, err = self.follow(os.getppid(), _ParentExit=refused)
+        self.assertEqual((stops, alive), ([], True))
+        self.assertIn("cannot follow", err)
+        self.assertIn("PermissionError", err)
+        self.assertIn("unbound", err)
+
+    def test_the_starter_is_followed_before_the_listener_lease_is_taken(self):
+        from agent_huddle import wake
+        seen = []
+
+        @contextmanager
+        def records_the_lease(stop):
+            seen.append(wake.listener_status(self.root, "demo", "bob-dev", environ=self.env))
+            yield lambda: True
+
+        argv = ["agent-huddle", "--root", str(self.root), "watch", "--requests-only", "--once", "--stop-with-parent",
+                "--project", "demo", "--agent", "bob-dev", "--session", "bob-s", "--seconds", "0.2"]
+        with mock.patch.object(parent_exit, "stop_when_parent_exits", records_the_lease), \
+                mock.patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.entrypoint(), 3)
+        self.assertEqual(seen, ["unarmed"])
+
+    @unittest.skipIf(os.name == "nt", "the child waits to be reparented, which Windows never does")
+    def test_a_starter_that_exits_after_launch_but_before_the_watch_begins_still_stops_it(self):
+        # The process loads, the starter exits, and only then does the watch start: it must not wait unbound.
+        child = ("import os, sys, time\n"
+                 "from agent_huddle import parent_exit\n"
+                 "print('loaded', os.getpid(), flush=True)\n"
+                 "while os.getppid() == parent_exit.STARTER:\n"
+                 "    time.sleep(0.01)\n"
+                 "from agent_huddle.cli import entrypoint\n"
+                 "sys.argv = ['agent-huddle', *sys.argv[1:]]\n"
+                 "raise SystemExit(entrypoint())\n")
+        self.send("for-the-next-chat")
+        watch = self.watch_argv("--once", "--stop-with-parent", "--seconds", "5")
+        argv = [sys.executable, "-B", "-c", child, *watch[watch.index("--root"):]]
+        script = ("import subprocess, sys, time\n"
+                  f"subprocess.Popen({argv!r}, stdout=sys.stdout, stderr=subprocess.STDOUT)\n"
+                  "time.sleep(600)\n")
+        parent = subprocess.Popen([sys.executable, "-B", "-c", script], env=self.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(lambda: (parent.poll() is None and parent.kill(), parent.wait(timeout=5),
+                                 parent.stdout.close()))
+        word, pid = parent.stdout.readline().split()
+        self.assertEqual(word, "loaded")
+        self.addCleanup(lambda: parent.stdout in self.finished or self.kill_quietly(int(pid)))  # only our child
+        parent.kill()
+        parent.wait(timeout=5)
+        seen, rest = set(), []
+        reader = threading.Thread(target=lambda: rest.append(parent.stdout.read()), daemon=True)
+        reader.start()
+        deadline = time.monotonic() + 5
+        while reader.is_alive() and time.monotonic() < deadline:
+            seen.add(self.status())
+            time.sleep(0.01)
+        self.assertFalse(reader.is_alive(), "the watch kept waiting after its starter exited")
+        self.finished.add(parent.stdout)
+        self.assertNotIn('"kind"', rest[0], "the watch announced a request for a chat that had gone")
+        self.assertIn("has exited", rest[0])  # it followed the starter it loaded with, not whatever adopted it
+        self.assertNotIn("armed", seen)
+        heir = self.spawn("--once", "--seconds", "3")
+        stdout, stderr = heir.communicate(timeout=5)
+        self.assertEqual(heir.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout)["kind"], "request")
 
     def test_a_live_starter_reads_alive_and_nothing_stops(self):
         stops = []
@@ -144,18 +281,40 @@ class ParentBoundTests(base.SeatCase):
                          "the follower thread outlived the wait")
 
     def test_a_starter_found_dead_before_reservation_leaves_the_request_for_the_next_listener(self):
-        # The starter exits after the loop's check and before selection; its exit event has not arrived yet.
+        # Alive at entry, at the lease and at the loop's check; gone by the selection, before its exit event arrives.
         @contextmanager
         def gone_but_unannounced(stop):
-            answers = iter([True])
+            answers = iter([True, True, True])
             yield lambda: next(answers, False)
 
+        self.assert_unreserved_then_delivered(gone_but_unannounced)
+
+    def test_a_starter_that_exits_while_the_request_is_read_leaves_it_unreserved(self):
+        # The read finds the request, and the starter exits before the watch reserves it.
+        from agent_huddle import wake
+        gone, real = threading.Event(), wake.next_request
+
+        def read_then_lose_the_starter(*args, **kwargs):
+            found = real(*args, **kwargs)
+            gone.set()
+            return found
+
+        @contextmanager
+        def follows(stop):
+            yield lambda: not gone.is_set()
+
+        with mock.patch.object(wake, "next_request", side_effect=read_then_lose_the_starter):
+            self.assert_unreserved_then_delivered(follows)
+
+    def assert_unreserved_then_delivered(self, follower):
+        """A bound watch whose starter is gone by the time it would reserve reserves nothing; the next listener
+        receives the request."""
+        from agent_huddle.wake import WakeCursor
         self.send("must-survive")
         out, err = io.StringIO(), io.StringIO()
         argv = ["agent-huddle", "--root", str(self.root), "watch", "--requests-only", "--once", "--stop-with-parent",
                 "--project", "demo", "--agent", "bob-dev", "--session", "bob-s", "--seconds", "0.3"]
-        from agent_huddle.wake import WakeCursor
-        with mock.patch.object(parent_exit, "stop_when_parent_exits", gone_but_unannounced), \
+        with mock.patch.object(parent_exit, "stop_when_parent_exits", follower), \
                 mock.patch.object(WakeCursor, "_save", autospec=True, side_effect=WakeCursor._save) as reserve, \
                 mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
             self.assertEqual(cli.entrypoint(), 3, err.getvalue())

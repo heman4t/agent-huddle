@@ -15,10 +15,11 @@ import threading
 import time
 import uuid
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
+from . import parent_exit  # first: it reads the pid of the process that started this one
 from .channels import (FINISHED, FINISHED_SQL, MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting,
                        parse_seat, prompt, roster)
 from .diagnostics import _schema
@@ -517,6 +518,7 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
         positive_bound(args.seconds, 1500, "seconds")
     deadline = None if args.seconds is None else time.monotonic() + args.seconds
     from .mail_events import MailChanges
+    from .leases import ListenerLeaseCancelled
     from .wake import WakeCursor, next_request
     cursor = WakeCursor.for_seat(mailbox.root, args.project, args.agent, environ=os.environ)
 
@@ -537,10 +539,11 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     def select_request(after):
         nonlocal previous
         previous = after
-        if not listening():  # never reserve a request for a starter that is gone or a wait that has ended
-            return None
+        # Checked after the read: never reserve a request for a starter that is gone or a wait that has ended,
+        # whether it went before the read or during it.
         with mailbox.transaction():
-            return eligible(after)
+            found = eligible(after)
+        return found if listening() else None
 
     def notify(message_id):
         nonlocal admission_error
@@ -563,17 +566,37 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     previous_sigterm = None
     seen = False
     delay = 1
-    from .parent_exit import stop_when_parent_exits
+    changes = None
+    stopping = threading.Lock()  # _stop never touches a MailChanges after it has closed
 
     def _stop(*_a) -> None:
-        stopped.set()
-        changes.stop()
+        with stopping:
+            stopped.set()
+            if changes is not None:
+                changes.stop()
 
-    # The shared listener lease makes wake.listener_status read armed while this waits. A host-owned one-shot
-    # wait (--stop-with-parent) ends when the process that started it exits.
-    with MailChanges(mailbox.root) as changes, (cursor.codex_listener() if thread else nullcontext()), \
-            cursor.armed(), (stop_when_parent_exits(_stop) if bound else nullcontext()) as starter_alive:
-        owner_alive = starter_alive
+    def _forget_changes() -> None:
+        nonlocal changes
+        with stopping:
+            changes = None
+
+    with ExitStack() as held:
+        # A host-owned one-shot wait (--stop-with-parent) follows its starter before it takes anything, so a watch
+        # whose starter has gone never reads as armed; it ends when that process exits.
+        if bound:
+            owner_alive = held.enter_context(parent_exit.stop_when_parent_exits(_stop))
+            if not listening():
+                return 3
+        changes = held.enter_context(MailChanges(mailbox.root))
+        held.callback(_forget_changes)  # unwinds first: a late stop() then leaves the closed MailChanges alone
+        if thread:
+            held.enter_context(cursor.codex_listener())
+        if not listening():
+            return 3
+        try:  # the shared listener lease: wake.listener_status reads armed meanwhile; a stop ends the wait for it
+            held.enter_context(cursor.armed(cancel=stopped))
+        except ListenerLeaseCancelled:
+            return 3
         if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
             previous_sigterm = signal.getsignal(signal.SIGTERM)
             signal.signal(signal.SIGTERM, _stop)
