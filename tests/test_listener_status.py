@@ -246,6 +246,21 @@ class ListenerStatusTests(unittest.TestCase):
         self.spawn()
         self.until("armed")
 
+    def test_a_watch_starting_while_a_probe_briefly_holds_the_lease_waits_and_then_arms(self):
+        from agent_huddle import leases
+        path = wake.WakeCursor.for_seat(self.root, "demo", "bob-dev", environ=self.env).armed_path
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        probe = leases._open_lock(path)  # a probe's exclusive instant, stretched to 0.3 s
+        self.assertTrue(leases._try_exclusive(probe))
+        proc = self.spawn("--once", "--seconds", "5")
+        time.sleep(0.3)
+        self.assertIsNone(proc.poll(), "the watch refused instead of waiting for the probe")
+        os.close(probe)
+        self.until("armed")
+        proc.kill()
+        _, err = proc.communicate(timeout=5)
+        self.assertEqual(err, "")
+
     def test_a_listener_stopped_while_a_probe_holds_the_lease_gives_up_at_once(self):
         from agent_huddle import leases
         path = wake.WakeCursor.for_seat(self.root, "demo", "bob-dev", environ=self.env).armed_path

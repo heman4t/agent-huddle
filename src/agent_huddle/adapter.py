@@ -697,6 +697,8 @@ class Adapter:
                                                     path=Path(place["workspace"]), lease_claim=claim,
                                                     reclaimable=reclaimable)
                     with self._lock:
+                        if self._closing.is_set():  # close() has run: it would never stop a listener started now
+                            raise ProtocolError("this adapter is shutting down")
                         seat = _Seat(registration, result["agent"], result["channel"], result["identity"], key.key)
                         if chat.seat == seat:
                             self._reuse_request_wake(chat, meta)

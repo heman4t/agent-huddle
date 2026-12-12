@@ -741,6 +741,24 @@ class AdapterTests(unittest.TestCase):
             worker.join(1.0)
             self.assertFalse(worker.is_alive(), "the listener kept retrying after shutdown")
 
+    def test_a_local_join_that_finishes_after_shutdown_starts_no_listener(self):
+        from agent_huddle import adapter as adapter_module
+        from agent_huddle.wake import listener_status
+        adapter = self.adapter(wake_on_request=True)
+        real, identities = adapter_module.team_join_registration, []
+
+        def join_then_close(*args, **kwargs):  # close() runs on another call's thread right after the claim
+            result = real(*args, **kwargs)
+            identities.append(result["identity"])
+            adapter.close()
+            return result
+
+        with mock.patch.object(adapter_module, "team_join_registration", side_effect=join_then_close), \
+                mock.patch("agent_huddle.codex_wake.route", return_value=None):
+            self.assertIn("shutting down", self.failure(adapter, "huddle_join", meta={"threadId": THREAD_A}))
+        self.assertFalse([thread for thread in adapter._wake_threads if thread.is_alive()])
+        self.assertEqual(listener_status(self.root, "demo", identities[0], self.env), "unarmed")
+
     def test_close_drains_a_listener_that_left_while_holding_its_cursor_lock(self):
         from agent_huddle.wake import WakeCursor
         adapter = self.adapter(wake_on_request=True)

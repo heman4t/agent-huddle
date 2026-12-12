@@ -187,8 +187,8 @@ def listener_status(root: Path | str, project: str, identity: str, environ=None)
     """"armed" while a request listener for this seat waits on this machine, else "unarmed".
 
     "unknown" for a paired hub, named by its ID string as in WakeCursor.for_seat (its listeners run elsewhere), while
-    another probe of the seat is checking, and when the probe cannot run (state it may not read, say). A caller such
-    as a send receipt reports it and carries on. Reads no mailbox. Armed means a process holds the lease, not that
+    another probe of the seat is checking, and when the probe cannot run (state it may not read, say). A caller that
+    reports it, such as a send receipt would, must carry on whatever it returns. Reads no mailbox. Armed means a process holds the lease, not that
     its host will start a turn, and a listener re-arming after a wake reads unarmed for that moment.
     """
     if not isinstance(root, Path):
