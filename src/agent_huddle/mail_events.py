@@ -140,13 +140,15 @@ class MailChanges(ExitStack):
         Rescanning on every identical hint meanwhile would let a reader's own WAL sidecars wake it about twenty
         times a second. A changed snapshot ends the wait at once, and so does the caller's deadline.
         """
+        end = settled if deadline is None else min(settled, deadline)
         while True:
-            end = settled if deadline is None else min(settled, deadline)
-            if not self._wait(max(0, end - time.monotonic())):
+            # A busy directory may always have another hint, even for a zero-time wait.
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return None if self._wait_stop(0) else self._files()
+            if not self._wait(remaining):
                 if self._wait_stop(0):
                     return None
-                if time.monotonic() >= end:
-                    return self._files()
                 continue  # A Windows wait can time out just before the monotonic deadline.
             files = self._files()
             if files != self._last_files:

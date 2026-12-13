@@ -114,7 +114,7 @@ class MailChangesTests(unittest.TestCase):
                     self.assertTrue(changes.wait(2), "a same-tick commit after a wake left the receiver asleep")
 
     # HFS+, FAT and ext3 stamp whole seconds, so their snapshots stay ambiguous for COARSE_TICK. These tests stamp
-    # the database at the current whole second and set COARSE_TICK so the snapshot settles settles_in from now.
+    # the database at the current whole second and set COARSE_TICK to control the remaining wait.
     def settles_in(self, second, seconds):
         return patch.object(MailChanges, "COARSE_TICK", (time.time_ns() - second) / 1e9 + seconds)
 
@@ -167,7 +167,8 @@ class MailChangesTests(unittest.TestCase):
 
             def send():
                 with closing(sqlite3.connect(path)) as db:
-                    db.execute("INSERT INTO requests VALUES ('new')")
+                    # Force a different size even on a filesystem without subsecond timestamps.
+                    db.execute("INSERT INTO requests VALUES (zeroblob(131072))")
                     db.commit()
 
             with self.settles_in(second, 30), MailChanges(Path(tmp)) as changes:
@@ -190,6 +191,23 @@ class MailChangesTests(unittest.TestCase):
                 started = time.monotonic()
                 self.assertTrue(changes.wait(0.3), "an ambiguous snapshot needs one rescan before the caller gives up")
                 self.assertLess(time.monotonic() - started, 5)
+
+    def test_continuous_identical_hints_cannot_extend_either_deadline(self):
+        for timeout, expected in ((0.25, 0.25), (None, 0.5)):
+            with self.subTest(timeout=timeout), tempfile.TemporaryDirectory() as tmp, MailChanges(Path(tmp)) as changes:
+                now = 0.0
+                changes._settled, changes._coarse = False, 0.5
+
+                def busy(remaining):
+                    nonlocal now
+                    if remaining is not None:
+                        self.assertGreater(remaining, 0, "kept polling active hints past the deadline")
+                    now += 0.125
+                    return True
+
+                with patch.object(time, "monotonic", lambda: now), patch.object(changes, "_wait", busy):
+                    self.assertTrue(changes.wait(timeout))
+                self.assertEqual(now, expected)
 
     def test_stop_ends_a_whole_second_wait(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -220,7 +238,7 @@ class MailChangesTests(unittest.TestCase):
                     db.execute("INSERT INTO requests VALUES ('new')")
                     db.commit()
                 scans = 0
-                while changes.wait(0.5):
+                while changes.wait(MailChanges.COARSE_TICK + 0.5):
                     scans += 1
                     with closing(sqlite3.connect(path)) as reader:  # a new connection makes its own sidecars
                         reader.execute("BEGIN IMMEDIATE")
@@ -230,18 +248,15 @@ class MailChangesTests(unittest.TestCase):
                 self.assertGreaterEqual(scans, 1)
 
     def test_reader_generated_hints_in_a_fresh_tick_do_not_trigger_a_rescan_loop(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            path = root / "mailbox.sqlite3"
-            path.write_bytes(b"fresh")
-            with MailChanges(root) as changes:
-                # Model a fresh snapshot even if the test process was descheduled after the write.
-                with patch.object(time, "time_ns", return_value=path.stat().st_mtime_ns):
-                    changes._take(changes._files())
-                # Simulate the hints from a reader opening and closing empty WAL sidecars.
-                with patch.object(changes, "_wait", side_effect=[True, True, False]):
-                    self.assertTrue(changes.wait(1))
-                    self.assertFalse(changes.wait(1))
+        with tempfile.TemporaryDirectory() as tmp, MailChanges(Path(tmp)) as changes:
+            # Model fine timestamps even on a filesystem that only records whole seconds.
+            files = [("mailbox.sqlite3", 1, 1, 5, 1)]
+            with patch.object(time, "time_ns", return_value=1):
+                changes._take(files)
+            with patch.object(changes, "_files", return_value=files), \
+                    patch.object(changes, "_wait", side_effect=[True, True, False]):
+                self.assertTrue(changes.wait(1))
+                self.assertFalse(changes.wait(1))
 
     def test_an_ambiguous_hint_respects_the_deadline_and_stop(self):
         with tempfile.TemporaryDirectory() as tmp, MailChanges(Path(tmp)) as changes:
@@ -261,7 +276,8 @@ class MailChangesTests(unittest.TestCase):
             with closing(sqlite3.connect(path)) as db:
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute("CREATE TABLE requests (id INTEGER)")
-            time.sleep(2 * MailChanges.TICK)  # a snapshot taken in the last write's tick wakes on any hint
+            old = time.time_ns() - 60 * 10**9
+            os.utime(path, ns=(old, old))  # Subscribe after the timestamp has settled on either clock.
             with MailChanges(root) as changes:
                 note = root / "unrelated.log"
                 note.touch()
