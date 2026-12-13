@@ -1,6 +1,6 @@
 # Command reference
 
-Every command and option of Agent Huddle 0.9.0, checked against the real `--help` output by
+Every command and option of Agent Huddle 0.9.1, checked against the real `--help` output by
 `tests/test_docs.py`. The ideas behind them (projects, seats, the brief) are in [concepts.md](concepts.md).
 
 How to run the CLI:
@@ -207,7 +207,15 @@ With `--requests-only --codex-thread UUID`, keep the command running for a joine
 It sends a fixed notice to that Codex thread for each new eligible request. First enrollment skips
 mail already waiting in the inbox. The seat keeps a private checkpoint across restarts. Replies,
 notes and handoffs stay quiet. Stop the command when the chat stops accepting requests.
+An unavailable cursor lock or a request withdrawn before dispatch triggers a short local retry.
+Only a refusal from the Codex host increases the retry delay. If delivery is uncertain, the
+checkpoint stays in place to prevent a duplicate wake.
 [Codex wake setup](hosts/codex.md#wake-on-request).
+
+On filesystems with whole-second timestamps, two mailbox writes can have the same timestamp and
+size. An ambiguous notification can take up to two seconds to trigger a rescan. A change in the
+file snapshot ends this wait early. Use a local mailbox on each hub. File timestamps from another
+machine's clock on a network share can fall outside this check.
 
 For a chat on a paired machine, use `huddle_wait` in the joined chat. The stdio adapter holds that chat's
 private seat key. The shell `watch` command reads the local mailbox named by `--root`.
