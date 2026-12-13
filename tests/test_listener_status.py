@@ -6,7 +6,7 @@ The OS frees the lock however a listener ends, so a crashed listener never reads
 """
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -325,6 +325,23 @@ class ListenerStatusTests(SeatCase):
         proc.terminate()
         proc.wait(timeout=5)
         self.assertEqual(self.status(), "unarmed")
+
+    def test_channels_status_does_not_need_a_sql_parameter_per_seat(self):
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("CREATE TABLE remote_seats(project TEXT, identity TEXT, session TEXT)")
+            db.execute("INSERT INTO remote_seats VALUES('demo', 'bob-dev', 'bob-s')")
+        lookup = wake.remote_held_seats
+
+        def limited(db, *args):
+            # Simulate a roster larger than SQLite's variable limit without thousands of files.
+            if hasattr(db, "setlimit"):
+                db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 2)
+            return lookup(db, *args)
+
+        with mock.patch.object(wake, "remote_held_seats", limited):
+            rows = self.run_cli("channels", "--project", "demo")
+        self.assertEqual({row["identity"]: row["listener"] for row in rows},
+                         {"alice-dev": "unarmed", "bob-dev": "unknown"})
 
     def test_channels_and_send_report_local_listener_status_and_unknown_on_probe_failure(self):
         rows = self.run_cli("channels", "--project", "demo", "--channel", "dev")

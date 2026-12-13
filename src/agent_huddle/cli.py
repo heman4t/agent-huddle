@@ -1083,14 +1083,19 @@ def main() -> int:
         elif args.command == "channels":
             from . import wake
             skipped = []
-            rows = mailbox.channels(args.project, args.agent, args.channel, skipped=skipped)
+            # Read occupancy and remote ownership from one snapshot, then release it before probing locks.
+            mailbox.db.execute("BEGIN")
+            try:
+                rows = mailbox.channels(args.project, args.agent, args.channel, skipped=skipped)
+                try:
+                    remote_held = wake.remote_held_seats(mailbox.db, args.project)
+                except sqlite3.Error:
+                    remote_held = None
+            finally:
+                mailbox.db.rollback()
             for name in skipped:
                 print(json.dumps({"warning": f"skipped channel {name}: a seat collides with a configured base agent"}),
                       file=sys.stderr)
-            try:
-                remote_held = wake.remote_held_seats(mailbox.db, args.project, [row["identity"] for row in rows])
-            except sqlite3.Error:
-                remote_held = None
             for row in rows:
                 if remote_held is None or row["identity"] in remote_held:
                     row["listener"] = "unknown"
