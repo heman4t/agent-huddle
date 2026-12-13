@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0 (2026-12-13)
+
+- `huddle_join` and `huddle_info` report when a request listener is starting, listening, retrying,
+  unavailable or inactive. A local listener reports `listening` only after it holds its listener lease.
+- Keep a rejoined chat listening through brief configuration read failures. Stop listening when the
+  chat loses its seat. Unrelated mail no longer interrupts the delay between Codex delivery retries.
+- Generated one-shot request watches use `--stop-with-parent` to stop when their starter exits where
+  supported. See [watch](docs/commands.md#agent-huddle-watch) for platform limits.
+- Let the next listener retry a wake when the output pipe or socket closed before delivery. If a
+  notice may have reached the chat, report `delivery uncertain` and suppress a duplicate wake.
+- Sender help explains how to wake a peer for new work. Send a fresh `request` without `reply_to`.
+  Link the answer to the request to keep replies quiet.
+
 ## 0.8.0 (2026-12-05)
 
 - Enable request-triggered turns in an open Codex or Claude Code chat with

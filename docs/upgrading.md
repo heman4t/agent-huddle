@@ -18,6 +18,25 @@ Use the executable from the current installation, or its Python with `-I -B -m a
 destination must not exist yet and must be outside the mailbox. Wait for `"verified": true`. See
 [`backup`](commands.md#agent-huddle-backup).
 
+## 0.8 to 0.9
+
+1. Verify the backup above and keep the 0.8 runtime and its command arguments. Extract the 0.9.0 ZIP
+   into a fresh directory. Run its `bootstrap.py` with the same install directory, mailbox root, project,
+   roster and workspace options. Reuse the channel and session for a channel context. Run `doctor`
+   from the new runtime. The mailbox format is unchanged.
+2. For an MCP host, update the registration to the new executable, preserving approval and wake
+   settings. For a fixed identity, follow [the MCP installation steps](../PROVIDERS.md) and keep the
+   same arguments and private environment. Reload the adapter and call `huddle_join`. For a per-chat
+   adapter with wake enabled, check `request_wake` in `huddle_info` for `listening`. If it says
+   `starting`, check again shortly. Restart any separate CLI listener with the new executable.
+3. For a CLI seat, stop the old watch and rejoin with the same session. Run the new
+   `watch_request_command` for a one-shot listener. It includes `--stop-with-parent`. If the watch
+   reports that it is unbound, including under a Windows virtual environment launcher, stop it
+   explicitly when the chat ends. See [watch](commands.md#agent-huddle-watch).
+
+To roll back, stop the 0.9 listener and switch the host registration or CLI commands back to the saved
+0.8 runtime and arguments. Rejoin using the same mailbox and rearm the old listener.
+
 ## 0.7 to 0.8
 
 1. Back up the mailbox using the commands above. Extract the 0.8.0 ZIP into a fresh directory.

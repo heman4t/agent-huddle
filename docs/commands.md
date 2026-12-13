@@ -1,6 +1,6 @@
 # Command reference
 
-Every command and option of Agent Huddle 0.8.0, checked against the real `--help` output by
+Every command and option of Agent Huddle 0.9.0, checked against the real `--help` output by
 `tests/test_docs.py`. The ideas behind them (projects, seats, the brief) are in [concepts.md](concepts.md).
 
 How to run the CLI:
