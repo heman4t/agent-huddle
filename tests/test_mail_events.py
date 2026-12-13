@@ -60,6 +60,26 @@ class MailChangesTests(unittest.TestCase):
                 worker.join(2)
             self.assertFalse(worker.is_alive(), "stop did not interrupt the retry delay")
 
+    def test_a_commit_in_the_same_timestamp_tick_as_the_last_scan_still_wakes(self):
+        # Windows NTFS stamps writes on a ~15.6 ms tick and Linux before 6.13 on a 4-10 ms one. Two small
+        # rollback-journal commits there can leave the database with the same size and the same mtime.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "mailbox.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE requests (message TEXT)")
+                db.execute("INSERT INTO requests VALUES ('scanned')")
+                db.commit()
+                tick = time.time_ns() // 100 * 100  # NTFS keeps 100 ns units
+                os.utime(path, ns=(tick, tick))  # the last scanned write, stamped this tick
+                with MailChanges(root) as changes:
+                    size = path.stat().st_size
+                    db.execute("INSERT INTO requests VALUES ('new')")
+                    db.commit()
+                    os.utime(path, ns=(tick, tick))  # the next commit, in the same tick
+                    self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (size, tick))
+                    self.assertTrue(changes.wait(1), "a same-tick commit left the receiver asleep")
+
     def test_directory_noise_and_empty_wal_sidecars_do_not_wake_receiver(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -67,6 +87,7 @@ class MailChangesTests(unittest.TestCase):
             with closing(sqlite3.connect(path)) as db:
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute("CREATE TABLE requests (id INTEGER)")
+            time.sleep(2 * MailChanges.TICK)  # a snapshot taken in the last write's tick wakes on any hint
             with MailChanges(root) as changes:
                 note = root / "unrelated.log"
                 note.touch()

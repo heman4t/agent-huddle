@@ -6,6 +6,8 @@
   unavailable or inactive. A local listener reports `listening` only after it holds its listener lease.
 - Keep a rejoined chat listening through brief configuration read failures. Stop listening when the
   chat loses its seat. Unrelated mail no longer interrupts the delay between Codex delivery retries.
+- Recheck the inbox when two rapid mailbox writes share a file timestamp and size. A request could
+  previously wait for an unrelated write before waking its recipient.
 - Generated one-shot request watches use `--stop-with-parent` to stop when their starter exits where
   supported. See [watch](docs/commands.md#agent-huddle-watch) for platform limits.
 - Let the next listener retry a wake when the output pipe or socket closed before delivery. If a

@@ -20,6 +20,10 @@ import time
 class MailChanges(ExitStack):
     """One receiver. stop() may interrupt wait() from another thread. Close after wait exits."""
 
+    # Longest file timestamp tick expected: Windows NTFS ~15.6 ms, Linux before 6.13 4-10 ms. A commit in the
+    # same tick as the last one scanned, with the file's size unchanged, leaves an identical snapshot.
+    TICK = 0.05
+
     def __init__(self, root: Path):
         super().__init__()
         self._root = Path(root)
@@ -49,7 +53,7 @@ class MailChanges(ExitStack):
                     self._inotify(self._root, read)
                 else:
                     raise OSError("this system does not support mailbox change notifications")
-            self._last_files = self._files()
+            self._take(self._files())
         except BaseException:
             self.close()
             raise
@@ -69,6 +73,13 @@ class MailChanges(ExitStack):
                 files.append((name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
         return files
 
+    def _take(self, files) -> None:
+        # Like git's racy-clean rule: a snapshot taken within a tick of a file's last write cannot vouch that
+        # no later write landed in that tick, so the next hint wakes even if the snapshot looks the same.
+        now = time.time_ns()
+        self._last_files = files
+        self._settled = all(abs(now - entry[-1]) >= self.TICK * 1e9 for entry in files)
+
     def stop(self) -> None:
         """Interrupt this receiver, including subsequent waits."""
         self._stop()
@@ -82,8 +93,8 @@ class MailChanges(ExitStack):
         deadline = None if timeout is None else time.monotonic() + timeout
         while self._wait(None if deadline is None else max(0, deadline - time.monotonic())):
             files = self._files()
-            if files != self._last_files:
-                self._last_files = files
+            if files != self._last_files or not self._settled:
+                self._take(files)
                 return True
             if deadline is not None and time.monotonic() >= deadline:
                 break
