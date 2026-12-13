@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -351,6 +352,17 @@ class ListenerStatusTests(SeatCase):
         self.assertEqual({row["identity"]: row["listener"] for row in unknown_rows},
                          {"alice-dev": "unknown", "bob-dev": "unknown"})
         self.assertEqual(unknown_send["recipient_listener"], "unknown")
+
+        with mock.patch.object(wake, "remote_held_seats", side_effect=sqlite3.OperationalError("busy")):
+            err_rows = self.run_cli("channels", "--project", "demo", "--channel", "dev")
+            err_send = self.run_cli("send", "--project", "demo", "--sender", "alice-dev", "--session", "alice-s",
+                                    "--recipient", "bob-dev", "--id", "remote-check-err", "--kind", "note",
+                                    "--body", "hi")
+        self.assertEqual({row["identity"]: row["listener"] for row in err_rows},
+                         {"alice-dev": "unknown", "bob-dev": "unknown"})
+        self.assertEqual((err_send["state"], err_send["recipient_listener"]), ("queued", "unknown"))
+        stored = self.run_cli("show", "--project", "demo", "--agent", "bob-dev", "--id", "remote-check-err")
+        self.assertEqual(stored["message_id"], "remote-check-err")
 
         proc.kill()
         proc.wait(timeout=5)

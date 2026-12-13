@@ -407,6 +407,18 @@ class TransportTests(unittest.TestCase):
         self.call(author, "huddle_join")
         self.assertEqual(self.call(reviewer, "huddle_send", message)["recipient_seat"], "held")
         self.assertEqual(self.call(reviewer, "huddle_send", {**message, "message_id": "two"})["recipient_seat"], "held")
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS remote_seats (
+                project TEXT NOT NULL, identity TEXT NOT NULL, machine_id TEXT NOT NULL, session TEXT NOT NULL,
+                renewed_at REAL NOT NULL, role TEXT NOT NULL, PRIMARY KEY(project,identity))""")
+            db.execute("INSERT INTO remote_seats VALUES(?,?,?,?,?,?)",
+                       ("proj", "author-work", "m-peer", "author-chat", 1.0, "author"))
+        remote_sent = self.call(reviewer, "huddle_send", {**message, "message_id": "three"})
+        self.assertEqual((remote_sent["recipient_seat"], remote_sent["recipient_listener"]), ("held", "unknown"))
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE seats SET session=? WHERE project='proj' AND identity='author-work'", ("local-reclaim",))
+        reclaimed = self.call(reviewer, "huddle_send", {**message, "message_id": "four"})
+        self.assertEqual((reclaimed["recipient_seat"], reclaimed["recipient_listener"]), ("held", "unarmed"))
 
     def test_a_peer_body_reaches_the_model_only_json_encoded_in_huddle_read(self):
         from agent_huddle.mcp_server import build

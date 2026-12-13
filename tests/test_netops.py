@@ -300,3 +300,90 @@ class NetworkOperationTests(unittest.TestCase):
         while not condition() and time.monotonic() < until:
             time.sleep(0.005)
         self.assertTrue(condition())
+
+    def test_local_channels_and_sends_report_unknown_for_paired_target_until_local_reclaim(self):
+        import io
+        import os
+        import sys
+        from contextlib import redirect_stderr, redirect_stdout
+        from agent_huddle import cli, wake
+        from agent_huddle.adapter import Adapter
+
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        top = Path(scratch.name).resolve()
+        cfg = top / "cfg"
+        cfg.mkdir(mode=0o700)
+        env = {**os.environ, "HOME": str(top), "USERPROFILE": str(top),
+               "XDG_CONFIG_HOME": str(cfg), "LOCALAPPDATA": str(cfg)}
+
+        def run_cli(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.dict(os.environ, env, clear=False), \
+                    patch.object(sys, "argv", ["agent-huddle", "--root", str(self.root), *args]), \
+                    redirect_stdout(out), redirect_stderr(err):
+                code = cli.entrypoint()
+            self.assertEqual(code, 0, f"args={args} stdout={out.getvalue()!r} stderr={err.getvalue()!r}")
+            return json.loads(out.getvalue())
+
+        self.join(self.reader, "reader")
+        roster_seats = {r["identity"]: r for r in self.post(self.reader, "roster", {"limit": 20, "offset": 0}, keyed=False)["seats"]}
+        self.assertTrue(roster_seats["reader-work"]["held_by_you"])
+
+        run_cli("join", "--project", "demo", "--agent", "operator", "--channel", "work", "--session", "op-local")
+        rows = run_cli("channels", "--project", "demo", "--channel", "work")
+        by_id = {row["identity"]: row for row in rows}
+        self.assertEqual(by_id["reader-work"]["listener"], "unknown")
+        self.assertEqual(by_id["operator-work"]["listener"], "unarmed")
+        for secret in (self.reader["machine_id"], self.key, "op-local"):
+            self.assertNotIn(secret, json.dumps(rows))
+
+        sent = run_cli("send", "--project", "demo", "--sender", "operator-work", "--session", "op-local",
+                       "--recipient", "reader-work", "--id", "local-to-paired", "--kind", "note", "--body", "hi")
+        self.assertEqual((sent["recipient_seat"], sent["recipient_listener"]), ("held", "unknown"))
+
+        # Local per-chat adapter send to paired remote target also reports unknown.
+        hub = self.root / "hub"
+        hub.mkdir(mode=0o700, exist_ok=True)
+        for name in ("cert.pem", "key.pem"):
+            dst = hub / name
+            dst.write_bytes((self.root / name).read_bytes())
+            dst.chmod(0o600)
+        workspace = top / "ws"
+        workspace.mkdir(mode=0o700)
+        run_cli("team-bind", "--workspace", str(workspace), "--project", "demo", "--default-channel", "work")
+        run_cli("leave", "--project", "demo", "--agent", "operator", "--channel", "work", "--session", "op-local")
+        adapter = Adapter("operator", workspace=str(workspace), environ=env)
+        self.addCleanup(adapter.close)
+        meta = {"thread_id": "op-thread-1"}
+        adapter.join({"channel": "work"}, meta)
+        adapter_sent = adapter.send({"recipient_role": "reader", "message_id": "adp-to-paired",
+                                     "body": "hi", "kind": "note"}, meta)
+        self.assertEqual((adapter_sent["recipient_seat"], adapter_sent["recipient_listener"]), ("held", "unknown"))
+
+        # Status probe errors must never fail a committed send.
+        with patch.object(wake, "remote_held_seats", side_effect=sqlite3.OperationalError("busy")):
+            err_sent = adapter.send({"recipient_role": "reader", "message_id": "probe-fail-adp",
+                                     "body": "hi", "kind": "note"}, meta)
+        self.assertEqual((err_sent["state"], err_sent["recipient_listener"]), ("queued", "unknown"))
+
+        # Local reclaim: even if a stale remote_seats row remains with the old remote session,
+        # once seats.session belongs to a local holder, local listener status applies again.
+        with closing(sqlite3.connect(self.root / "mailbox.sqlite3")) as db, db:
+            db.execute("UPDATE seats SET session=? WHERE project='demo' AND identity='reader-work'",
+                       ("reader-local-session",))
+        rows_after = run_cli("channels", "--project", "demo", "--channel", "work")
+        self.assertEqual({r["identity"]: r["listener"] for r in rows_after}["reader-work"], "unarmed")
+        reclaimed_sent = adapter.send({"recipient_role": "reader", "message_id": "after-reclaim",
+                                       "body": "hi", "kind": "note"}, meta)
+        self.assertEqual((reclaimed_sent["recipient_seat"], reclaimed_sent["recipient_listener"]),
+                         ("held", "unarmed"))
+
+        # Holding a local listener lease on the reclaimed seat reports armed.
+        with wake.WakeCursor.for_seat(self.root, "demo", "reader-work", environ=env).armed():
+            armed_rows = run_cli("channels", "--project", "demo", "--channel", "work")
+            self.assertEqual({r["identity"]: r["listener"] for r in armed_rows}["reader-work"], "armed")
+            armed_sent = adapter.send({"recipient_role": "reader", "message_id": "after-reclaim-armed",
+                                       "body": "hi", "kind": "note"}, meta)
+            self.assertEqual((armed_sent["recipient_seat"], armed_sent["recipient_listener"]),
+                             ("held", "armed"))

@@ -186,6 +186,7 @@ def build(env):
             To wake a listening peer for new work, set kind=request and omit reply_to. Answer a request
             with reply_to and complete=true to complete it in the same write. A note asks nothing.
             A handoff (the default) tracks acknowledgements quietly."""
+            from . import wake
             with _mail(bound, read_only=False) as box:
                 seats = channel_seats(roster(box.routes, bound.project), bound.channel)
                 if recipient_role not in seats:
@@ -193,8 +194,8 @@ def build(env):
                 message, holding = box.send(argparse.Namespace(project=bound.project, sender=bound.identity,
                     recipient=seats[recipient_role], id=message_id, body=body, reply_to=reply_to,
                     ttl=ttl, session=bound.session, complete=complete, kind=kind))
-            from . import wake
-            listener = wake.listener_status(bound.root, bound.project, message.recipient, environ=env)
+                listener = wake.seat_listener_status(box.db, bound.root, bound.project, message.recipient,
+                                                     environ=env)
             return {"message_id": message.message_id, "state": message.state, "kind": message.kind,
                     "recipient": message.recipient, "recipient_seat": holding, "recipient_listener": listener}
 

@@ -1075,7 +1075,8 @@ def main() -> int:
             if args.id is None:  # An explicit empty --id is a validation error, not a fresh id.
                 args.id = str(uuid.uuid4())
             message, seat = mailbox.send(args)
-            listener = wake.listener_status(args.root, args.project, message.recipient, environ=os.environ)
+            listener = wake.seat_listener_status(mailbox.db, args.root, args.project, message.recipient,
+                                                 environ=os.environ)
             emit({**message.payload(), "recipient_seat": seat, "recipient_listener": listener})
         elif args.command in ("join", "leave"):
             emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
@@ -1086,8 +1087,16 @@ def main() -> int:
             for name in skipped:
                 print(json.dumps({"warning": f"skipped channel {name}: a seat collides with a configured base agent"}),
                       file=sys.stderr)
+            try:
+                remote_held = wake.remote_held_seats(mailbox.db, args.project, [row["identity"] for row in rows])
+            except sqlite3.Error:
+                remote_held = None
             for row in rows:
-                row["listener"] = wake.listener_status(args.root, args.project, row["identity"], environ=os.environ)
+                if remote_held is None or row["identity"] in remote_held:
+                    row["listener"] = "unknown"
+                else:
+                    row["listener"] = wake.listener_status(args.root, args.project, row["identity"],
+                                                           environ=os.environ)
             emit(rows)
         elif args.command == "inbox":
             emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])

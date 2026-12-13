@@ -826,7 +826,8 @@ class Adapter:
                 project=seat.project, sender=seat.identity, recipient=seats[given["recipient_role"]],
                 id=given["message_id"], body=given["body"], reply_to=given["reply_to"], ttl=given["ttl"],
                 session=seat.session, complete=given["complete"], kind=given["kind"]))
-        listener = wake.listener_status(seat.root, seat.project, message.recipient, environ=self._environ)
+            listener = wake.seat_listener_status(box.db, seat.root, seat.project, message.recipient,
+                                                 environ=self._environ)
         return {"message_id": message.message_id, "state": message.state, "kind": message.kind,
                 "recipient": message.recipient, "recipient_seat": holding, "recipient_listener": listener}
 
