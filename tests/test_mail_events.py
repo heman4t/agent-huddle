@@ -113,6 +113,100 @@ class MailChangesTests(unittest.TestCase):
                     self.assertEqual(self.commit(db, path, "second", stamp=first[1]), first)
                     self.assertTrue(changes.wait(2), "a same-tick commit after a wake left the receiver asleep")
 
+    # HFS+, FAT and ext3 stamp whole seconds, so their snapshots stay ambiguous for COARSE_TICK. These tests stamp
+    # the database at the current whole second and set COARSE_TICK so the snapshot settles settles_in from now.
+    def settles_in(self, second, seconds):
+        return patch.object(MailChanges, "COARSE_TICK", (time.time_ns() - second) / 1e9 + seconds)
+
+    def whole_second_wal(self, root):
+        path = root / "mailbox.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE requests (message TEXT)")
+            db.execute("INSERT INTO requests VALUES ('old')")
+            db.commit()
+        second = time.time_ns() // 10**9 * 10**9
+        os.utime(path, ns=(second, second))
+        return path, second
+
+    def scan(self, path):
+        # A new connection makes and removes its own empty WAL sidecars: hints that leave the snapshot as it was.
+        with closing(sqlite3.connect(path)) as reader:
+            reader.execute("BEGIN IMMEDIATE")
+            rows = reader.execute("SELECT * FROM requests").fetchall()
+            reader.execute("COMMIT")
+        return rows
+
+    def test_a_same_second_commit_on_a_whole_second_filesystem_still_wakes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(MailChanges, "TICK", 1e-9):
+            root = Path(tmp)
+            path = root / "mailbox.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE requests (message TEXT)")
+                second = time.time_ns() // 10**9 * 10**9
+                scanned = self.commit(db, path, "scanned", stamp=second)
+                with self.settles_in(second, 0.3), MailChanges(root) as changes:
+                    self.assertEqual(self.commit(db, path, "new", stamp=second), scanned)
+                    self.assertTrue(changes.wait(3), "a same-second commit left the receiver asleep")
+
+    def test_whole_second_stamps_cost_one_rescan_however_often_a_reader_hints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, second = self.whole_second_wal(Path(tmp))
+            with self.settles_in(second, 0.5), MailChanges(Path(tmp)) as changes:
+                self.scan(path)
+                scans = 0
+                while changes.wait(1):
+                    scans += 1
+                    self.scan(path)
+                    self.assertLessEqual(scans, 2, "a reader's own sidecar hints kept it rescanning")
+                self.assertGreaterEqual(scans, 1, "an ambiguous whole-second snapshot was never rescanned")
+
+    def test_a_change_ends_a_whole_second_wait_at_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, second = self.whole_second_wal(Path(tmp))
+
+            def send():
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute("INSERT INTO requests VALUES ('new')")
+                    db.commit()
+
+            with self.settles_in(second, 30), MailChanges(Path(tmp)) as changes:
+                self.scan(path)
+                sender = threading.Timer(0.2, send)
+                started = time.monotonic()
+                sender.start()
+                try:
+                    while len(self.scan(path)) < 2:
+                        self.assertTrue(changes.wait(10))
+                finally:
+                    sender.join(5)
+                self.assertLess(time.monotonic() - started, 5, "a new commit waited for the snapshot to settle")
+
+    def test_a_whole_second_wait_ends_at_the_callers_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, second = self.whole_second_wal(Path(tmp))
+            with self.settles_in(second, 30), MailChanges(Path(tmp)) as changes:
+                self.scan(path)
+                started = time.monotonic()
+                self.assertTrue(changes.wait(0.3), "an ambiguous snapshot needs one rescan before the caller gives up")
+                self.assertLess(time.monotonic() - started, 5)
+
+    def test_stop_ends_a_whole_second_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, second = self.whole_second_wal(Path(tmp))
+            with self.settles_in(second, 30), MailChanges(Path(tmp)) as changes:
+                self.scan(path)
+                result = []
+                waiter = threading.Thread(target=lambda: result.append(changes.wait(20)), daemon=True)
+                waiter.start()
+                try:
+                    waiter.join(0.2)
+                    self.assertTrue(waiter.is_alive(), "the ambiguous snapshot was rescanned before it settled")
+                finally:
+                    changes.stop()
+                    waiter.join(5)
+                self.assertEqual(result, [False])
+
     def test_a_wal_readers_own_sidecars_cost_one_extra_scan_per_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
