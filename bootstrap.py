@@ -893,7 +893,7 @@ def setup(args):
             "channels": prefix + ["channels", "--project", args.project, "--agent", args.agent],
         }
         if args.channel is not None:
-            commands["watch_request"] = prefix + ["watch", *route, *sid, "--requests-only", "--once"]
+            commands["watch_request"] = prefix + ["watch", *route, *sid, "--requests-only", "--once", "--stop-with-parent"]
             for action in ("join", "leave"):
                 commands[action] = prefix + [action, "--project", args.project, "--agent", args.agent,
                                               "--channel", args.channel, *sid]

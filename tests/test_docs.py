@@ -175,7 +175,7 @@ class DocumentTests(unittest.TestCase):
         (command,) = re.findall(r"(?m)^agent-huddle (--root ROOT watch .+)$", guide)
         args = parser().parse_args(shlex.split(command))
         self.assertEqual((args.project, args.agent, args.session), ("PROJECT", "FULL-SEAT", "OWN_JOIN_LABEL"))
-        self.assertTrue(args.once and args.requests_only)
+        self.assertTrue(args.once and args.requests_only and args.stop_with_parent)
         self.assertIsNone(args.seconds)
 
     def test_the_brief_concepts_shows_is_the_shipped_example(self):

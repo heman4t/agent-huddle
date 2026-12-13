@@ -40,6 +40,9 @@ class MailChanges(ExitStack):
                         pass
 
                 self._stop = stop
+                stop_only = select.poll()
+                stop_only.register(read, select.POLLIN)
+                self._wait_stop = stop_only.poll
                 if hasattr(select, "kqueue"):
                     self._kqueue(self._root, read)
                 elif sys.platform.startswith("linux"):
@@ -69,6 +72,10 @@ class MailChanges(ExitStack):
     def stop(self) -> None:
         """Interrupt this receiver, including subsequent waits."""
         self._stop()
+
+    def wait_stop(self, timeout: float) -> None:
+        """Wait out a retry delay unless stopped, leaving pending mail for the next scan."""
+        self._wait_stop(math.ceil(timeout * 1000))
 
     def wait(self, timeout: float | None = None) -> bool:
         """True on a mailbox file change; False on timeout or stop. Quiescence blocks in the kernel."""
@@ -195,6 +202,7 @@ class MailChanges(ExitStack):
             raise ctypes.WinError(ctypes.get_last_error())
         self.callback(CloseHandle, stop_event)
         self._stop = lambda: set_event(stop_event)
+        self._wait_stop = lambda millis: WaitForMultipleObjects([stop_event], False, millis)
 
         def wait(timeout=None):
             millis = 0xFFFFFFFF if timeout is None else min(math.ceil(timeout * 1000), 0xFFFFFFFE)

@@ -45,6 +45,21 @@ class MailChangesTests(unittest.TestCase):
             self.assertEqual(result, [False])
             self.assertFalse(changes.wait(1))
 
+    def test_retry_delay_leaves_mail_pending_and_stop_interrupts_it(self):
+        with tempfile.TemporaryDirectory() as tmp, MailChanges(Path(tmp)) as changes:
+            (Path(tmp) / "mailbox.sqlite3").write_bytes(b"new mail")
+            changes.wait_stop(0.05)
+            self.assertTrue(changes.wait(1), "retry delay consumed the mail event")
+            worker = threading.Thread(target=changes.wait_stop, args=(5,), daemon=True)
+            worker.start()
+            try:
+                worker.join(0.05)
+                self.assertTrue(worker.is_alive())
+            finally:
+                changes.stop()
+                worker.join(2)
+            self.assertFalse(worker.is_alive(), "stop did not interrupt the retry delay")
+
     def test_directory_noise_and_empty_wal_sidecars_do_not_wake_receiver(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

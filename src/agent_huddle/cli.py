@@ -10,15 +10,17 @@ import re
 import select
 import signal
 import sqlite3
+import stat
 import sys
 import threading
 import time
 import uuid
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
+from . import parent_exit  # first: it reads the pid of the process that started this one
 from .channels import (FINISHED, FINISHED_SQL, MAX_NESTING, ChannelStore, ProtocolError, channel_seats, nesting,
                        parse_seat, prompt, roster)
 from .diagnostics import _schema
@@ -43,6 +45,11 @@ KINDS = ("note", "request", "handoff")
 DEFAULT_KIND = "handoff"
 # Why a request is not completed by an acknowledgement alone, and how to answer it, in each interface's words.
 REQUEST_HINT = "message {id} is a request: answer it with {reply}, or {fail}"
+
+
+class ConfigurationUnreadable(ProtocolError):
+    """config.json could not be parsed or validated. A reader can meet a file that is being saved in place, so a
+    listener retries this instead of treating it as a roster edit."""
 
 
 class UnansweredRequest(ProtocolError):
@@ -482,19 +489,36 @@ def json_line(value, *, readable: bool) -> str:
     return RAW_BREAKS.sub(lambda match: f"\\u{ord(match.group()):04x}", json.dumps(value, ensure_ascii=not readable))
 
 
-def emit(value) -> None:
+def _output_line(value) -> str:
     # Output follows committed writes, so it must not fail on encoding: readable
     # UTF-8 only on a UTF-8 stream, lossless JSON escapes everywhere else.
     try:
         readable = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name == "utf-8"
     except LookupError:
         readable = False
-    print(json_line(value, readable=readable), flush=True)
+    return json_line(value, readable=readable)
+
+
+def emit(value) -> None:
+    print(_output_line(value), flush=True)
+
+
+def _write_notice_pipe(fd: int, data: bytes) -> None:
+    # A buffered pipe can first report a missing reader at flush, then retry at shutdown (exit 120).
+    # Write directly so a refusal before the final newline leaves the request for a new listener.
+    while data:
+        count = os.write(fd, data)
+        if not count:
+            raise BrokenPipeError("the notice pipe stopped accepting output")
+        data = data[count:]
 
 
 def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     thread = getattr(args, "codex_thread", None)
     session = args.session
+    bound = getattr(args, "stop_with_parent", False)
+    if bound and (thread is not None or not args.once):
+        raise ProtocolError("--stop-with-parent requires --requests-only --once")
     if thread is None and not args.once:
         raise ProtocolError("--requests-only requires --once or --codex-thread")
     if thread is not None:
@@ -508,11 +532,13 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
             raise ProtocolError("--codex-thread requires a canonical lowercase thread UUID")
         if not session or parse_seat(roster(mailbox.routes, args.project), args.agent)[1] is None:
             raise ProtocolError("--codex-thread requires a held channel seat and its explicit --session")
-        mailbox.require_session(args.project, args.agent, session)
+    # Before the listener lease: a watch for a seat it does not hold must never read as armed.
+    mailbox.require_session(args.project, args.agent, session)
     if args.seconds is not None:
         positive_bound(args.seconds, 1500, "seconds")
     deadline = None if args.seconds is None else time.monotonic() + args.seconds
     from .mail_events import MailChanges
+    from .leases import ListenerLeaseCancelled
     from .wake import WakeCursor, next_request
     cursor = WakeCursor.for_seat(mailbox.root, args.project, args.agent, environ=os.environ)
 
@@ -520,9 +546,11 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     previous = None
     since = None
     admission_error = None
+    owner_alive = None  # with --stop-with-parent: whether the starter is still running, checked at once
 
     def listening():
-        return not stopped.is_set() and (thread is None or deadline is None or time.monotonic() < deadline)
+        return (not stopped.is_set() and not terminated and (owner_alive is None or owner_alive())
+                and (thread is None or deadline is None or time.monotonic() < deadline))
 
     def eligible(after):
         mailbox.require_session(args.project, args.agent, session)
@@ -531,39 +559,95 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
     def select_request(after):
         nonlocal previous
         previous = after
+        # Checked after the read: never reserve a request for a starter that is gone or a wait that has ended,
+        # whether it went before the read or during it.
         with mailbox.transaction():
-            return eligible(after)
+            found = eligible(after)
+        return found if listening() else None
 
     def notify(message_id):
         nonlocal admission_error
+        may_have_written = False
         # The cursor fsync can overlap a leave, withdrawal, or acknowledgement.
         # Serialize the one fixed output line with the seat's final eligibility check.
         try:
             with mailbox.transaction():
-                if not listening() or eligible(previous) != message_id:
+                # Checked after the re-read as well: a starter that exits during it gets no notice, and the
+                # refusal restores the cursor for the next listener.
+                if eligible(previous) != message_id or not listening():
                     return False
                 if thread is None:
-                    emit({"project": args.project, "recipient": args.agent, "kind": "request",
-                          "notice": f"agent-huddle: new request for {args.agent}; check inbox"})
+                    line = _output_line({"project": args.project, "recipient": args.agent, "kind": "request",
+                                         "notice": f"agent-huddle: new request for {args.agent}; check inbox"})
+                    out = sys.stdout
+                    # Some desktop hosts use a socket pair for the child's stdout pipe.
+                    mode = os.fstat(out.fileno()).st_mode if out is sys.__stdout__ else 0
+                    if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+                        _write_notice_pipe(out.fileno(), (line + os.linesep).encode(out.encoding or "utf-8"))
+                        may_have_written = True
+                    else:
+                        # A forwarding stream can send the line and then fail inside write() itself.
+                        may_have_written = True
+                        try:
+                            out.write(line + "\n")
+                        except BrokenPipeError:
+                            may_have_written = False
+                            raise
+                        out.flush()
                     return True
-        except (ProtocolError, sqlite3.Error) as error:
+        except (ProtocolError, sqlite3.Error, OSError) as error:
+            if may_have_written:  # Includes a failure ending the read transaction after dispatch.
+                raise TimeoutError("the notice may have been written") from error
             admission_error = error
-            return False  # Restore the prior cursor before reporting an admission failure.
+            return False  # A known refusal: restore the prior cursor before reporting an admission failure.
         from . import codex_wake
         return listening() and codex_wake.notify(os.environ.get("AGENT_HUDDLE_CODEX_SOCKET"), thread)
 
     previous_sigterm = None
     seen = False
     delay = 1
-    with MailChanges(mailbox.root) as changes, (cursor.codex_listener() if thread else nullcontext()):
-        if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
-            previous_sigterm = signal.getsignal(signal.SIGTERM)
+    changes = None
+    terminated = []  # set only by the SIGTERM handler
+    stopping = threading.Lock()  # _stop never touches a MailChanges after it has closed
 
-            def _stop(*_a) -> None:
-                stopped.set()
+    def _stop() -> None:  # the starter's exit, from the follower thread, or a starter found gone on entry
+        with stopping:
+            stopped.set()
+            if changes is not None:
                 changes.stop()
 
-            signal.signal(signal.SIGTERM, _stop)
+    def _on_sigterm(*_a) -> None:
+        # Runs on the main thread between any two bytecodes, even inside a lock this thread holds (an Event's own,
+        # say) or inside itself, so it takes no lock: a plain flag, then MailChanges.stop(), a non-blocking pipe
+        # write or SetEvent that stays set. It is installed only while the mail watch is open.
+        terminated.append(True)
+        changes.stop()
+
+    def _forget_changes() -> None:
+        nonlocal changes
+        with stopping:
+            changes = None
+
+    with ExitStack() as held:
+        # A host-owned one-shot wait (--stop-with-parent) follows its starter before it takes anything, so a watch
+        # whose starter has gone never reads as armed; it ends when that process exits.
+        if bound:
+            owner_alive = held.enter_context(parent_exit.stop_when_parent_exits(_stop))
+            if not listening():
+                return 3
+        changes = held.enter_context(MailChanges(mailbox.root))
+        held.callback(_forget_changes)  # unwinds first: a late stop() then leaves the closed MailChanges alone
+        if thread:
+            held.enter_context(cursor.codex_listener())
+        if not listening():
+            return 3
+        try:  # the shared listener lease: wake.listener_status reads armed meanwhile; a stop ends the wait for it
+            held.enter_context(cursor.armed(cancel=stopped))
+        except ListenerLeaseCancelled:
+            return 3
+        if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _on_sigterm)
         try:
             if thread is not None:
                 with mailbox.transaction():
@@ -579,14 +663,15 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                         return 0
                     seen = True
                 remaining = None if deadline is None else deadline - time.monotonic()
-                if stopped.is_set() or (remaining is not None and remaining <= 0):
+                # Not only a stop: a starter seen gone with no exit event to call stop() must not leave a wait open.
+                if not listening() or (remaining is not None and remaining <= 0):
                     break
                 if delivered is True:
                     delay = 1
                     continue
                 if delivered is False and thread is not None:
-                    # A known pending request can retry. Mail noise must not accelerate failed provider calls.
-                    stopped.wait(delay if remaining is None else min(remaining, delay))
+                    # Only a stop can interrupt backoff. Mail activity cannot advance or postpone the retry.
+                    changes.wait_stop(delay if remaining is None else min(remaining, delay))
                     delay = min(60, delay * 2)
                     continue
                 delay = 1
@@ -609,6 +694,8 @@ def watch(mailbox: Mailbox, args: argparse.Namespace) -> int:
         raise ProtocolError("--codex-thread requires --requests-only")
     if getattr(args, "session", None) is not None:
         raise ProtocolError("--session on watch requires --requests-only")
+    if getattr(args, "stop_with_parent", False):
+        raise ProtocolError("--stop-with-parent requires --requests-only --once")
     seconds = 1200 if args.seconds is None else args.seconds
     positive_bound(seconds, 1500, "seconds")
     deadline = time.monotonic() + seconds
@@ -697,12 +784,17 @@ def load_configuration(root: Path) -> dict[str, frozenset[str]]:
     path = root / "config.json"
     data = path.read_bytes()
     if nesting(data) > MAX_NESTING:
-        raise ProtocolError("invalid config JSON: nested too deeply")
+        raise ConfigurationUnreadable("invalid config JSON: nested too deeply")
     try:
         value = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
-    except json.JSONDecodeError as error:
-        raise ProtocolError(f"invalid config JSON: {error}") from error
-    return configuration_routes(value)
+    except ProtocolError as error:  # a duplicate key, from unique_object; before ValueError, its base
+        raise ConfigurationUnreadable(str(error)) from error
+    except ValueError as error:  # the decoder: malformed JSON, not UTF-8, an integer past the digit limit
+        raise ConfigurationUnreadable(f"invalid config JSON: {error}") from error
+    try:
+        return configuration_routes(value)
+    except ProtocolError as error:
+        raise ConfigurationUnreadable(str(error)) from error
 
 
 def create_configuration(root: Path, project: str, agents: list[str]) -> None:
@@ -773,6 +865,8 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--codex-thread", metavar="UUID",
                              help="continuously wake this exact Codex chat for requests arriving after first enrollment")
             sub.add_argument("--session", help="holding session for a channel seat (with --requests-only)")
+            sub.add_argument("--stop-with-parent", action="store_true",
+                             help="with --requests-only --once: stop when the process that started this one exits")
         if name == "notices":
             sub.add_argument("--text", action="store_true", help="one plain line for a prompt hook; nothing without mail")
             sub.add_argument("--cooldown", type=float, metavar="SECONDS",
@@ -876,7 +970,8 @@ def main() -> int:
         result["command_prefix"] = prefix
         route = ["--project", result["project"], "--agent", result["identity"]]
         result["inbox_command"] = prefix + ["inbox", *route]
-        result["watch_request_command"] = prefix + ["watch", *route, "--session", session, "--requests-only", "--once"]
+        result["watch_request_command"] = prefix + ["watch", *route, "--session", session, "--requests-only", "--once",
+                                                  "--stop-with-parent"]
         emit(result)
         return 0
     if args.command == "team-bind":

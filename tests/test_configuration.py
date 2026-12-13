@@ -88,6 +88,22 @@ class ConfigurationTests(unittest.TestCase):
             self.cli("init", code=2)
             self.assertFalse((self.root / "mailbox.sqlite3").exists())
 
+    def test_every_unreadable_config_is_one_retryable_error(self):
+        # A listener retries ConfigurationUnreadable: a file saved in place can be read half-written or mid-typo.
+        from agent_huddle.cli import ConfigurationUnreadable, load_configuration
+        self.root.mkdir()
+        unreadable = {"truncated": b'{"version": 1, "proj', "duplicate key": b'{"version":1,"version":1,"projects":{}}',
+                      "not UTF-8": b"\xff\xfe{}", "nested too deeply": b"[" * 40 + b"]" * 40,
+                      "one agent": b'{"version": 1, "projects": {"demo": ["a"]}}',
+                      "an integer past the digit limit": b'{"version": ' + b"9" * 5200 + b', "projects": {}}'}
+        for name, content in unreadable.items():
+            with self.subTest(name):
+                (self.root / "config.json").write_bytes(content)
+                with self.assertRaises(ConfigurationUnreadable) as raised:
+                    load_configuration(self.root)
+                if name == "duplicate key":  # the message a CLI user sees is unchanged
+                    self.assertEqual(str(raised.exception), "duplicate config key: version")
+
     def test_deeply_nested_config_is_a_clean_error(self):
         self.root.mkdir()
         # Measured before json, whose own limit differs by version (3.14 parses 100000 levels): one reason everywhere.

@@ -491,7 +491,7 @@ argument array from its team-join receipt. A bootstrap channel context supplies 
 `commands.watch_request` for use after joining. The arguments have this form:
 
 ```sh
-agent-huddle --root ROOT watch --project PROJECT --agent FULL-SEAT --session OWN_JOIN_LABEL --requests-only --once
+agent-huddle --root ROOT watch --project PROJECT --agent FULL-SEAT --session OWN_JOIN_LABEL --requests-only --once --stop-with-parent
 ```
 
 Claude Code Desktop can run this as a native background Bash task. In a real idle trial it woke,

@@ -164,7 +164,7 @@ Withdrawing again is harmless, also once the body is retired. A withdrawn messag
 
 ```text
 agent-huddle --root ROOT watch --project P --agent SEAT [--seconds N] [--once]
-agent-huddle --root ROOT watch --project P --agent SEAT --session SESSION --requests-only --once [--seconds N]
+agent-huddle --root ROOT watch --project P --agent SEAT --session SESSION --requests-only --once [--seconds N] [--stop-with-parent]
 agent-huddle --root ROOT watch --project P --agent SEAT --session SESSION --requests-only --codex-thread UUID [--seconds N]
 ```
 
@@ -177,6 +177,28 @@ request for this seat. Omit `--seconds` for an indefinite wait, or specify a pos
 For a channel seat, supply the full seat name and its own CLI join label with `--session`. The command
 prints a single notice containing the project, recipient and kind and exits. The request ID and body stay
 in the mailbox. A later wait skips the request already announced. Read it with `inbox` and `show`.
+If the receiving end of the output pipe closes before the watch can write the notice, the watch exits 2
+and the next listener can pick up the request. If the notice may already have reached the reader, the watch
+reports `delivery uncertain` on stderr and exits 0. It keeps the request from waking the chat twice.
+Check the recipient's inbox and chat before retrying. Neither outcome acknowledges the request.
+
+While a `--requests-only` watch waits, it holds the seat's listener lease on this machine. Between a wake and
+the next `watch`, the seat has no listener for a moment. That is normal, not offline.
+With `--stop-with-parent`, the one-shot watch also stops, with exit 3, when the process that started it exits,
+and it checks that process before it takes a request. A host that ends a chat but not the chat's children
+then leaves no orphan listener holding the seat's lease or taking its wakes. The commands that `team-join`
+and the channel context generate for hosts include it. The watch reads its starter's process ID as soon as
+it loads, and it follows that process before it takes the lease. It stops at once, with a line on stderr,
+if that process has already exited. A line on stderr says the watch is waiting unbound when there is no
+starter to follow (a detached start, or a host that is a container's first process), when the system offers
+no exit event, or on Windows when it runs through a venv's `python.exe`, which is a launcher that waits for
+it (so there the flag has no effect yet). Without an exit event, a watch on Linux or macOS still checks its
+starter before it takes a request, so it never admits one for a starter that has gone. Nothing polls,
+though: a quiet watch whose starter exits keeps the listener lease, and the seat reads armed, until the next
+mailbox write wakes the watch and it stops. The binding is also best effort for a starter that exits before
+the watch has loaded. If init adopts the watch, the watch reports no starter and runs unbound. If a Linux
+child subreaper adopts it, the watch follows the subreaper instead. A guarantee would need the launcher to
+pass its own identity or an inherited lifetime handle to the watch.
 
 With `--requests-only --codex-thread UUID`, keep the command running for a joined local CLI seat.
 It sends a fixed notice to that Codex thread for each new eligible request. First enrollment skips
@@ -483,6 +505,18 @@ Notes, handoffs and all replies stay quiet. The legacy Claude Code option `--wak
 request-only behavior. The local listener sleeps on mailbox changes. A paired listener holds a bounded
 authenticated wait on a hub that advertises request waiting. `huddle_join` and `huddle_info` report
 `request_wake`, and Codex also reports `native_queue_available` and `request_wake_transport` for an enabled listener.
+`request_wake` is one of these:
+
+- `listening`: the listener is waiting. A local listener reports this only once it holds the seat's listener
+  lease.
+- `starting`: the listener is still taking that lease. A join waits a moment for it. If the join returns
+  `starting`, check `huddle_info` again shortly.
+- `retrying`: a delivery or storage check failed for a moment. The listener keeps trying, waiting longer
+  each time.
+- `unavailable`: the listener has stopped. Join again to start a new one.
+- `inactive`: this chat has no listener.
+
+A sentence in its place names why a listener could not start.
 [Host setup and verification](hosts.md#waking-an-idle-chat).
 
 ### `agent-huddle serve`

@@ -23,7 +23,7 @@ machine key or root. Nothing is written before the first huddle_join, which may 
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import argparse
 import math
@@ -37,10 +37,10 @@ import time
 from . import __version__, codex_wake, remote
 from .channels import ProtocolError, channel_seats, roster
 from .chatseat import ChatKey, ChatSeat, load_machine_key, machine_key_path
-from .cli import KINDS, TRANSITIONS, json_line, load_configuration, upgrade, validate_id
+from .cli import KINDS, TRANSITIONS, ConfigurationUnreadable, json_line, load_configuration, upgrade, validate_id
 from .diagnostics import _schema
 from .foundation import NOTICE, brief_directory, foundation, routed, team_foundation
-from .leases import Lease, lease_path
+from .leases import Lease, ListenerLease, lease_path
 from .mailbox_ops import LISTED, _ExistingMailbox, _mail, inbox_page, read_line, tool_text
 from .mcp_stdio import Roots, Text, Tool, ToolError, serve as serve_stdio
 from .remote_adapter import RemoteProject, RemoteSeat
@@ -137,14 +137,34 @@ class _Seat:
 class _RequestWatch:
     """One joined seat's listener. A quiet local mailbox blocks in the OS without a timer."""
 
-    def __init__(self, seat, check):
+    def __init__(self, seat, check, cursor=None):
         from .mail_events import MailChanges
         self.stopped = threading.Event()
         self.lock = threading.Lock()
         self.changes = MailChanges(seat.root) if isinstance(seat, _Seat) else None
         self.connection = remote.WakeConnection() if isinstance(seat, RemoteSeat) else None
-        self.status = "listening"
+        self.status = "starting"  # "listening" only once the listener lease is held
+        self.ready = threading.Event()  # set when the lease is held or could not be taken
         self.check = check
+        self.cursor = cursor  # a local seat's wake cursor, whose listener lease is held while running
+
+    def run(self):
+        # stop() also ends a wait for the lease, so a stalled probe cannot delay the adapter's shutdown.
+        armed = nullcontext() if self.cursor is None else self.cursor.armed(cancel=self.stopped)
+        try:
+            with armed:
+                if not self.stopped.is_set():
+                    self.status = "listening"
+                self.ready.set()
+                self._run()
+        except (OSError, ValueError):  # the lease could not be taken; _run handles its own failures
+            self.status = "unavailable"
+            with self.lock:
+                if self.changes is not None:
+                    self.changes.close()
+                    self.changes = None
+        finally:
+            self.ready.set()
 
     def stop(self):
         self.stopped.set()
@@ -154,7 +174,7 @@ class _RequestWatch:
             if self.changes is not None:
                 self.changes.stop()
 
-    def run(self):
+    def _run(self):
         delay = 1
         try:
             while not self.stopped.is_set():
@@ -189,6 +209,7 @@ class _Chat:
     attachment: str | None = field(default=None, repr=False)
     listener: _RequestWatch | None = field(default=None, repr=False)
     wake_problem: str | None = None
+    lost: bool = False  # the seat was found taken or released: say so rather than "not joined", until a join
     admitting: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def stop_listening(self):
@@ -274,6 +295,8 @@ class Adapter:
 
     def _joined(self, meta: dict) -> _Seat | RemoteSeat:
         chat = self._known(meta)[1]
+        if chat is not None and chat.seat is None and chat.lost:  # its listener found the seat gone first
+            raise ProtocolError("this chat no longer holds its seat; call huddle_join")
         if chat is None or chat.seat is None:
             raise ProtocolError("this chat has not joined a seat; call huddle_join")
         seat = self._active(chat)
@@ -309,6 +332,7 @@ class Adapter:
                     return seat
                 chat.stop_listening()
                 chat.seat = None
+                chat.lost = True
                 if entry is not None and entry[0] == seat.session:
                     del self._leases[path]
                     if entry[1] is not None:
@@ -397,8 +421,9 @@ class Adapter:
             entry = self._leases.get(seat.lease_file)
         return "held" if entry is not None and entry[1] is not None else "waiting"
 
-    def _notify_request(self, chat, seat, entry, notify, *, seconds=0, cancel=None):
-        """Deliver a body-free notice only to the current owner. An unanswered post can retry."""
+    def _notify_request(self, chat, seat, entry, notify, *, seconds=0, cancel=None, on_lost=None):
+        """Deliver a body-free notice only to the current owner. An unanswered post can retry. on_lost() runs when a
+        local seat's record names another holder."""
         paired = isinstance(seat, RemoteSeat)
         cursor = WakeCursor.for_seat(seat.hub_id if paired else seat.root, seat.project, seat.identity, self._environ)
 
@@ -417,7 +442,9 @@ class Adapter:
             with _mail(seat, read_only=True, settled=True) as box:
                 if self._owns(seat, entry, _owner(box.db, seat.project, seat.identity)):
                     return next_request(box.db, seat.project, seat.identity, after)
-                return None
+            if on_lost is not None:
+                on_lost()
+            return None
 
         checkpoint = pending = None
         if paired and seconds:
@@ -430,7 +457,7 @@ class Adapter:
         def select(after):
             nonlocal previous
             previous = after
-            with self._lock:
+            with chat.joining, self._lock:  # never a rejoin's entry before its claim commits or rolls back
                 if not current():
                     return None
             if pending is not None and after == checkpoint:
@@ -490,14 +517,46 @@ class Adapter:
                 return codex_wake.notify(socket_path, target)
 
         def check(seconds, connection):
-            with self._lock:
-                if self._closing.is_set() or chat.seat is not seat:
-                    return None
-                entry = self._leases.get(seat.lease_file) if isinstance(seat, _Seat) else None
-            return self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection)
+            while True:
+                with chat.joining, self._lock:  # never a rejoin's entry before its claim commits or rolls back
+                    if self._closing.is_set() or chat.seat is not seat:
+                        return None
+                    entry = self._leases.get(seat.lease_file) if isinstance(seat, _Seat) else None
+                lost = []
+                try:
+                    result = self._notify_request(chat, seat, entry, notify, seconds=seconds, cancel=connection,
+                                                  on_lost=lambda: lost.append(True))
+                except ConfigurationUnreadable:
+                    # config.json met mid-save: retry with backoff while this chat still holds its seat. A seat
+                    # released or taken meanwhile ends the listener as any refusal does (_active has retired it).
+                    if self._active(chat) is seat:
+                        return False
+                    raise
+                except ValueError:
+                    # The read refused this chat's session: the seat was released, or another session holds it.
+                    # Confirm as a tool call would. If the seat is still this chat's under a new lease entry (it
+                    # rejoined meanwhile), the refusal belonged to the old one: read again. A refusal in the same
+                    # generation (a roster edit keeps the seat) or a confirmed loss ends this listener.
+                    held = self._active(chat) is seat
+                    with self._lock:
+                        if held and isinstance(seat, _Seat) and self._leases.get(seat.lease_file) is not entry:
+                            continue
+                        # Decided under the lock a rejoin reads: a rejoin from now on starts a new listener
+                        # instead of keeping this one, which is about to end.
+                        listener.status = "unavailable"
+                    raise
+                if lost:
+                    # Confirm as a tool call would. _active rereads while the lease entry is unchanged, so this
+                    # chat's own upgrade from waiting to held is not a loss; a takeover stops this listener and
+                    # detaches it.
+                    self._active(chat)
+                return result
 
         try:
-            listener = _RequestWatch(seat, check)
+            # A paired seat's listeners are on the hub's side; listener_status reports those as unknown.
+            cursor = (WakeCursor.for_seat(seat.root, seat.project, seat.identity, self._environ)
+                      if isinstance(seat, _Seat) else None)
+            listener = _RequestWatch(seat, check, cursor)
             chat.listener = listener
             worker = threading.Thread(target=listener.run, name="huddle-request-wake", daemon=True)
             self._wake_threads = [thread for thread in self._wake_threads if thread.is_alive()]
@@ -505,6 +564,16 @@ class Adapter:
             self._wake_threads.append(worker)
         except (OSError, ValueError) as error:
             chat.wake_problem = f"request listener unavailable ({type(error).__name__})"
+
+    def _settle_request_wake(self, chat):
+        """Before a join reports request_wake, wait for the chat's listener to hold its lease or fail to.
+
+        Called with no lock held, so other chats' calls and shutdown go on meanwhile. Taking the lease gives up
+        after PATIENCE, and stop() ends it at once. The report reads whatever listener the chat has by then."""
+        with self._lock:
+            listener = chat.listener
+        if listener is not None:
+            listener.ready.wait(ListenerLease.PATIENCE + 0.5)
 
     def serve(self, *, stdin=None, stdout=None) -> None:
         try:
@@ -566,6 +635,7 @@ class Adapter:
                     if self._closing.is_set():
                         threading.Thread(target=seat.idle, daemon=True).start()
                         raise ProtocolError("this adapter is shutting down")
+                    chat.lost = False
                     if chat.seat == seat and not chat.seat.stopped.is_set():
                         self._reuse_request_wake(chat, meta)
                     else:
@@ -574,6 +644,7 @@ class Adapter:
                         chat.seat = seat
                         self._start_request_wake(chat, seat, meta)
                         threading.Thread(target=seat.heartbeat, args=(_HEARTBEAT,), daemon=True).start()
+            self._settle_request_wake(chat)  # outside chat.joining and _lock
             return {**result, **self._wake_report(chat), "workspace_source": place["workspace_source"], "transport": "https"}
         registration = place["registration"]
         root = Path(os.path.realpath(registration["root"]))
@@ -663,7 +734,10 @@ class Adapter:
                                                     path=Path(place["workspace"]), lease_claim=claim,
                                                     reclaimable=reclaimable)
                     with self._lock:
+                        if self._closing.is_set():  # close() has run: it would never stop a listener started now
+                            raise ProtocolError("this adapter is shutting down")
                         seat = _Seat(registration, result["agent"], result["channel"], result["identity"], key.key)
+                        chat.lost = False
                         if chat.seat == seat:
                             self._reuse_request_wake(chat, meta)
                         else:
@@ -685,6 +759,7 @@ class Adapter:
                     return {"status": "choose_channel", "problem": error.problem, "candidates": error.candidates,
                             "notice": NOTICE, "next": "Ask the owner which channel to join, then call huddle_join with it."}
                 raise
+        self._settle_request_wake(chat)  # outside chat.joining and _lock
         return {**{name: result[name] for name in ("status", "selection", "route_path", "identity", "channel",
                                                    "project", "identity_claimed")},
                 **self._wake_report(chat), "role": result["agent"], "identity_source": key.source, "workspace_source": place["workspace_source"],
