@@ -403,7 +403,7 @@ class TransportTests(unittest.TestCase):
         message = {"recipient_role": "author", "message_id": "one", "body": "hello"}
         self.assertEqual(self.call(reviewer, "huddle_send", message),
                          {"message_id": "one", "state": "queued", "kind": "handoff", "recipient": "author-work",
-                          "recipient_seat": "vacant"})
+                          "recipient_seat": "vacant", "recipient_listener": "unarmed"})
         self.call(author, "huddle_join")
         self.assertEqual(self.call(reviewer, "huddle_send", message)["recipient_seat"], "held")
         self.assertEqual(self.call(reviewer, "huddle_send", {**message, "message_id": "two"})["recipient_seat"], "held")

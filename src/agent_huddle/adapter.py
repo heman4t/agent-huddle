@@ -34,7 +34,7 @@ import sqlite3
 import threading
 import time
 
-from . import __version__, codex_wake, remote
+from . import __version__, codex_wake, remote, wake
 from .channels import ProtocolError, channel_seats, roster
 from .chatseat import ChatKey, ChatSeat, load_machine_key, machine_key_path
 from .cli import KINDS, TRANSITIONS, ConfigurationUnreadable, json_line, load_configuration, upgrade, validate_id
@@ -826,8 +826,9 @@ class Adapter:
                 project=seat.project, sender=seat.identity, recipient=seats[given["recipient_role"]],
                 id=given["message_id"], body=given["body"], reply_to=given["reply_to"], ttl=given["ttl"],
                 session=seat.session, complete=given["complete"], kind=given["kind"]))
+        listener = wake.listener_status(seat.root, seat.project, message.recipient, environ=self._environ)
         return {"message_id": message.message_id, "state": message.state, "kind": message.kind,
-                "recipient": message.recipient, "recipient_seat": holding}
+                "recipient": message.recipient, "recipient_seat": holding, "recipient_listener": listener}
 
     def inbox(self, arguments: dict, meta: dict) -> dict:
         given = _take(arguments, {"limit": (int, _PAGE), "offset": (int, 0)})

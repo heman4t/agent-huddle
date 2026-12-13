@@ -50,7 +50,8 @@ class RemoteSeat:
         if recipient is None:
             raise ValueError("unknown recipient role for this channel")
         receipt = remote.remote_send(self.hub_id, **self.options(), sender=self.identity, recipient=recipient, **fields)
-        return {k: receipt[k] for k in ("message_id", "state", "kind", "recipient", "recipient_seat")}
+        return {**{k: receipt[k] for k in ("message_id", "state", "kind", "recipient", "recipient_seat")},
+                "recipient_listener": "unknown"}
 
 
 class RemoteProject:

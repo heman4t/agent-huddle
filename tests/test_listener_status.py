@@ -325,6 +325,84 @@ class ListenerStatusTests(SeatCase):
         proc.wait(timeout=5)
         self.assertEqual(self.status(), "unarmed")
 
+    def test_channels_and_send_report_local_listener_status_and_unknown_on_probe_failure(self):
+        rows = self.run_cli("channels", "--project", "demo", "--channel", "dev")
+        self.assertEqual({row["identity"]: row["listener"] for row in rows},
+                         {"alice-dev": "unarmed", "bob-dev": "unarmed"})
+        unarmed = self.run_cli("send", "--project", "demo", "--sender", "alice-dev", "--session", "alice-s",
+                               "--recipient", "bob-dev", "--id", "before-arm", "--kind", "note", "--body", "hi")
+        self.assertEqual((unarmed["recipient_seat"], unarmed["recipient_listener"]), ("held", "unarmed"))
+
+        proc = self.spawn()
+        self.until("armed")
+        rows = self.run_cli("channels", "--project", "demo", "--channel", "dev")
+        self.assertEqual({row["identity"]: row["listener"] for row in rows},
+                         {"alice-dev": "unarmed", "bob-dev": "armed"})
+        armed = self.run_cli("send", "--project", "demo", "--sender", "alice-dev", "--session", "alice-s",
+                             "--recipient", "bob-dev", "--id", "while-armed", "--kind", "note", "--body", "hi")
+        self.assertEqual((armed["recipient_seat"], armed["recipient_listener"]), ("held", "armed"))
+        self.assertNotIn("bob-s", json.dumps(rows) + json.dumps(armed))
+
+        with mock.patch.object(wake, "listener_status", return_value="unknown"):
+            unknown_rows = self.run_cli("channels", "--project", "demo", "--channel", "dev")
+            unknown_send = self.run_cli("send", "--project", "demo", "--sender", "alice-dev", "--session", "alice-s",
+                                        "--recipient", "bob-dev", "--id", "probe-unknown", "--kind", "note",
+                                        "--body", "hi")
+        self.assertEqual({row["identity"]: row["listener"] for row in unknown_rows},
+                         {"alice-dev": "unknown", "bob-dev": "unknown"})
+        self.assertEqual(unknown_send["recipient_listener"], "unknown")
+
+        proc.kill()
+        proc.wait(timeout=5)
+        self.until("unarmed")
+        after = self.run_cli("send", "--project", "demo", "--sender", "alice-dev", "--session", "alice-s",
+                             "--recipient", "bob-dev", "--id", "after-kill", "--kind", "note", "--body", "hi")
+        self.assertEqual((after["recipient_seat"], after["recipient_listener"]), ("held", "unarmed"))
+
+    def test_team_join_reports_listener_status_for_the_joined_seat(self):
+        workspace = self.top / "repo"
+        workspace.mkdir(mode=0o700)
+        self.run_cli("team-bind", "--workspace", str(workspace), "--project", "demo", "--default-channel", "dev")
+
+        def team_join():
+            out, err = io.StringIO(), io.StringIO()
+            argv = ["agent-huddle", "team-join", "--workspace", str(workspace), "--agent", "bob",
+                    "--session", "bob-s", "--channel", "dev"]
+            with mock.patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err):
+                code = cli.entrypoint()
+            self.assertEqual(code, 0, err.getvalue())
+            return json.loads(out.getvalue())
+
+        before = team_join()
+        self.assertEqual((before["identity"], before["listener"]), ("bob-dev", "unarmed"))
+        proc = self.spawn()
+        self.until("armed")
+        during = team_join()
+        self.assertEqual((during["identity"], during["listener"]), ("bob-dev", "armed"))
+        proc.kill()
+        proc.wait(timeout=5)
+        self.until("unarmed")
+
+    def test_local_adapter_send_reports_recipient_listener_status(self):
+        from agent_huddle.adapter import Adapter
+        workspace = self.top / "adapter-repo"
+        workspace.mkdir(mode=0o700)
+        self.run_cli("team-bind", "--workspace", str(workspace), "--project", "demo", "--default-channel", "dev")
+        self.run_cli("leave", "--project", "demo", "--agent", "alice", "--channel", "dev", "--session", "alice-s")
+        adapter = Adapter("alice", workspace=str(workspace), environ=self.env)
+        self.addCleanup(adapter.close)
+        meta = {"thread_id": "alice-thread-1"}
+        adapter.join({"channel": "dev"}, meta)
+        before = adapter.send({"recipient_role": "bob", "message_id": "a-before", "body": "hi", "kind": "note"}, meta)
+        self.assertEqual((before["recipient_seat"], before["recipient_listener"]), ("held", "unarmed"))
+        proc = self.spawn()
+        self.until("armed")
+        during = adapter.send({"recipient_role": "bob", "message_id": "a-during", "body": "hi", "kind": "note"}, meta)
+        self.assertEqual((during["recipient_seat"], during["recipient_listener"]), ("held", "armed"))
+        proc.kill()
+        proc.wait(timeout=5)
+        self.until("unarmed")
+
 
 if __name__ == "__main__":
     unittest.main()

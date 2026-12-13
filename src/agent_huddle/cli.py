@@ -974,6 +974,9 @@ def main() -> int:
         launcher = Path(sys.argv[0]).resolve()
         prefix = ([sys.executable, "-I", str(launcher)] if launcher.name == "huddle.py" else
                   [sys.executable, "-I", "-m", "agent_huddle"]) + ["--root", result["root"]]
+        from . import wake
+        result["listener"] = wake.listener_status(Path(result["root"]), result["project"], result["identity"],
+                                                  environ=os.environ)
         result["session"] = session
         result["command_prefix"] = prefix
         route = ["--project", result["project"], "--agent", result["identity"]]
@@ -1068,18 +1071,23 @@ def main() -> int:
             emit({"ready": True, "root": str(args.root), "protocol_version": 1,
                   "retention": asdict(mailbox.retention)})
         elif args.command == "send":
+            from . import wake
             if args.id is None:  # An explicit empty --id is a validation error, not a fresh id.
                 args.id = str(uuid.uuid4())
             message, seat = mailbox.send(args)
-            emit({**message.payload(), "recipient_seat": seat})
+            listener = wake.listener_status(args.root, args.project, message.recipient, environ=os.environ)
+            emit({**message.payload(), "recipient_seat": seat, "recipient_listener": listener})
         elif args.command in ("join", "leave"):
             emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
         elif args.command == "channels":
+            from . import wake
             skipped = []
             rows = mailbox.channels(args.project, args.agent, args.channel, skipped=skipped)
             for name in skipped:
                 print(json.dumps({"warning": f"skipped channel {name}: a seat collides with a configured base agent"}),
                       file=sys.stderr)
+            for row in rows:
+                row["listener"] = wake.listener_status(args.root, args.project, row["identity"], environ=os.environ)
             emit(rows)
         elif args.command == "inbox":
             emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])

@@ -193,8 +193,10 @@ def build(env):
                 message, holding = box.send(argparse.Namespace(project=bound.project, sender=bound.identity,
                     recipient=seats[recipient_role], id=message_id, body=body, reply_to=reply_to,
                     ttl=ttl, session=bound.session, complete=complete, kind=kind))
+            from . import wake
+            listener = wake.listener_status(bound.root, bound.project, message.recipient, environ=env)
             return {"message_id": message.message_id, "state": message.state, "kind": message.kind,
-                    "recipient": message.recipient, "recipient_seat": holding}
+                    "recipient": message.recipient, "recipient_seat": holding, "recipient_listener": listener}
 
         @tool(write)
         def huddle_withdraw(message_id: str) -> dict:
