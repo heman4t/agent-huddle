@@ -84,9 +84,16 @@ class MailChanges(ExitStack):
         """Interrupt this receiver, including subsequent waits."""
         self._stop()
 
-    def wait_stop(self, timeout: float) -> None:
-        """Wait out a retry delay unless stopped, leaving pending mail for the next scan."""
-        self._wait_stop(math.ceil(timeout * 1000))
+    def wait_stop(self, timeout: float) -> bool:
+        """True on stop, False after the full delay. Leave pending mail for the next scan."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._wait_stop(math.ceil(timeout * 1000)):
+                return True
+            # A Windows wait can time out just before the monotonic deadline.
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                return False
 
     def wait(self, timeout: float | None = None) -> bool:
         """True on a mailbox file change; False on timeout or stop. Quiescence blocks in the kernel."""
@@ -101,15 +108,9 @@ class MailChanges(ExitStack):
                 # A read can create and remove empty WAL sidecars. Coalesce identical hints
                 # for one tick before rescanning so the scan cannot keep waking itself.
                 # Only stop interrupts this wait. A commit during it is covered by the scan.
-                until = time.monotonic() + self.TICK
-                if deadline is not None:
-                    until = min(until, deadline)
-                while True:
-                    remaining = max(0, until - time.monotonic())
-                    if self._wait_stop(math.ceil(remaining * 1000)):
-                        return False
-                    if time.monotonic() >= until:
-                        break
+                delay = self.TICK if deadline is None else min(self.TICK, max(0, deadline - time.monotonic()))
+                if self.wait_stop(delay):
+                    return False
                 files = self._files()
             self._take(files)
             return True

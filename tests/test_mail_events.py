@@ -61,6 +61,21 @@ class MailChangesTests(unittest.TestCase):
                 worker.join(2)
             self.assertFalse(worker.is_alive(), "stop did not interrupt the retry delay")
 
+    def test_retry_delay_survives_an_early_kernel_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp, MailChanges(Path(tmp)) as changes:
+            waits = []
+            now = 0.0
+
+            def early_timeout(millis):
+                nonlocal now
+                waits.append(millis)
+                now += 0.0625 if len(waits) == 1 else millis / 1000
+                return False
+
+            with patch.object(changes, "_wait_stop", early_timeout), patch.object(time, "monotonic", lambda: now):
+                changes.wait_stop(0.125)
+            self.assertEqual(waits, [125, 63])
+
     def test_a_commit_in_the_same_timestamp_tick_as_the_last_scan_still_wakes(self):
         # Windows NTFS stamps writes on a ~15.6 ms tick and Linux before 6.13 on a 4-10 ms one. Two small
         # rollback-journal commits there can leave the database with the same size and the same mtime.
