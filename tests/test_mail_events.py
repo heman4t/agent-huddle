@@ -76,25 +76,64 @@ class MailChangesTests(unittest.TestCase):
                 changes.wait_stop(0.125)
             self.assertEqual(waits, [125, 63])
 
+    # Windows NTFS stamps writes on a ~15.6 ms tick and Linux before 6.13 on a 4-10 ms one. Two small
+    # rollback-journal commits there can leave the database with the same size and the same mtime. These
+    # tests restamp a commit with the previous commit's own mtime, as such a clock would, so a filesystem
+    # that rounds explicit times cannot break them. A longer TICK keeps a stalled test machine from
+    # settling the snapshot before the restamped commit.
+    def commit(self, db, path, value, *, stamp=None):
+        db.execute("INSERT INTO requests VALUES (?)", (value,))
+        db.commit()
+        if stamp is not None:
+            os.utime(path, ns=(stamp, stamp))
+        info = path.stat()
+        return info.st_size, info.st_mtime_ns
+
     def test_a_commit_in_the_same_timestamp_tick_as_the_last_scan_still_wakes(self):
-        # Windows NTFS stamps writes on a ~15.6 ms tick and Linux before 6.13 on a 4-10 ms one. Two small
-        # rollback-journal commits there can leave the database with the same size and the same mtime.
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(MailChanges, "TICK", 0.5):
             root = Path(tmp)
             path = root / "mailbox.sqlite3"
             with closing(sqlite3.connect(path)) as db:
                 db.execute("CREATE TABLE requests (message TEXT)")
-                db.execute("INSERT INTO requests VALUES ('scanned')")
-                db.commit()
-                tick = time.time_ns() // 100 * 100  # NTFS keeps 100 ns units
-                os.utime(path, ns=(tick, tick))  # the last scanned write, stamped this tick
+                scanned = self.commit(db, path, "scanned")
                 with MailChanges(root) as changes:
-                    size = path.stat().st_size
+                    self.assertEqual(self.commit(db, path, "new", stamp=scanned[1]), scanned)
+                    self.assertTrue(changes.wait(2), "a same-tick commit left the receiver asleep")
+
+    def test_a_same_tick_commit_after_a_wake_still_wakes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(MailChanges, "TICK", 0.5):
+            root = Path(tmp)
+            path = root / "mailbox.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE requests (message TEXT)")
+                self.commit(db, path, "old", stamp=time.time_ns() - 3600 * 10**9)  # settled at subscribe
+                with MailChanges(root) as changes:
+                    first = self.commit(db, path, "first")
+                    self.assertTrue(changes.wait(2))
+                    self.assertEqual(self.commit(db, path, "second", stamp=first[1]), first)
+                    self.assertTrue(changes.wait(2), "a same-tick commit after a wake left the receiver asleep")
+
+    def test_a_wal_readers_own_sidecars_cost_one_extra_scan_per_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "mailbox.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE requests (message TEXT)")
+            time.sleep(2 * MailChanges.TICK)
+            with MailChanges(root) as changes:
+                with closing(sqlite3.connect(path)) as db:
                     db.execute("INSERT INTO requests VALUES ('new')")
                     db.commit()
-                    os.utime(path, ns=(tick, tick))  # the next commit, in the same tick
-                    self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (size, tick))
-                    self.assertTrue(changes.wait(1), "a same-tick commit left the receiver asleep")
+                scans = 0
+                while changes.wait(0.5):
+                    scans += 1
+                    with closing(sqlite3.connect(path)) as reader:  # a new connection makes its own sidecars
+                        reader.execute("BEGIN IMMEDIATE")
+                        reader.execute("SELECT * FROM requests").fetchall()
+                        reader.execute("COMMIT")
+                    self.assertLessEqual(scans, 3, "a reader's own sidecar hints kept it scanning")
+                self.assertGreaterEqual(scans, 1)
 
     def test_reader_generated_hints_in_a_fresh_tick_do_not_trigger_a_rescan_loop(self):
         with tempfile.TemporaryDirectory() as tmp:
