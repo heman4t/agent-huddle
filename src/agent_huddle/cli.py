@@ -566,7 +566,7 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
         return found if listening() else None
 
     def notify(message_id):
-        nonlocal admission_error
+        nonlocal admission_error, provider_refused
         may_have_written = False
         # The cursor fsync can overlap a leave, withdrawal, or acknowledgement.
         # Serialize the one fixed output line with the seat's final eligibility check.
@@ -601,8 +601,14 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
             admission_error = error
             return False  # A known refusal: restore the prior cursor before reporting an admission failure.
         from . import codex_wake
-        return listening() and codex_wake.notify(os.environ.get("AGENT_HUDDLE_CODEX_SOCKET"), thread)
+        if not listening():
+            return False
+        provider_refused = not codex_wake.notify(os.environ.get("AGENT_HUDDLE_CODEX_SOCKET"), thread)
+        return not provider_refused
 
+    # Set only when the Codex host refused a dispatch. A cursor lock held by another listener, or a request that
+    # stopped being eligible before dispatch, never reached the host and does not earn its backoff.
+    provider_refused = False
     previous_sigterm = None
     seen = False
     delay = 1
@@ -655,6 +661,7 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                     since = cursor.enroll(mailbox.db, args.project, args.agent, session, thread)
                 emit({"status": "listening", "project": args.project, "recipient": args.agent})
             while listening():
+                provider_refused = False  # a lock miss returns False without calling notify
                 delivered = cursor.deliver(select_request, notify)
                 if admission_error is not None:
                     raise admission_error
@@ -669,12 +676,13 @@ def _watch_requests_only(mailbox: Mailbox, args: argparse.Namespace) -> int:
                 if delivered is True:
                     delay = 1
                     continue
-                if delivered is False and thread is not None:
+                if provider_refused:
                     # Only a stop can interrupt backoff. Mail activity cannot advance or postpone the retry.
                     changes.wait_stop(delay if remaining is None else min(remaining, delay))
                     delay = min(60, delay * 2)
                     continue
-                delay = 1
+                if delivered is None:
+                    delay = 1  # A False that never reached the host neither advances nor resets the backoff.
                 timeout = remaining
                 if delivered is False:
                     timeout = 0.1 if remaining is None else min(0.1, remaining)
@@ -966,6 +974,9 @@ def main() -> int:
         launcher = Path(sys.argv[0]).resolve()
         prefix = ([sys.executable, "-I", str(launcher)] if launcher.name == "huddle.py" else
                   [sys.executable, "-I", "-m", "agent_huddle"]) + ["--root", result["root"]]
+        from . import wake
+        result["listener"] = wake.listener_status(Path(result["root"]), result["project"], result["identity"],
+                                                  environ=os.environ)
         result["session"] = session
         result["command_prefix"] = prefix
         route = ["--project", result["project"], "--agent", result["identity"]]
@@ -1060,18 +1071,37 @@ def main() -> int:
             emit({"ready": True, "root": str(args.root), "protocol_version": 1,
                   "retention": asdict(mailbox.retention)})
         elif args.command == "send":
+            from . import wake
             if args.id is None:  # An explicit empty --id is a validation error, not a fresh id.
                 args.id = str(uuid.uuid4())
             message, seat = mailbox.send(args)
-            emit({**message.payload(), "recipient_seat": seat})
+            listener = wake.seat_listener_status(mailbox.db, args.root, args.project, message.recipient,
+                                                 environ=os.environ)
+            emit({**message.payload(), "recipient_seat": seat, "recipient_listener": listener})
         elif args.command in ("join", "leave"):
             emit(mailbox.membership(args.project, args.agent, args.channel, args.session, leave=args.command == "leave"))
         elif args.command == "channels":
+            from . import wake
             skipped = []
-            rows = mailbox.channels(args.project, args.agent, args.channel, skipped=skipped)
+            # Read occupancy and remote ownership from one snapshot, then release it before probing locks.
+            mailbox.db.execute("BEGIN")
+            try:
+                rows = mailbox.channels(args.project, args.agent, args.channel, skipped=skipped)
+                try:
+                    remote_held = wake.remote_held_seats(mailbox.db, args.project)
+                except sqlite3.Error:
+                    remote_held = None
+            finally:
+                mailbox.db.rollback()
             for name in skipped:
                 print(json.dumps({"warning": f"skipped channel {name}: a seat collides with a configured base agent"}),
                       file=sys.stderr)
+            for row in rows:
+                if remote_held is None or row["identity"] in remote_held:
+                    row["listener"] = "unknown"
+                else:
+                    row["listener"] = wake.listener_status(args.root, args.project, row["identity"],
+                                                           environ=os.environ)
             emit(rows)
         elif args.command == "inbox":
             emit([message.payload() for message in mailbox.inbox(args.project, args.agent)])

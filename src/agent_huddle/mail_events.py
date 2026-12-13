@@ -20,9 +20,12 @@ import time
 class MailChanges(ExitStack):
     """One receiver. stop() may interrupt wait() from another thread. Close after wait exits."""
 
-    # Longest file timestamp tick expected: Windows NTFS ~15.6 ms, Linux before 6.13 4-10 ms. A commit in the
-    # same tick as the last one scanned, with the file's size unchanged, leaves an identical snapshot.
+    # A commit in the same timestamp tick as the last one scanned, with the file's size unchanged, leaves an
+    # identical snapshot. TICK covers local clocks (Windows NTFS ~15.6 ms, Linux before 6.13 4-10 ms); a stamp
+    # in whole seconds (HFS+, FAT, ext3) gets COARSE_TICK. Files stamped by another machine's clock more than a
+    # tick away from this one, as on a network share, are not covered.
     TICK = 0.05
+    COARSE_TICK = 2.0
 
     def __init__(self, root: Path):
         super().__init__()
@@ -78,7 +81,16 @@ class MailChanges(ExitStack):
         # no later write landed in that tick, so the next hint wakes even if the snapshot looks the same.
         now = time.time_ns()
         self._last_files = files
-        self._settled = all(abs(now - entry[-1]) >= self.TICK * 1e9 for entry in files)
+        remaining = None  # nanoseconds until the snapshot settles
+        coarse = False
+        for *_, stamp in files:
+            tick = (self.COARSE_TICK if stamp % 10**9 == 0 else self.TICK) * 1e9
+            if abs(now - stamp) < tick:
+                remaining = max(remaining or 0, stamp + tick - now)
+                coarse = coarse or tick == self.COARSE_TICK * 1e9
+        self._settled = remaining is None
+        # When a snapshot left ambiguous by a whole-second stamp settles (monotonic); None on the fine-clock path.
+        self._coarse = time.monotonic() + min(self.COARSE_TICK, remaining / 1e9) if coarse else None
 
     def stop(self) -> None:
         """Interrupt this receiver, including subsequent waits."""
@@ -105,6 +117,12 @@ class MailChanges(ExitStack):
                     if deadline is not None and time.monotonic() >= deadline:
                         break
                     continue
+                if self._coarse is not None:
+                    files = self._settle(self._coarse, deadline)
+                    if files is None:
+                        return False
+                    self._take(files)
+                    return True
                 # A read can create and remove empty WAL sidecars. Coalesce identical hints
                 # for one tick before rescanning so the scan cannot keep waking itself.
                 # Only stop interrupts this wait. A commit during it is covered by the scan.
@@ -115,6 +133,30 @@ class MailChanges(ExitStack):
             self._take(files)
             return True
         return False
+
+    def _settle(self, settled: float, deadline: float | None):
+        """Wait out a whole-second snapshot's ambiguity, then return the files to rescan once; None on stop.
+
+        Rescanning on every identical hint meanwhile would let a reader's own WAL sidecars wake it about twenty
+        times a second. A changed snapshot ends the wait at once, and so does the caller's deadline.
+        """
+        end = settled if deadline is None else min(settled, deadline)
+        # A timed receiver must still check the seat and reserve the request before its
+        # deadline. Leave one fine tick for that work when the caller has time for it.
+        if deadline is not None and deadline - time.monotonic() > self.TICK:
+            end = min(end, deadline - self.TICK)
+        while True:
+            # A busy directory may always have another hint, even for a zero-time wait.
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return None if self._wait_stop(0) else self._files()
+            if not self._wait(remaining):
+                if self._wait_stop(0):
+                    return None
+                continue  # A Windows wait can time out just before the monotonic deadline.
+            files = self._files()
+            if files != self._last_files:
+                return files
 
     def _kqueue(self, root, stop_fd):
         queue = self.enter_context(closing(select.kqueue()))

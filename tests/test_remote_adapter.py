@@ -122,8 +122,8 @@ class RemoteAdapterTests(unittest.TestCase):
         nonce = secrets.token_hex(12)
         request = dict(recipient_role="claude-code", message_id="req", body=nonce + "\nconfirm", kind="request")
         sent = self.call(codex, "send", **request)
-        self.assertEqual((sent["state"], sent["recipient"], sent["recipient_seat"]),
-                         ("queued", "claude-code-work", "held"))
+        self.assertEqual((sent["state"], sent["recipient"], sent["recipient_seat"], sent["recipient_listener"]),
+                         ("queued", "claude-code-work", "held", "unknown"))
         codex.proc.stop()
         self.start(codex)
         self.join(codex)

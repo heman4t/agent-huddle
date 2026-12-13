@@ -70,7 +70,8 @@ class ChannelTests(unittest.TestCase):
         vacant = self.send("one", "builder-design", "reviewer-design", "--session", "builder-session")
         self.assertEqual(vacant["recipient_seat"], "vacant")
         stored = self.cli("show", "--project", "demo", "--agent", "builder-design", "--id", "one")
-        self.assertEqual({k: v for k, v in vacant.items() if k != "recipient_seat"}, stored)  # additive only
+        self.assertEqual({k: v for k, v in vacant.items() if k not in {"recipient_seat", "recipient_listener"}},
+                         stored)  # additive only
         self.join("reviewer", "design", "reviewer-session")
         retry = self.send("one", "builder-design", "reviewer-design", "--session", "builder-session")
         self.assertEqual(retry, {**vacant, "recipient_seat": "held"})  # a retry tells the state now

@@ -33,6 +33,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import socket
 import sys
@@ -198,6 +199,37 @@ def listener_status(root: Path | str, project: str, identity: str, environ=None)
     except (OSError, ValueError):  # ProtocolError is a ValueError: unsafe or unreadable lease state
         return "unknown"
     return "unknown" if held is None else "armed" if held else "unarmed"
+
+
+def remote_held_seats(db, project: str, identity: str | None = None) -> set[str]:
+    """Identities in `project` whose current seat holder matches a remote_seats entry.
+
+    Matches by (project, identity, session) so stale remote rows after a local reclaim are ignored.
+    Returns an empty set when remote_seats does not exist. Never returns machine or session data.
+    """
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_seats'").fetchone():
+        return set()
+    query = """SELECT r.identity FROM remote_seats r
+               JOIN seats s ON (s.project,s.identity,s.session)=(r.project,r.identity,r.session)
+               WHERE r.project=?"""
+    params = (project,)
+    if identity is not None:
+        query += " AND r.identity=?"
+        params += (identity,)
+    return {row[0] for row in db.execute(query, params)}
+
+
+def seat_listener_status(db, root: Path | str, project: str, identity: str, environ=None) -> str:
+    """Local listener status, or 'unknown' when held remotely or status checking fails.
+
+    Never raises on SQLite or lease-probe errors so a committed send is never failed by status reporting.
+    """
+    try:
+        if identity in remote_held_seats(db, project, identity):
+            return "unknown"
+    except sqlite3.Error:
+        return "unknown"
+    return listener_status(root, project, identity, environ=environ)
 
 
 class WakeCursor:

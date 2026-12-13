@@ -1,6 +1,6 @@
 # Command reference
 
-Every command and option of Agent Huddle 0.9.0, checked against the real `--help` output by
+Every command and option of Agent Huddle 0.9.1, checked against the real `--help` output by
 `tests/test_docs.py`. The ideas behind them (projects, seats, the brief) are in [concepts.md](concepts.md).
 
 How to run the CLI:
@@ -107,10 +107,13 @@ The same request on channel `dev` uses these `huddle_send` arguments.
 
 Codex answers with `reply_to="review-42"` and `complete=true`. Linked replies stay quiet.
 
-Sender and recipient must differ and be on the same channel. Prints the stored message and `recipient_seat`:
-`held` when a session holds the recipient's seat, `vacant` when none does (the message waits until a chat
-joins that seat and reads it), or `not_a_seat` when the recipient is a base agent. It is the state at the
-moment of the send or retry, never the holder's session.
+Sender and recipient must differ and be on the same channel. Prints the stored message, `recipient_seat` and
+`recipient_listener`: `recipient_seat` is `held` when a session holds the recipient's seat, `vacant` when none
+does (the message waits until a chat joins that seat and reads it), or `not_a_seat` when the recipient is a
+base agent. `recipient_listener` is `armed` when a request listener on this machine holds the recipient seat's
+listener lease, `unarmed` when none does, or `unknown` when it cannot be checked (including paired remote
+seats). Both report the state at the moment of the send or retry, never the holder's session, and `armed` does
+not prove the host woke or a peer replied.
 
 ### `agent-huddle inbox`
 
@@ -204,7 +207,15 @@ With `--requests-only --codex-thread UUID`, keep the command running for a joine
 It sends a fixed notice to that Codex thread for each new eligible request. First enrollment skips
 mail already waiting in the inbox. The seat keeps a private checkpoint across restarts. Replies,
 notes and handoffs stay quiet. Stop the command when the chat stops accepting requests.
+An unavailable cursor lock or a request withdrawn before dispatch triggers a short local retry.
+Only a refusal from the Codex host increases the retry delay. If delivery is uncertain, the
+checkpoint stays in place to prevent a duplicate wake.
 [Codex wake setup](hosts/codex.md#wake-on-request).
+
+On filesystems with whole-second timestamps, two mailbox writes can have the same timestamp and
+size. An ambiguous notification can take up to two seconds to trigger a rescan. A change in the
+file snapshot ends this wait early. Use a local mailbox on each hub. File timestamps from another
+machine's clock on a network share can fall outside this check.
 
 For a chat on a paired machine, use `huddle_wait` in the joined chat. The stdio adapter holds that chat's
 private seat key. The shell `watch` command reads the local mailbox named by `--root`.
@@ -274,9 +285,11 @@ Releases the seat; only its holder can. Unfinished messages stay in the mailbox.
 agent-huddle --root ROOT channels --project P [--channel C] [--agent BASE]
 ```
 
-Active channel seats: `{"identity", "agent", "channel", "held", "open", "last_activity"}` per row, limited to
-one channel or one base agent when asked. `held` is true or false; no output ever shows a holder's session.
-A channel whose seat name collides with a base agent of the roster is skipped with a warning on stderr.
+Active channel seats: `{"identity", "agent", "channel", "held", "open", "last_activity", "listener"}` per row,
+limited to one channel or one base agent when asked. `held` is true or false; `listener` is `armed`, `unarmed`
+or `unknown` for local request listeners on this machine (`armed` does not prove a chat woke or replied); no
+output ever shows a holder's session. A channel whose seat name collides with a base agent of the roster is
+skipped with a warning on stderr.
 
 ### `agent-huddle prompt`
 
@@ -353,10 +366,11 @@ Two routes that cover the place equally specifically stop the join: exit 2 and o
 `{"error", "notice", "candidates"}`, listing only the tied channels. A matched route never falls through to
 the default or a waiting seat. Steps 4 and 5 failing with several choices stop the same way, listing every
 candidate with its purpose. A routed or requested seat held by another session is refused. The receipt
-(`status` `joined` or `already_joined`) has `identity`, `channel`, `project`, `root`, `session`,
-`selection`, `route_path`, `foundation` and `command_prefix`. The `inbox_command` and
-`watch_request_command` argument arrays run the joined seat's inbox and indefinite request wait. The
-latter contains this holder's private session label. Use the arrays directly without a shell.
+(`status` `joined` or `already_joined`) has `identity`, `channel`, `project`, `root`, `session`, `listener`,
+`selection`, `route_path`, `foundation` and `command_prefix`. `listener` is `armed`, `unarmed` or `unknown`
+for this seat on this machine (`armed` does not prove a host will wake). The `inbox_command` and
+`watch_request_command` argument arrays run the joined seat's inbox and indefinite request wait. The latter
+contains this holder's private session label. Use the arrays directly without a shell.
 
 ### `agent-huddle doctor`
 

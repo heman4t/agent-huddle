@@ -15,7 +15,7 @@ import time
 import unittest
 from unittest import mock
 
-from agent_huddle import cli, codex_wake, mail_events, wake
+from agent_huddle import cli, codex_wake, leases, mail_events, wake
 
 
 class WatchRequestsOnlyTests(unittest.TestCase):
@@ -195,6 +195,32 @@ class WatchRequestsOnlyTests(unittest.TestCase):
             self.assertEqual(self.listen(*args), 3)
             host.assert_called_once()
 
+    def test_short_native_watch_can_dispatch_an_ambiguous_whole_second_write(self):
+        # A commit after the initial scan leaves the file size and whole-second timestamp unchanged.
+        # Keep the OS wait deterministic and the mailbox real.
+        now = 0.0
+        sent = False
+
+        def wait(timeout):
+            nonlocal now, sent
+            if not sent:
+                self.add_mail("same-tick")
+                sent = True
+                return True
+            now += timeout
+            return False
+
+        stamp = time.time_ns() // 10**9 * 10**9
+        files = [("mailbox.sqlite3", 1, 1, 4096, stamp)]
+        with mock.patch.object(time, "monotonic", lambda: now), \
+                mock.patch.object(mail_events.MailChanges, "_files", return_value=files), \
+                mail_events.MailChanges(self.root) as changes, \
+                mock.patch.object(mail_events, "MailChanges", return_value=changes), \
+                mock.patch.object(codex_wake, "notify", return_value=True) as host:
+            changes._wait = wait
+            self.assertEqual(self.listen(*self.codex_args(), "--seconds", "0.25"), 0)
+        host.assert_called_once()
+
     def test_native_retry_waits_only_for_stop_even_with_mail_pending(self):
         attempts = []
 
@@ -217,6 +243,82 @@ class WatchRequestsOnlyTests(unittest.TestCase):
         self.assertEqual(len(attempts), 2)
         self.assertGreaterEqual(attempts[1] - attempts[0], 0.98)
         self.assertEqual(wake.WakeCursor.for_seat(self.root, "demo", "bob-dev").read(), "retry")
+
+    def send_request(self, mid):
+        self.run_cli("send", "--project", "demo", "--sender", "alice-dev", "--session", self.alice_session,
+                     "--recipient", "bob-dev", "--id", mid, "--kind", "request", "--body", "please check")
+
+    @staticmethod
+    def once_listening(action):
+        """An emit that runs action once, when the receiver reports listening; commands it runs still print."""
+        emit = cli.emit
+
+        def hook(value):
+            emit(value)
+            if value.get("status") == "listening":
+                action()
+
+        return hook
+
+    def test_native_lock_miss_retries_without_the_provider_backoff(self):
+        # A --once listener on the same seat holds the cursor lock while it delivers. The miss never reached the
+        # provider, so it must not cost this receiver the provider's backoff.
+        cursor = wake.WakeCursor.for_seat(self.root, "demo", "bob-dev")
+        released, queued, timers = [], [], []
+
+        def hold_the_lock():
+            holder = leases.Lease.try_acquire(cursor.path.with_suffix(".lock"))
+            self.assertIsNotNone(holder)
+            self.send_request("blocked")
+
+            def release():
+                released.append(time.monotonic())
+                holder.close()
+
+            timers.append(threading.Timer(0.15, release))
+            timers[0].start()
+
+        def host(endpoint, target):
+            queued.append(time.monotonic())
+            return True
+
+        try:
+            with mock.patch.object(cli, "emit", side_effect=self.once_listening(hold_the_lock)), \
+                    mock.patch.object(codex_wake, "notify", side_effect=host):
+                self.assertEqual(self.listen(*self.codex_args(), "--seconds", "1.5"), 0)
+        finally:
+            for timer in timers:
+                timer.join(5)
+        self.assertEqual(len(queued), 1)
+        self.assertLess(queued[0] - released[0], 0.5, "a lock miss waited out the provider backoff")
+        self.assertEqual(cursor.read(), "blocked")
+
+    def test_native_request_withdrawn_during_its_reservation_does_not_delay_the_next(self):
+        # The final check refuses a request withdrawn while its reservation was being saved. That refusal never
+        # reached the provider, so the next request must not wait out the provider's backoff.
+        cursor = wake.WakeCursor.for_seat(self.root, "demo", "bob-dev")
+        withdrawn, queued = [], []
+        save = wake.WakeCursor._save
+
+        def withdraw_after_reservation(reserving, mid):
+            save(reserving, mid)
+            if mid == "first" and not withdrawn:
+                self.run_cli("withdraw", "--project", "demo", "--agent", "alice-dev", "--id", "first",
+                             "--session", self.alice_session)
+                withdrawn.append(time.monotonic())
+                self.send_request("second")
+
+        def host(endpoint, target):
+            queued.append(time.monotonic())
+            return True
+
+        with mock.patch.object(cli, "emit", side_effect=self.once_listening(lambda: self.send_request("first"))), \
+                mock.patch.object(wake.WakeCursor, "_save", withdraw_after_reservation), \
+                mock.patch.object(codex_wake, "notify", side_effect=host):
+            self.assertEqual(self.listen(*self.codex_args(), "--seconds", "1.5"), 0)
+        self.assertEqual(len(queued), 1, "the withdrawn request reached the provider")
+        self.assertLess(queued[0] - withdrawn[0], 0.5, "a withdrawn request's refusal waited out the provider backoff")
+        self.assertEqual(cursor.read(), "second")
 
     def test_native_release_after_reservation_restores_the_cursor_without_dispatching(self):
         args = self.codex_args() + ["--seconds", "0.08"]

@@ -18,6 +18,18 @@ Use the executable from the current installation, or its Python with `-I -B -m a
 destination must not exist yet and must be outside the mailbox. Wait for `"verified": true`. See
 [`backup`](commands.md#agent-huddle-backup).
 
+## 0.9.0 to 0.9.1
+
+The mailbox format, seats and wake checkpoints are unchanged. Verify the backup above, then install
+the 0.9.1 bundle into the same installation directory using the original project, roster and session
+options. Follow the [0.8 to 0.9 instructions](#08-to-09) for your host. Keep the old runtime for
+rollback and stop the old listener before starting its replacement.
+
+Run `doctor` and check [`channels`](commands.md#agent-huddle-channels) after rejoining. A local
+listener reports `armed` while waiting. A chat still using a pre-0.9.0 listener can appear `unarmed`
+because that version has no listener lease. A paired listener reports `unknown` from another machine.
+Use a new request and a linked reply to verify delivery.
+
 ## 0.8 to 0.9
 
 1. Verify the backup above and keep the 0.8 runtime and its command arguments. Extract the 0.9.0 ZIP

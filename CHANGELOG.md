@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.1 (2026-12-13)
+
+- Check `listener` in `channels` and `team-join`, or `recipient_listener` in CLI and MCP send receipts.
+  An armed listener holds a local lease. A paired machine's listener reports `unknown`. A reply
+  confirms that the peer responded.
+- Recheck ambiguous mailbox writes on filesystems with whole-second timestamps. Repeated file
+  notifications no longer push the check past its deadline. A changed file or a stop signal can
+  interrupt the wait.
+- A busy cursor lock or a request withdrawn before dispatch no longer makes the next eligible Codex
+  request wait through the host refusal delay. Uncertain deliveries keep their checkpoint to
+  prevent duplicate wakes.
+
 ## 0.9.0 (2026-12-13)
 
 - `huddle_join` and `huddle_info` report when a request listener is starting, listening, retrying,
