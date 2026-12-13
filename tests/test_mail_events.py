@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from agent_huddle.mail_events import MailChanges
 
@@ -79,6 +80,31 @@ class MailChangesTests(unittest.TestCase):
                     os.utime(path, ns=(tick, tick))  # the next commit, in the same tick
                     self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (size, tick))
                     self.assertTrue(changes.wait(1), "a same-tick commit left the receiver asleep")
+
+    def test_reader_generated_hints_in_a_fresh_tick_do_not_trigger_a_rescan_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "mailbox.sqlite3"
+            path.write_bytes(b"fresh")
+            with MailChanges(root) as changes:
+                # Model a fresh snapshot even if the test process was descheduled after the write.
+                with patch.object(time, "time_ns", return_value=path.stat().st_mtime_ns):
+                    changes._take(changes._files())
+                # Simulate the hints from a reader opening and closing empty WAL sidecars.
+                with patch.object(changes, "_wait", side_effect=[True, True, False]):
+                    self.assertTrue(changes.wait(1))
+                    self.assertFalse(changes.wait(1))
+
+    def test_an_ambiguous_hint_respects_the_deadline_and_stop(self):
+        with tempfile.TemporaryDirectory() as tmp, MailChanges(Path(tmp)) as changes:
+            with patch.object(changes, "_wait", return_value=True):
+                changes._settled = False
+                with patch.object(changes, "_wait_stop", wraps=changes._wait_stop) as wait:
+                    self.assertTrue(changes.wait(0))
+                    wait.assert_called_once_with(0)
+                changes._settled = False
+                changes.stop()
+                self.assertFalse(changes.wait(1))
 
     def test_directory_noise_and_empty_wal_sidecars_do_not_wake_receiver(self):
         with tempfile.TemporaryDirectory() as tmp:

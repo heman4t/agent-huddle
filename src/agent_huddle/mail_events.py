@@ -93,11 +93,26 @@ class MailChanges(ExitStack):
         deadline = None if timeout is None else time.monotonic() + timeout
         while self._wait(None if deadline is None else max(0, deadline - time.monotonic())):
             files = self._files()
-            if files != self._last_files or not self._settled:
-                self._take(files)
-                return True
-            if deadline is not None and time.monotonic() >= deadline:
-                break
+            if files == self._last_files:
+                if self._settled:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
+                    continue
+                # A read can create and remove empty WAL sidecars. Coalesce identical hints
+                # for one tick before rescanning so the scan cannot keep waking itself.
+                # Only stop interrupts this wait. A commit during it is covered by the scan.
+                until = time.monotonic() + self.TICK
+                if deadline is not None:
+                    until = min(until, deadline)
+                while True:
+                    remaining = max(0, until - time.monotonic())
+                    if self._wait_stop(math.ceil(remaining * 1000)):
+                        return False
+                    if time.monotonic() >= until:
+                        break
+                files = self._files()
+            self._take(files)
+            return True
         return False
 
     def _kqueue(self, root, stop_fd):
@@ -213,7 +228,7 @@ class MailChanges(ExitStack):
             raise ctypes.WinError(ctypes.get_last_error())
         self.callback(CloseHandle, stop_event)
         self._stop = lambda: set_event(stop_event)
-        self._wait_stop = lambda millis: WaitForMultipleObjects([stop_event], False, millis)
+        self._wait_stop = lambda millis: WaitForMultipleObjects([stop_event], False, millis) == 0
 
         def wait(timeout=None):
             millis = 0xFFFFFFFF if timeout is None else min(math.ceil(timeout * 1000), 0xFFFFFFFE)
