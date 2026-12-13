@@ -141,6 +141,10 @@ class MailChanges(ExitStack):
         times a second. A changed snapshot ends the wait at once, and so does the caller's deadline.
         """
         end = settled if deadline is None else min(settled, deadline)
+        # A timed receiver must still check the seat and reserve the request before its
+        # deadline. Leave one fine tick for that work when the caller has time for it.
+        if deadline is not None and deadline - time.monotonic() > self.TICK:
+            end = min(end, deadline - self.TICK)
         while True:
             # A busy directory may always have another hint, even for a zero-time wait.
             remaining = end - time.monotonic()

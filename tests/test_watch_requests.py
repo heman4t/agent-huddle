@@ -195,6 +195,32 @@ class WatchRequestsOnlyTests(unittest.TestCase):
             self.assertEqual(self.listen(*args), 3)
             host.assert_called_once()
 
+    def test_short_native_watch_can_dispatch_an_ambiguous_whole_second_write(self):
+        # A commit after the initial scan leaves the file size and whole-second timestamp unchanged.
+        # Keep the OS wait deterministic and the mailbox real.
+        now = 0.0
+        sent = False
+
+        def wait(timeout):
+            nonlocal now, sent
+            if not sent:
+                self.add_mail("same-tick")
+                sent = True
+                return True
+            now += timeout
+            return False
+
+        stamp = time.time_ns() // 10**9 * 10**9
+        files = [("mailbox.sqlite3", 1, 1, 4096, stamp)]
+        with mock.patch.object(time, "monotonic", lambda: now), \
+                mock.patch.object(mail_events.MailChanges, "_files", return_value=files), \
+                mail_events.MailChanges(self.root) as changes, \
+                mock.patch.object(mail_events, "MailChanges", return_value=changes), \
+                mock.patch.object(codex_wake, "notify", return_value=True) as host:
+            changes._wait = wait
+            self.assertEqual(self.listen(*self.codex_args(), "--seconds", "0.25"), 0)
+        host.assert_called_once()
+
     def test_native_retry_waits_only_for_stop_even_with_mail_pending(self):
         attempts = []
 
